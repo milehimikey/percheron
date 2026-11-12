@@ -9,7 +9,7 @@ import { parse as parseYaml } from "yaml";
 import type { RulingInput } from "./controller.js";
 import type { DecisionState } from "./decisions.js";
 
-type Queued = DecisionState & { consumers: number };
+type Queued = DecisionState & { consumers: number; orphaned?: boolean };
 
 /** A review file: every waiting decision as a YAML entry with its context in comments and an empty `ruling`. */
 export function reviewTemplate(name: string, waiting: Queued[]): string {

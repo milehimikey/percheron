@@ -204,21 +204,22 @@ async function decisions(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
   const all = await rt.controller.decisions();
-  const shown = args.includes("--all") ? all : all.filter((d) => d.status === "in-force");
+  const waitingNow = all.filter((d) => d.status === "in-force" && !d.orphaned);
+  const shown = args.includes("--all") ? all : waitingNow;
   if (args.includes("--json")) {
     process.stdout.write(JSON.stringify(shown, null, 2) + "\n");
     return 0;
   }
   if (args.includes("--template")) {
-    process.stdout.write(reviewTemplate(rt.spec.name, all.filter((d) => d.status === "in-force")));
+    process.stdout.write(reviewTemplate(rt.spec.name, waitingNow));
     return 0;
   }
-  const waiting = all.filter((d) => d.status === "in-force").length;
-  process.stdout.write(`${rt.spec.name}: ${waiting} decision(s) awaiting a ruling, ${all.length} on the ledger\n`);
+  const orphaned = all.filter((d) => d.orphaned).length;
+  process.stdout.write(`${rt.spec.name}: ${waitingNow.length} decision(s) awaiting a ruling, ${all.length} on the ledger${orphaned ? `, ${orphaned} from nodes no longer in the plan` : ""}\n`);
   for (const d of shown) {
     const r = d.record;
     process.stdout.write(
-      `\n${r.ref.id}  v${r.ref.version}  [${d.status}]\n` +
+      `\n${r.ref.id}  v${r.ref.version}  [${d.status}${d.orphaned ? ", node no longer in the plan" : ""}]\n` +
         `  class ${r.class} · ${r.reversibility} to undo · confidence ${r.confidence} · consumed by ${d.consumers} node(s) · made at ${d.originNode}/${d.originStep}\n` +
         `  Q: ${r.question}\n` +
         r.options.map((o) => `  ${o.id === r.choice ? "*" : " "} ${o.id}: ${o.text}`).join("\n") +

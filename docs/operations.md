@@ -166,7 +166,9 @@ checkout-2026-11/place-hold/hold-expiry-unit  v1  [in-force]
   basis: slices/place-hold.md:31
 ```
 
-`--all` adds decisions that are already ruled or superseded. `--json` prints the same data
+`--all` adds decisions that are already ruled or superseded, and decisions made by a node
+that is no longer in the plan. Those last ones stay on the ledger but nothing can rerun or
+withdraw them, so they are left out of the queue and the review file. `--json` prints the same data
 for a script.
 
 ### A review session

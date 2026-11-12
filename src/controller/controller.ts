@@ -465,10 +465,18 @@ export class Controller {
     state.hops = 0;
   }
 
-  /** The review queue: every decision on the ledger, the ones awaiting a ruling first. */
-  async decisions(): Promise<Array<DecisionState & { consumers: number }>> {
+  /**
+   * The review queue: every decision on the ledger, the ones awaiting a ruling
+   * first. A decision is `orphaned` when the node that made it is no longer in
+   * the graph (the plan dropped it, or the model no longer has that slice):
+   * nothing can rerun or withdraw it, so it is kept on the record and left out
+   * of the queue.
+   */
+  async decisions(): Promise<Array<DecisionState & { consumers: number; orphaned: boolean }>> {
+    if (!this.graph) await this.plan();
     const { events } = await this.deps.ledger.load();
-    return reviewOrder(foldDecisions(events), events);
+    const live = new Set(this.graph.nodes.map((n) => n.key));
+    return reviewOrder(foldDecisions(events), events).map((d) => ({ ...d, orphaned: !live.has(d.originNode) }));
   }
 
   /**

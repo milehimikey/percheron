@@ -484,3 +484,13 @@ test("a rerun that restates nothing keeps its earlier decisions in the queue; a 
   assert.equal(index.get(ID)!.status, "overruled", "a decision a person ruled on cannot be withdrawn by an agent");
   assert.deepEqual(ledger.of("decided").filter((e) => e.nodeKey === "a").at(-1)!.withdrawn, ["t/a/id-prefix"]);
 });
+
+test("a decision whose node has left the plan is marked orphaned", async () => {
+  const { adapter, ledger, settle } = await setup();
+  adapter.decisionText.set("a", idFormat("uuid"));
+  adapter.decisionText.set("c", idFormat("uuid").replace("id-format", "c-format"));
+  await settle();
+  const smaller: Provider<unknown> = { ...provider, deriveGraph: async () => ({ ...graph, nodes: graph.nodes.filter((n) => n.key !== "c") }) };
+  const later = new Controller(spec(), { provider: smaller, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  assert.deepEqual((await later.decisions()).map((d) => [d.record.ref.id, d.orphaned]).sort(), [["t/a/id-format", false], ["t/c/c-format", true]]);
+});
