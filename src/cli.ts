@@ -280,7 +280,11 @@ async function main(argv: string[]): Promise<number> {
 }
 
 main(process.argv.slice(2)).then(
-  (code) => process.exit(code),
+  // Set the code and let the process end by itself: `process.exit` here cut a
+  // large `--json` report off at the pipe buffer (64 KB).
+  (code) => {
+    process.exitCode = code;
+  },
   (err) => {
     process.stderr.write(`percheron: ${(err as Error).message}\n`);
     process.exit(1);
