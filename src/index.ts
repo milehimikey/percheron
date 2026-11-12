@@ -6,6 +6,7 @@ export * from "./controller/spec.js";
 export * from "./controller/controller.js";
 export * from "./controller/file-ledger.js";
 export * from "./controller/decisions.js";
+export * from "./controller/review-file.js";
 export * from "./observers/git-merged.js";
 export * from "./controller/spec-loader.js";
 export * from "./run.js";

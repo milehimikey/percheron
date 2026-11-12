@@ -159,7 +159,7 @@ test("a recorded decision is handed to downstream dispatches and the handover is
   const inputsOf = (node: string) => ledger.of("dispatched").filter((e) => e.nodeKey === node).map((e) => e.inputs?.decisions ?? []);
   assert.deepEqual(inputsOf("a"), [[]], "nothing was in force when a was dispatched");
   assert.deepEqual(inputsOf("b"), [[{ kind: "decision", id: ID, version: "1" }]]);
-  assert.deepEqual(inputsOf("d"), [[{ kind: "decision", id: ID, version: "1" }]], "d waits on b, which waits on a");
+  assert.deepEqual(inputsOf("d"), [[]], "d depends on b, not on a: by default only direct dependencies hand decisions over");
   assert.deepEqual(inputsOf("c"), [[]], "c is not downstream of a");
 
   const handed = JSON.parse(adapter.for("b")[0]!.context.facts["decisionsInForce"]!) as Array<{ id: string; choice: string }>;
@@ -221,13 +221,13 @@ test("confirm and confirm-with-exception record a ruling and reopen nothing", as
   await assert.rejects(controller.rule(ID, { outcome: "confirm-with-exception" }), /needs a reason/);
   await assert.rejects(controller.rule(ID, { outcome: "overrule", replacementChoice: "uuid", reason: "x" }), /already the choice in force/);
   await assert.rejects(controller.rule(ID, { outcome: "overrule", replacementChoice: "nope", reason: "x" }), /one of: uuid, slug/);
-  await assert.rejects(controller.rule("t/a/missing", { outcome: "confirm" }), /no decision/);
+  await assert.rejects(controller.rule("t/a/missing", { outcome: "confirm" }), /no such decision/);
 
   const res = await controller.rule(ID, { outcome: "confirm-with-exception", reason: "fine, except for legacy imports" });
   assert.deepEqual(res.reopened, []);
   assert.equal(ledger.of("reopened").length, 0);
   const queue = await controller.decisions();
-  assert.deepEqual(queue.map((d) => [d.record.ref.id, d.status, d.consumers]), [[ID, "confirmed", 2]]);
+  assert.deepEqual(queue.map((d) => [d.record.ref.id, d.status, d.consumers]), [[ID, "confirmed", 1]]);
 });
 
 test("the boundary refuses decisions with no basis or an undeclared class, and names why", async () => {
@@ -370,8 +370,96 @@ test("the overrule rate is counted per class from the latest ruling, and excepti
   ];
   const rates = classRates(foldDecisions(events));
   assert.deepEqual(rates, [
-    { class: "naming", decisions: 3, unruled: 0, confirm: 1, exception: 1, overrule: 1, overruleRate: 1 / 3 },
-    { class: "actor", decisions: 2, unruled: 1, confirm: 1, exception: 0, overrule: 0, overruleRate: 0 },
+    { class: "naming", decisions: 3, unruled: 0, confirm: 1, exception: 1, overrule: 1, byRule: 0, overruleRate: 1 / 3 },
+    { class: "actor", decisions: 2, unruled: 1, confirm: 1, exception: 0, overrule: 0, byRule: 0, overruleRate: 0 },
   ]);
   assert.deepEqual(foldPrecedents(events), [], "rulings on one decision only are not precedent");
+});
+
+// ----- the four fixes from the replay -----
+
+const two = (firstChoice: string) =>
+  JSON.stringify([
+    ...(JSON.parse(idFormat(firstChoice)) as unknown[]),
+    { key: "id-prefix", class: "naming", question: "Do ids carry a prefix?", options: [{ id: "yes", text: "Prefixed" }, { id: "no", text: "Bare" }], choice: "no", basis: ["a.md:2"], confidence: "low", reversibility: "cheap" },
+  ]);
+
+test("a review session is applied as one batch: each node goes back once and hears every ruling", async () => {
+  const { adapter, ledger, controller, settle } = await setup();
+  adapter.decisionText.set("a", two("uuid"));
+  adapter.decisionText.set("c", JSON.stringify([{ key: "c-thing", class: "naming", question: "c?", options: [{ id: "p", text: "P" }, { id: "q", text: "Q" }], choice: "p", basis: ["c.md:1"], confidence: "high", reversibility: "cheap" }]));
+  await settle();
+
+  // One bad line refuses the whole session and writes nothing.
+  await assert.rejects(
+    controller.ruleMany([{ decision: ID, outcome: "overrule", replacementChoice: "slug", reason: "emails" }, { decision: "t/a/id-prefix", outcome: "overrule" }]),
+    /t\/a\/id-prefix: overrule needs a reason/,
+  );
+  assert.equal(ledger.of("ruled").length, 0);
+
+  const res = await controller.ruleMany([
+    { decision: ID, outcome: "overrule", replacementChoice: "slug", reason: "emails" },
+    { decision: "t/a/id-prefix", outcome: "overrule", replacementChoice: "yes", reason: "support asks for it" },
+    { decision: "t/c/c-thing", outcome: "confirm" },
+  ]);
+  assert.deepEqual([res.direct, res.downstream], [["a", "b"], ["d"]]);
+  assert.equal(ledger.of("ruled").length, 3);
+  assert.deepEqual(ledger.of("reopened").map((e) => e.nodeKey), ["a", "b", "d"], "one reopen per node, not one per ruling");
+  assert.equal(ledger.nodes.get("a")?.generation, 1);
+  assert.equal(ledger.nodes.get("c")?.terminal, "done", "c's decision was confirmed; c stays done");
+  const fb = ledger.nodes.get("a")!.refs["lastCheckFailure"]!;
+  assert.match(fb, /Reason: emails\./);
+  assert.match(fb, /Reason: support asks for it\./);
+  assert.equal(fb.match(/Redo the work/g)?.length, 1);
+});
+
+test("a rerun is shown its own earlier decisions with their keys, and reusing a key does not make a second decision", async () => {
+  const { adapter, ledger, controller, settle } = await setup();
+  adapter.decisionText.set("a", two("uuid"));
+  await settle();
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "slug", reason: "emails" });
+  adapter.decisionText.set("a", two("uuid").replace('"choice":"no"', '"choice":"yes"'));
+  await settle();
+  const shown = JSON.parse(adapter.for("a").at(-1)!.context.facts["decisionsInForce"]!) as Array<{ id: string; yours?: boolean; key?: string }>;
+  assert.deepEqual(shown.map((d) => [d.key, d.yours]), [["id-format", true], ["id-prefix", true]]);
+  const bShown = JSON.parse(adapter.for("b").at(-1)!.context.facts["decisionsInForce"]!) as Array<{ yours?: boolean }>;
+  assert.ok(bShown.every((d) => d.yours === undefined), "another node's decisions are not marked as yours");
+  const index = foldDecisions(ledger.events);
+  assert.equal(index.size, 2, "same keys, so still two decisions");
+  assert.deepEqual([index.get("t/a/id-prefix")!.record.choice, index.get("t/a/id-prefix")!.record.ref.version], ["yes", "2"]);
+});
+
+test("a decision that applies a standing rule is filed under it and stays out of the queue and the rate", async () => {
+  const { adapter, ledger, controller, settle } = await setup(spec(["naming", "actor"]));
+  const rule = await controller.addStandingRule({ class: "actor", statement: "Only the shed manager may do manager things." });
+  const d = (key: string, cls: string, applies?: string) => ({ key, class: cls, question: `${key}?`, options: [{ id: "x", text: "X" }, { id: "y", text: "Y" }], choice: "x", basis: ["a.md:1"], confidence: "high", reversibility: "cheap", ...(applies ? { applies } : {}) });
+  adapter.decisionText.set("a", JSON.stringify([d("guard", "actor", rule.ref.id), d("wrong-class", "naming", rule.ref.id), d("no-such-rule", "actor", "t/actor/99"), d("plain", "naming")]));
+  await settle();
+
+  const queue = await controller.decisions();
+  assert.deepEqual(queue.filter((q) => q.status === "in-force").map((q) => q.record.ref.id).sort(), ["t/a/no-such-rule", "t/a/plain", "t/a/wrong-class"]);
+  const guard = queue.find((q) => q.record.ref.id === "t/a/guard")!;
+  assert.deepEqual([guard.status, guard.rulings[0]!.via, guard.rulings[0]!.ruledBy.id], ["confirmed", "standing-rule", "rule/t/actor/1"]);
+  const notes = ledger.of("decided").find((e) => e.nodeKey === "a")!.dropped!;
+  assert.equal(notes.length, 2);
+  assert.match(notes[0]!, /wrong-class: `applies` names no standing rule in force for class "naming"/);
+
+  const actor = (await controller.precedents()).rates.find((r) => r.class === "actor")!;
+  assert.deepEqual([actor.decisions, actor.byRule, actor.unruled, actor.overruleRate], [2, 1, 1, null], "filed under a rule is not a ruling by a person");
+  // A person can still open it and overrule it; then it counts.
+  await controller.rule("t/a/guard", { outcome: "overrule", replacementChoice: "y", reason: "the rule does not cover this" });
+  const after = (await controller.precedents()).rates.find((r) => r.class === "actor")!;
+  assert.deepEqual([after.byRule, after.overrule, after.overruleRate], [0, 1, 1]);
+});
+
+test("handover: upstream hands a node everything behind it; the default is direct dependencies", async () => {
+  const far = await setup({ ...spec(), decisions: { handover: "upstream" } });
+  far.adapter.decisionText.set("a", idFormat("uuid"));
+  await far.settle();
+  assert.deepEqual(far.adapter.for("d")[0]!.inputs?.decisions, [{ kind: "decision", id: ID, version: "1" }]);
+  const near = await setup();
+  near.adapter.decisionText.set("a", JSON.stringify([{ ...(JSON.parse(idFormat("uuid")) as Array<Record<string, unknown>>)[0], scope: "engagement" }]));
+  await near.settle();
+  assert.deepEqual(near.adapter.for("d")[0]!.inputs?.decisions, [{ kind: "decision", id: ID, version: "1" }], "an engagement-wide decision reaches every node");
+  assert.deepEqual(near.adapter.for("c")[0]!.inputs, undefined, "c was dispatched before a decided anything");
 });

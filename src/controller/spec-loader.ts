@@ -288,8 +288,12 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
   // --- decisions ---
   let decisions: EngagementSpec["decisions"];
   const dec = doc["decisions"];
-  if (dec !== undefined && ctx.only("decisions", dec, ["classes"])) {
+  if (dec !== undefined && ctx.only("decisions", dec, ["classes", "handover"])) {
     decisions = {};
+    if (dec["handover"] !== undefined) {
+      if (dec["handover"] === "direct" || dec["handover"] === "upstream") decisions.handover = dec["handover"];
+      else ctx.error("decisions.handover", `unknown value ${JSON.stringify(dec["handover"])}`, "Use `direct` (the nodes a node depends on) or `upstream` (everything behind it).");
+    }
     const cls = dec["classes"];
     if (cls !== undefined) {
       if (Array.isArray(cls) && cls.length > 0 && cls.every((c) => isStr(c) && /^[a-z0-9][a-z0-9._-]*$/.test(c))) decisions.classes = cls as string[];

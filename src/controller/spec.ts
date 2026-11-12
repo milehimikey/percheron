@@ -159,6 +159,13 @@ export interface EngagementSpec {
    */
   decisions?: {
     classes?: string[];
+    /**
+     * Whose decisions a task is handed, besides its own node's and any made
+     * engagement-wide. `direct` (default): the nodes it depends on. `upstream`:
+     * everything it depends on, however far back. In the first replay
+     * `upstream` handed one slice 51 decisions.
+     */
+    handover?: "direct" | "upstream";
   };
   budgets?: {
     /**

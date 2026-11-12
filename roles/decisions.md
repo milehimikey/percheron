@@ -33,13 +33,21 @@ If your reading list includes a `decisions-in-force` file, or your facts include
 on a question one of them already answers. If you believe one is wrong, say so in your
 report and follow it anyway. One marked with a ruling was settled by a person.
 
+An entry marked `yours` is a decision this same step recorded on an earlier attempt, and you
+are now redoing the work. If a person has ruled on it, it is settled like any other. If no
+one has, and you face the same question again, record it again under the same `key`, with
+whatever choice you now make. Do not give an old question a new key.
+
 ## Precedents
 
 If your reading list includes a `precedents-in-force` file, or your facts include
 `precedentsInForce`, read it before you decide anything. It holds two kinds of entry:
 
 - A `standing` rule was written by a person for a whole class of question. Follow it. A
-  question it answers is not yours to decide, so do not record a decision on it.
+  question it answers is not yours to decide, so normally you record nothing for it. If
+  applying the rule here took real judgment that a reviewer should be able to see, record
+  the decision and add `"applies": "<the rule's id>"`. It is then filed under the rule
+  and not sent for review. Never use `applies` for a choice the rule does not settle.
 - A `case` is what a person ruled on one earlier question of that class. If your question
   is the same kind, decide the same way and cite the case in your basis. If yours differs
   in a way that matters, record your decision, cite the case, and say what differs.
@@ -85,3 +93,4 @@ decisions. An unreadable file fails the step.
 | `reversibility` | `cheap`, `costly` or `irreversible`: what it takes to change this later. |
 | `scope` | `node` (default) or `engagement`, for a choice every node should follow. |
 | `dependents` | Optional. Keys of other nodes you believe will rest on this. |
+| `applies` | Optional. The id of a standing rule this decision only applies. See Precedents. |

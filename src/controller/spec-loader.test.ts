@@ -300,6 +300,8 @@ test("decisions.classes: a list of slugs loads; anything else is refused at its 
   assert.deepEqual(ok.spec?.decisions, { classes: ["naming", "field-shape"] });
   assert.deepEqual(paths(validateSpecDocument({ ...base(), decisions: { classes: ["Has Spaces"] } }, { baseDir: repoRoot })), ["decisions.classes"]);
   assert.deepEqual(paths(validateSpecDocument({ ...base(), decisions: { autonomy: [] } }, { baseDir: repoRoot })), ["decisions.autonomy"]);
+  assert.equal(validateSpecDocument({ ...base(), decisions: { handover: "upstream" } }, { baseDir: repoRoot }).spec?.decisions?.handover, "upstream");
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), decisions: { handover: "everything" } }, { baseDir: repoRoot })), ["decisions.handover"]);
   const produces = base();
   ((produces["pipeline"] as { steps: Array<Record<string, unknown>> }).steps[0] as Record<string, unknown>)["produces"] = ["pr", "decision", "brief"];
   assert.deepEqual(errors(validateSpecDocument(produces, { baseDir: repoRoot })), []);

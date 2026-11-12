@@ -65,6 +65,19 @@ import type {
 /** The shipped contract fragment every step that declares a `decision` artifact is given. */
 const DECISIONS_CONTRACT = fileURLToPath(new URL("../../roles/decisions.md", import.meta.url));
 
+/** One ruling as a person gives it. */
+export interface RulingInput {
+  outcome: RulingOutcome;
+  /** An existing option id. Overrule only. */
+  replacementChoice?: string;
+  /** The person's own option, when none of the agent's was right. Overrule only. */
+  replacementText?: string;
+  reason?: string;
+  effect?: Ruling["effect"];
+  by?: string;
+  via?: Ruling["via"];
+}
+
 export interface ControllerDeps {
   provider: Provider<unknown>;
   adapters: Record<string, Adapter>;
@@ -459,105 +472,135 @@ export class Controller {
   }
 
   /**
-   * Operator action: a human rules on a decision. `confirm` and
-   * `confirm-with-exception` are recorded and change nothing else. `overrule`
-   * replaces the choice, raises the decision's version, and sends back through
-   * the pipeline exactly the nodes whose work rests on the old version: those
-   * that were handed it at dispatch, the node that made it, and every started
-   * node downstream of either. Nodes that never consumed it are not touched.
-   * `dryRun` reports what would be reopened and writes nothing. Run it while
-   * the controller is stopped: the ledger has one writer.
+   * Operator action: a human rules on one decision. See `ruleMany`, which this
+   * calls with a batch of one.
    */
-  async rule(
-    decisionId: string,
-    input: {
-      outcome: RulingOutcome;
-      replacementChoice?: string;
-      /** The human's own option, when none of the agent's was right. Overrule only. */
-      replacementText?: string;
-      reason?: string;
-      effect?: Ruling["effect"];
-      by?: string;
-      via?: Ruling["via"];
-    },
+  async rule(decisionId: string, input: RulingInput, opts: { dryRun?: boolean } = {}): Promise<{ ruling: Ruling; reopened: string[]; direct: string[]; downstream: string[] }> {
+    const res = await this.ruleMany([{ decision: decisionId, ...input }], opts);
+    return { ruling: res.rulings[0]!, reopened: res.reopened, direct: res.direct, downstream: res.downstream };
+  }
+
+  /**
+   * Operator action: a review session. Every ruling is checked before any is
+   * written, so a mistake in one line leaves the ledger untouched. `confirm`
+   * and `confirm-with-exception` are recorded and change nothing else.
+   * `overrule` replaces the choice (with another of the options, or with the
+   * person's own) and raises the decision's version. Then, once for the whole
+   * batch, the nodes whose work rests on an old version are sent back through
+   * the pipeline: those handed it at dispatch, the node that made it, and
+   * every started node downstream of either. Each goes back once, told about
+   * every ruling that touches it. Nodes that consumed none of the overruled
+   * decisions are not touched. `dryRun` reports what would be reopened and
+   * writes nothing. Run it while the controller is stopped.
+   */
+  async ruleMany(
+    inputs: Array<RulingInput & { decision: string }>,
     opts: { dryRun?: boolean } = {},
-  ): Promise<{ ruling: Ruling; reopened: string[]; direct: string[]; downstream: string[] }> {
+  ): Promise<{ rulings: Ruling[]; reopened: string[]; direct: string[]; downstream: string[] }> {
     if (!this.graph) await this.plan();
+    if (inputs.length === 0) throw new Error("rule: nothing to rule on");
     const before = await this.deps.ledger.load();
-    const index = foldDecisions(before.events);
-    const st = index.get(decisionId);
-    if (!st) throw new Error(`rule: no decision "${decisionId}" on the ledger`);
-    if (st.status === "superseded") throw new Error(`rule: "${decisionId}" is superseded; the step that made it no longer makes it`);
-    if (input.outcome !== "confirm" && !input.reason?.trim()) throw new Error(`rule: ${input.outcome} needs a reason; it becomes the rerun's feedback and the precedent's text`);
-    let written: Ruling["replacementOption"];
-    if (input.outcome === "overrule") {
-      const ids = st.record.options.map((o) => o.id);
-      if (input.replacementText?.trim()) {
-        if (input.replacementChoice) throw new Error("rule: give an existing option or your own text, not both");
-        let n = 1;
-        while (ids.includes(`human-${n}`)) n += 1;
-        written = { id: `human-${n}`, text: input.replacementText.trim() };
-        input = { ...input, replacementChoice: written.id };
-      } else {
-        if (!input.replacementChoice || !ids.includes(input.replacementChoice)) throw new Error(`rule: overrule needs a replacement choice, one of: ${ids.join(", ")}; or your own text`);
-        if (input.replacementChoice === st.record.choice) throw new Error(`rule: "${input.replacementChoice}" is already the choice in force; use confirm`);
+    let events = before.events;
+    const rulings: Ruling[] = [];
+    const feedbackFor = new Map<string, string>(); // decision id -> what a rerun is told
+    const ruledAt = new Date().toISOString();
+    const problems: string[] = [];
+    for (const raw of inputs) {
+      let input = raw;
+      const decisionId = input.decision;
+      const st = foldDecisions(events).get(decisionId);
+      const bad = (why: string) => void problems.push(`${decisionId}: ${why}`);
+      if (!st) { bad("no such decision on the ledger"); continue; }
+      if (st.status === "superseded") { bad("superseded; the step that made it no longer makes it"); continue; }
+      if (input.outcome !== "confirm" && !input.reason?.trim()) { bad(`${input.outcome} needs a reason; it becomes the rerun's feedback and the precedent's text`); continue; }
+      let written: Ruling["replacementOption"];
+      if (input.outcome === "overrule") {
+        const ids = st.record.options.map((o) => o.id);
+        if (input.replacementText?.trim()) {
+          if (input.replacementChoice) { bad("give an existing option or your own text, not both"); continue; }
+          let n = 1;
+          while (ids.includes(`human-${n}`)) n += 1;
+          written = { id: `human-${n}`, text: input.replacementText.trim() };
+          input = { ...input, replacementChoice: written.id };
+        } else if (!input.replacementChoice || !ids.includes(input.replacementChoice)) {
+          bad(`overrule needs a replacement choice, one of: ${ids.join(", ")}; or your own text`);
+          continue;
+        } else if (input.replacementChoice === st.record.choice) {
+          bad(`"${input.replacementChoice}" is already the choice in force; use confirm`);
+          continue;
+        }
+      }
+      const ruling: Ruling = {
+        ref: { kind: "ruling", id: `${decisionId}#r${st.rulings.length + 1}` },
+        decision: { ...st.record.ref },
+        outcome: input.outcome,
+        ...(input.outcome === "overrule" && input.replacementChoice ? { replacementChoice: input.replacementChoice } : {}),
+        ...(written ? { replacementOption: written } : {}),
+        ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+        effect: input.effect ?? "this-decision",
+        ruledBy: { kind: "actor", id: `human/${input.by ?? "operator"}` },
+        ruledAt,
+        via: input.via ?? "cli",
+      };
+      rulings.push(ruling);
+      events = [...events, { at: ruledAt, event: { kind: "ruled", ruling } }];
+      if (ruling.outcome === "overrule") {
+        const options = [...st.record.options, ...(written ? [written] : [])];
+        const text = (id: string) => options.find((o) => o.id === id)?.text ?? id;
+        feedbackFor.set(
+          decisionId,
+          `ruling on decision ${decisionId} ("${st.record.question}"): a human overruled the choice ` +
+            `"${text(st.record.choice)}" and chose "${text(ruling.replacementChoice!)}" instead. Reason: ${ruling.reason}.`,
+        );
       }
     }
-    const previousChoice = st.record.choice;
-    const ruling: Ruling = {
-      ref: { kind: "ruling", id: `${decisionId}#r${st.rulings.length + 1}` },
-      decision: { ...st.record.ref },
-      outcome: input.outcome,
-      ...(input.outcome === "overrule" && input.replacementChoice ? { replacementChoice: input.replacementChoice } : {}),
-      ...(written ? { replacementOption: written } : {}),
-      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
-      effect: input.effect ?? "this-decision",
-      ruledBy: { kind: "actor", id: `human/${input.by ?? "operator"}` },
-      ruledAt: new Date().toISOString(),
-      via: input.via ?? "cli",
-    };
-    if (input.outcome !== "overrule") {
-      if (!opts.dryRun) {
-        await this.deps.ledger.append({ kind: "ruled", ruling });
-        this.log(`${decisionId}: ${input.outcome} by ${ruling.ruledBy.id}`);
-      }
-      return { ruling, reopened: [], direct: [], downstream: [] };
-    }
+    if (problems.length) throw new Error(`rule: ${problems.join("; ")}`);
 
-    const after = foldDecisions([...before.events, { at: ruling.ruledAt, event: { kind: "ruled", ruling } }]).get(decisionId)!;
+    // Which nodes rest on a version that is no longer in force, and on which rulings.
+    const after = foldDecisions(events);
     const states = new Map(before.nodes.map((n) => [n.nodeKey, n]));
-    const { direct, downstream } = staleNodes(after, this.graph, before.events, states);
-    const reopened = [...direct, ...downstream];
-    if (opts.dryRun) return { ruling, reopened, direct, downstream };
+    const direct = new Set<string>();
+    const downstream = new Set<string>();
+    const touching = new Map<string, string[]>(); // node -> feedback lines
+    for (const [decisionId, line] of feedbackFor) {
+      const stale = staleNodes(after.get(decisionId)!, this.graph, before.events, states);
+      for (const key of stale.direct) direct.add(key);
+      for (const key of stale.downstream) downstream.add(key);
+      for (const key of [...stale.direct, ...stale.downstream]) touching.set(key, [...(touching.get(key) ?? []), line]);
+    }
+    for (const key of direct) downstream.delete(key);
+    const inOrder = (set: Set<string>) => this.graph.nodes.map((n) => n.key).filter((k) => set.has(k));
+    const result = { rulings, reopened: inOrder(new Set([...direct, ...downstream])), direct: inOrder(direct), downstream: inOrder(downstream) };
+    if (opts.dryRun) return result;
 
-    await this.deps.ledger.append({ kind: "ruled", ruling });
-    const text = (id: string) => after.record.options.find((o) => o.id === id)?.text ?? id;
-    const feedback =
-      `ruling on decision ${decisionId} ("${after.record.question}"): a human overruled the choice ` +
-      `"${text(previousChoice)}" and chose "${text(after.record.choice)}" instead. Reason: ${ruling.reason}. ` +
-      `Redo the work that rested on the old choice; the decision is settled and must not be re-decided.`;
-    for (const key of reopened) {
+    for (const ruling of rulings) {
+      await this.deps.ledger.append({ kind: "ruled", ruling });
+      if (ruling.outcome !== "overrule") this.log(`${ruling.decision.id}: ${ruling.outcome} by ${ruling.ruledBy.id}`);
+    }
+    for (const key of result.reopened) {
       const node = this.graph.nodes.find((n) => n.key === key)!;
       const state = states.get(key)!;
-      // Several rulings may land on one node before it runs again; the rerun must hear all of them.
+      const feedback =
+        `${touching.get(key)!.join("\n")}\n` +
+        "Redo the work that rested on the old choices. These decisions are settled and must not be re-decided.";
+      // A node an earlier session sent back and that has not rerun yet hears both sessions.
       const earlier = state.refs["lastCheckFailure"];
       state.refs["lastCheckFailure"] = earlier?.startsWith("ruling on decision ") ? `${earlier}\n\n${feedback}` : feedback;
+      const why = direct.has(key) ? "consumed an overruled decision" : "downstream of a node that consumed one";
       if (state.stepId === null && !state.terminal && (state.generation ?? 0) > 0) {
-        // Already sent back by an earlier ruling and not yet rerun: one rerun covers both.
         await this.deps.ledger.setNodeState(state);
-        this.log(`${key}: already waiting to rerun; ruling ${ruling.ref.id} added to its feedback`);
+        this.log(`${key}: already waiting to rerun; this session's rulings added to its feedback`);
         continue;
       }
       await this.cancelLive(state);
       this.newGeneration(state);
-      const why = direct.includes(key) ? "consumed the overruled decision" : "downstream of a node that consumed it";
-      await this.deps.ledger.append({ kind: "reopened", nodeKey: key, summary: `ruling ${ruling.ref.id}: ${why}` });
+      await this.deps.ledger.append({ kind: "reopened", nodeKey: key, summary: `ruling session of ${rulings.length}: ${why}` });
       await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
       await this.deps.ledger.setNodeState(state);
-      this.log(`${key}: REOPENED by ruling ${ruling.ref.id} (${why})`);
+      this.log(`${key}: REOPENED by ruling (${why})`);
     }
-    this.log(`${decisionId}: overruled by ${ruling.ruledBy.id}; ${reopened.length} node(s) reopened`);
-    return { ruling, reopened, direct, downstream };
+    if (feedbackFor.size) this.log(`${feedbackFor.size} decision(s) overruled; ${result.reopened.length} node(s) reopened`);
+    return result;
   }
 
   /** Precedents in force, and how rulings have gone per decision class. */
@@ -640,7 +683,7 @@ export class Controller {
     const { events } = await this.deps.ledger.load();
     if (!events.some((e) => e.event.kind === "decided" || e.event.kind === "rule-ratified")) return undefined;
     const index = foldDecisions(events);
-    const visible = visibleTo(index, this.graph, node.key);
+    const visible = visibleTo(index, this.graph, node.key, this.spec.decisions?.handover ?? "direct");
     const precedents = foldPrecedents(events, index);
     if (visible.length === 0 && precedents.length === 0) return undefined;
     const run = `${stepId}-g${state.generation ?? 0}r${state.round}`;
@@ -651,7 +694,7 @@ export class Controller {
     };
     // Rules before cases: an agent should meet the house rules first.
     if (precedents.length) await hand("precedents-in-force", renderPrecedents(precedents), "precedentsInForce", "precedents");
-    if (visible.length) await hand("decisions-in-force", renderInForce(visible), "decisionsInForce", "decisions");
+    if (visible.length) await hand("decisions-in-force", renderInForce(visible, { nodeKey: node.key, stepId }), "decisionsInForce", "decisions");
     return manifestOf(visible, precedents);
   }
 
@@ -683,7 +726,11 @@ export class Controller {
       return { failure: `${step.id}: the decision artifact (${artifact.ref}) is not a JSON list of decisions. Write a JSON array, empty if you made none.` };
     }
     const role = this.spec.roles[step.role];
+    const rules = foldPrecedents((await this.deps.ledger.load()).events)
+      .filter((p) => p.authority === "standing")
+      .map((p) => ({ id: p.ref.id, class: p.class }));
     return normalizeDecisions(raw, {
+      rules,
       engagement: this.spec.name,
       nodeKey: node.key,
       role: step.role,
@@ -707,8 +754,27 @@ export class Controller {
       decisions: stored,
       ...(dropped.length ? { dropped } : {}),
     });
-    this.log(`${node.key}: ${step.id} recorded ${stored.length} decision(s)${dropped.length ? `, ${dropped.length} refused` : ""}`);
-    for (const d of dropped) this.log(`${node.key}:   refused ${d}`);
+    // A decision that only applies a standing rule is filed under that rule, out of the review queue.
+    const filed = stored.filter((d) => d.applies);
+    for (const d of filed) {
+      await this.deps.ledger.append({
+        kind: "ruled",
+        ruling: {
+          ref: { kind: "ruling", id: `${d.ref.id}#r1` },
+          decision: { ...d.ref },
+          outcome: "confirm",
+          effect: "this-decision",
+          ruledBy: { kind: "actor", id: `rule/${d.applies!.id}` },
+          ruledAt: new Date().toISOString(),
+          via: "standing-rule",
+        },
+      });
+    }
+    this.log(
+      `${node.key}: ${step.id} recorded ${stored.length} decision(s)` +
+        `${filed.length ? `, ${filed.length} filed under a standing rule` : ""}${dropped.length ? `, ${dropped.length} note(s)` : ""}`,
+    );
+    for (const d of dropped) this.log(`${node.key}:   ${d}`);
   }
 
   async summary(): Promise<SettleSummary> {

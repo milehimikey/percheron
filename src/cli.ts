@@ -7,7 +7,8 @@
  *   percheron status   <engagement.yaml> [--json]
  *   percheron reopen   <engagement.yaml> <node> --reason "<why>"
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
- *   percheron decisions <engagement.yaml> [--all] [--json]
+ *   percheron decisions <engagement.yaml> [--all] [--json] [--template]
+ *   percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]
  *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --overrule-with "<text>" | --except) [--reason "<why>"] [--class-wide] [--by <name>] [--dry-run]
  *   percheron precedents <engagement.yaml> [--json]
  *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--from <decision-id>] [--by <name>]
@@ -37,6 +38,7 @@ import { formatIssues, validateSpecFile } from "./controller/spec-loader.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
 import { readPidFile, removePidFile, stopPid, writePidFile } from "./pidfile.js";
 import { buildRuntime } from "./run.js";
+import { parseReviewFile, reviewTemplate } from "./controller/review-file.js";
 
 const USAGE = [
   "usage:",
@@ -45,7 +47,8 @@ const USAGE = [
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback]   (controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
-  "  percheron decisions <engagement.yaml> [--all] [--json]   (the review queue; --all includes ruled and superseded)",
+  "  percheron decisions <engagement.yaml> [--all] [--json] [--template]   (the review queue; --all includes ruled and superseded; --template prints a review file to fill in)",
+  "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; controller stopped)",
   "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (controller stopped)",
   "  percheron precedents <engagement.yaml> [--json]          (rules in force, and how rulings have gone per decision class)",
   "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--from <decision-id>] [--by <name>]   (a standing rule; controller stopped)",
@@ -206,6 +209,10 @@ async function decisions(file: string, args: string[]): Promise<number> {
     process.stdout.write(JSON.stringify(shown, null, 2) + "\n");
     return 0;
   }
+  if (args.includes("--template")) {
+    process.stdout.write(reviewTemplate(rt.spec.name, all.filter((d) => d.status === "in-force")));
+    return 0;
+  }
   const waiting = all.filter((d) => d.status === "in-force").length;
   process.stdout.write(`${rt.spec.name}: ${waiting} decision(s) awaiting a ruling, ${all.length} on the ledger\n`);
   for (const d of shown) {
@@ -219,6 +226,34 @@ async function decisions(file: string, args: string[]): Promise<number> {
         d.rulings.map((u) => `  ruled ${u.outcome} by ${u.ruledBy.id}${u.reason ? `: ${u.reason}` : ""}\n`).join(""),
     );
   }
+  return 0;
+}
+
+async function ruleBatch(file: string, args: string[]): Promise<number> {
+  const review = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
+  if (!review) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  const { inputs, skipped, problems } = parseReviewFile(await readFile(review, "utf8"));
+  if (problems.length) {
+    process.stderr.write(`percheron: ${review}: ${problems.length} problem(s), nothing recorded\n${problems.map((p) => `  ${p}`).join("\n")}\n`);
+    return 1;
+  }
+  if (inputs.length === 0) {
+    process.stdout.write(`${review}: no rulings filled in (${skipped} left empty)\n`);
+    return 0;
+  }
+  const dryRun = args.includes("--dry-run");
+  const rt = await buildRuntime(file);
+  const res = await rt.controller.ruleMany(inputs, { dryRun });
+  const count = (o: string) => res.rulings.filter((r) => r.outcome === o).length;
+  process.stdout.write(
+    `${dryRun ? "would record" : "recorded"} ${res.rulings.length} ruling(s): confirm ${count("confirm")}, exception ${count("confirm-with-exception")}, overrule ${count("overrule")}; ${skipped} left empty\n` +
+      `${dryRun ? "would reopen" : "reopened"} ${res.reopened.length} node(s)` +
+      (res.reopened.length ? `: consumed an overruled decision [${res.direct.join(", ")}]${res.downstream.length ? `, downstream [${res.downstream.join(", ")}]` : ""}` : "") +
+      "\n",
+  );
   return 0;
 }
 
@@ -272,7 +307,7 @@ async function precedents(file: string, args: string[]): Promise<number> {
   process.stdout.write(`\nrulings per decision class (overrule rate = overrules / ruled; exceptions are not overrules)\n`);
   for (const r of res.rates) {
     const rate = r.overruleRate === null ? "   n/a" : `${(r.overruleRate * 100).toFixed(0).padStart(5)}%`;
-    process.stdout.write(`  ${r.class.padEnd(20)} ${String(r.decisions).padStart(3)} decision(s) · confirm ${r.confirm} · exception ${r.exception} · overrule ${r.overrule} · unruled ${r.unruled} · rate ${rate}\n`);
+    process.stdout.write(`  ${r.class.padEnd(20)} ${String(r.decisions).padStart(3)} decision(s) · confirm ${r.confirm} · exception ${r.exception} · overrule ${r.overrule} · filed under a rule ${r.byRule} · unruled ${r.unruled} · rate ${rate}\n`);
   }
   return 0;
 }
@@ -327,6 +362,8 @@ async function main(argv: string[]): Promise<number> {
       return decisions(file, rest);
     case "rule":
       return rule(file, rest);
+    case "rule-batch":
+      return ruleBatch(file, rest);
     case "precedents":
       return precedents(file, rest);
     case "precedent-add":

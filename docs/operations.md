@@ -169,6 +169,42 @@ checkout-2026-11/place-hold/hold-expiry-unit  v1  [in-force]
 `--all` adds decisions that are already ruled or superseded. `--json` prints the same data
 for a script.
 
+### A review session
+
+Rule on many decisions in one sitting with a review file.
+
+`percheron decisions <spec> --template > review.yaml` writes one entry per waiting decision,
+with its question, options and basis as comments and an empty `ruling`.
+
+```yaml
+by: operator
+rulings:
+  - decision: "checkout-2026-11/place-hold/hold-expiry-unit"
+    # class field-shape · costly to undo · confidence medium · consumed by 2 node(s)
+    # Q: Is a hold's expiry stored as a duration or as a timestamp?
+    # * duration: Days from placement
+    #   timestamp: An absolute expiry time
+    # basis: slices/place-hold.md:31
+    ruling: overrule
+    choice: timestamp
+    reason: "the pickup notice quotes the date"
+```
+
+Fill in `ruling` with `confirm`, `except` or `overrule`. An overrule takes `choice` (one of
+the options) or `own` (your own option, in quotes). `except` and `overrule` need a `reason`.
+`classWide: true` makes the ruling a case precedent. Leave `ruling` empty to skip an entry;
+it stays in the queue.
+
+`percheron rule-batch <spec> review.yaml --dry-run` checks the file and prints which nodes
+would be reopened. Without `--dry-run` it records every ruling and then reopens each
+affected node once, with all the rulings that touch it as feedback. If any line is wrong,
+nothing is recorded.
+
+Prefer this to ruling one at a time. Each single `rule --overrule` reopens nodes there and
+then; a batch reopens each node once however many of its decisions you overruled.
+
+### One decision at a time
+
 `percheron rule <spec> <decision-id> --confirm` records that the choice stands.
 
 `percheron rule <spec> <decision-id> --except --reason "<why>"` records that the choice
@@ -208,6 +244,15 @@ rulings per decision class (overrule rate = overrules / ruled; exceptions are no
   actor                  6 decision(s) · confirm 1 · exception 1 · overrule 4 · unruled 0 · rate    67%
 ```
 
+An agent that records a decision only to show how it applied a standing rule names the rule
+in the decision's `applies` field. If that rule is in force for the decision's class, the
+decision is filed under the rule: it shows as confirmed by `rule/<id>` under
+`decisions --all`, it does not appear in the review queue, and it is counted as "filed under
+a rule", outside the overrule rate. You can still rule on it by id. A decision whose
+`applies` names no such rule goes to the queue as usual, and the `decided` event says so.
+Read the filed ones now and then: an agent can cite a rule for a choice the rule does not
+settle.
+
 A class with a high rate is one where agents are missing a rule. Write it as a standing
 rule and watch whether the rate falls on the next work. A falling rate only means something
 if you are still reading the decisions; a class nobody rules on shows `n/a`, not zero.
@@ -216,7 +261,11 @@ Three things to know when reading the ledger:
 
 - A `decided` event holds one step's whole batch. Its `dropped` list names every decision
   the controller refused and why: no basis, a class the spec does not declare, a choice
-  that is not one of the options.
+  that is not one of the options. It also notes an `applies` claim that was not accepted.
+- A task is handed its own node's decisions, those of the nodes it directly depends on, and
+  any made engagement-wide. On a rerun, the step's own earlier decisions are marked `yours`
+  with their keys, so the agent records a repeated question under the same key instead of
+  adding a second decision.
 - A `dispatched` event's `inputs.decisions` lists the decisions that task was handed, with
   versions. This is how an overrule finds the work to redo.
 - An agent can still absorb a choice without being handed it, for example by reading a

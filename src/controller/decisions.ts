@@ -103,10 +103,12 @@ export function upstreamOf(graph: WorkGraph, nodeKey: string): Set<string> {
 
 /**
  * The decisions a task on this node must treat as settled: its own, those made
- * upstream of it, and any made for a scope wider than one node.
+ * by the nodes it depends on, and any made for a scope wider than one node.
+ * `reach` says how far back "depends on" goes: `direct` is the nodes named in
+ * `dependsOn`, `upstream` is everything behind them as well.
  */
-export function visibleTo(index: DecisionIndex, graph: WorkGraph, nodeKey: string): DecisionState[] {
-  const upstream = upstreamOf(graph, nodeKey);
+export function visibleTo(index: DecisionIndex, graph: WorkGraph, nodeKey: string, reach: "direct" | "upstream" = "direct"): DecisionState[] {
+  const upstream = reach === "upstream" ? upstreamOf(graph, nodeKey) : new Set(graph.nodes.find((n) => n.key === nodeKey)?.dependsOn ?? []);
   return [...index.values()]
     .filter((st) => st.status !== "superseded")
     .filter((st) => st.originNode === nodeKey || upstream.has(st.originNode) || st.record.scope.level !== "node")
@@ -191,23 +193,29 @@ export interface ClassRate {
   confirm: number;
   exception: number;
   overrule: number;
-  /** Overrules over ruled decisions; null when none has been ruled. Exceptions are not overrules. */
+  /** Filed as applying a standing rule and never opened by a person. Not part of the rate. */
+  byRule: number;
+  /** Overrules over decisions a person ruled on; null when there are none. Exceptions are not overrules. */
   overruleRate: number | null;
 }
 
 /**
  * The measure of whether agents are deciding better: per decision class, how
- * the latest ruling on each decision came out. Superseded decisions are left
- * out. A class nobody has ruled on has no rate, which is different from zero.
+ * the latest ruling by a person on each decision came out. Superseded
+ * decisions are left out, and so are decisions filed under a standing rule
+ * that no person has looked at: counting those would let the rate fall just
+ * because agents cite rules. A class nobody has ruled on has no rate, which
+ * is different from zero.
  */
 export function classRates(index: DecisionIndex): ClassRate[] {
   const out = new Map<string, ClassRate>();
   for (const st of index.values()) {
     if (st.status === "superseded") continue;
-    const r = out.get(st.record.class) ?? { class: st.record.class, decisions: 0, unruled: 0, confirm: 0, exception: 0, overrule: 0, overruleRate: null };
+    const r = out.get(st.record.class) ?? { class: st.record.class, decisions: 0, unruled: 0, confirm: 0, exception: 0, overrule: 0, byRule: 0, overruleRate: null };
     r.decisions += 1;
-    const last = st.rulings.at(-1);
-    if (!last) r.unruled += 1;
+    const last = st.rulings.filter((u) => u.via !== "standing-rule").at(-1);
+    if (!last && st.rulings.length) r.byRule += 1;
+    else if (!last) r.unruled += 1;
     else if (last.outcome === "confirm") r.confirm += 1;
     else if (last.outcome === "confirm-with-exception") r.exception += 1;
     else r.overrule += 1;
@@ -220,17 +228,25 @@ export function classRates(index: DecisionIndex): ClassRate[] {
   return [...out.values()].sort((a, b) => b.decisions - a.decisions || a.class.localeCompare(b.class));
 }
 
-/** The file an agent reads: what is settled, and who settled it. */
-export function renderInForce(states: DecisionState[]): string {
+/**
+ * The file an agent reads: what is settled, and who settled it. `self` is the
+ * node and step being dispatched: its own earlier decisions are marked so a
+ * rerun reuses their keys instead of recording the same question twice.
+ */
+export function renderInForce(states: DecisionState[], self?: { nodeKey: string; stepId: string }): string {
+  const mine = (st: DecisionState) => !!self && st.originNode === self.nodeKey && st.originStep === self.stepId;
   return JSON.stringify(
     {
       note:
         "Decisions in force for this work. Treat each as settled. One a human has ruled on must not be re-decided; " +
-        "if you believe it is wrong, say so in your report and carry on with it.",
+        "if you believe it is wrong, say so in your report and carry on with it. " +
+        "An entry marked `yours` is one this step recorded on an earlier attempt: if you face that question again and no person has ruled on it, " +
+        "record it under the same `key`; do not invent a new key for it.",
       decisions: states.map((st) => {
         const last = st.rulings.at(-1);
         return {
           id: st.record.ref.id,
+          ...(mine(st) ? { yours: true, key: st.record.ref.id.split("/").at(-1) } : {}),
           version: st.record.ref.version,
           class: st.record.class,
           question: st.record.question,
@@ -350,6 +366,8 @@ export interface NormalizeContext {
   run: Ref;
   /** The spec's closed class set; absent means any class is accepted. */
   classes?: string[];
+  /** Standing rules in force, for checking an `applies` claim. */
+  rules?: Array<{ id: string; class: string }>;
   now: string;
 }
 
@@ -393,8 +411,16 @@ export function normalizeDecisions(raw: unknown[], ctx: NormalizeContext): { rec
     if (!(REVERSIBILITY as readonly string[]).includes(r["reversibility"] as string)) return drop(`\`reversibility\` must be one of ${REVERSIBILITY.join(", ")}`);
     const level = r["scope"] === undefined ? "node" : r["scope"];
     if (level !== "node" && level !== "engagement") return drop("`scope` must be `node` or `engagement`");
+    // A claim to be applying a standing rule is kept only when that rule is in force for this class.
+    let applies: string | undefined;
+    if (r["applies"] !== undefined) {
+      const rule = (ctx.rules ?? []).find((x) => x.id === r["applies"]);
+      if (rule && rule.class === r["class"]) applies = rule.id;
+      else dropped.push(`${label}: \`applies\` names no standing rule in force for class "${r["class"]}"; the decision is kept and goes to review`);
+    }
     seen.add(r["key"]);
     records.push({
+      ...(applies ? { applies: { kind: "rule" as const, id: applies } } : {}),
       ref: { kind: "decision", id: `${ctx.engagement}/${ctx.nodeKey}/${r["key"]}`, version: "1" },
       class: r["class"],
       scope:

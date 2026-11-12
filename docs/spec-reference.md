@@ -124,6 +124,8 @@ finished nodes should stay finished.
 |---|---|---|
 | `classes` | no | A non-empty list of slugs: the kinds of question an agent may record a decision under, for example `[naming, field-shape, invariant]`. A decision of any other class is refused and named in the ledger. Absent: any class is accepted. |
 
+| `handover` | no | `direct` (default) or `upstream`. Besides its own node's decisions and any made engagement-wide, a task is handed the decisions of the nodes it depends on. `direct` stops at the nodes named in its dependencies. `upstream` goes all the way back, which grows quickly on a deep graph. |
+
 Keep the list short and stable. Rates and precedent are counted per class, so a class that
 changes meaning makes its history useless.
 

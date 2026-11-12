@@ -77,6 +77,13 @@ export interface DecisionRecord {
   madeBy: { role: string; model?: string; run: Ref };
   decidedAt: string;
   supersedes?: Ref;
+  /**
+   * The standing rule this decision only applies. The agent claims it; the
+   * controller keeps the claim only when that rule is in force for the same
+   * class, and then files the decision as confirmed by the rule, out of the
+   * review queue. A person can still open it and overrule it.
+   */
+  applies?: Ref;
 }
 
 export const RULING_OUTCOMES = ["confirm", "overrule", "confirm-with-exception"] as const;
