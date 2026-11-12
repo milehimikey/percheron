@@ -5,7 +5,8 @@
  * is treated as absent so a crashed controller never blocks the next run.
  */
 
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 
 export function pidAlive(pid: number): boolean {
   try {
@@ -30,6 +31,8 @@ export async function readPidFile(path: string): Promise<number | null> {
 }
 
 export async function writePidFile(path: string, pid: number): Promise<void> {
+  // A first run has no state directory yet; nothing else creates it before this.
+  await mkdir(dirname(path), { recursive: true });
   await writeFile(path, `${pid}\n`, "utf8");
 }
 

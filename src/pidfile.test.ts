@@ -20,3 +20,11 @@ test("pid file: written, read back while alive, stale when the pid is dead, abse
   await removePidFile(path); // idempotent
   assert.equal(await readPidFile(path), null);
 });
+
+test("pid file: a first run creates the state directory it lives in", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "percheron-pid-"));
+  const path = join(dir, "not-yet", "there", "controller-x.pid");
+  await writePidFile(path, process.pid);
+  assert.equal(await readPidFile(path), process.pid);
+  await removePidFile(path);
+});
