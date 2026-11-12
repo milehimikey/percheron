@@ -27,8 +27,19 @@ record it (see `decisions.md` in your reading list).
 - Leave the frontmatter as it is: `status: draft`, `version: 1`. You do not review or ratify.
 - Remove every template placeholder and guidance comment from your doc.
 
+## When the doc is already written
+If the slice doc in your reading list is a full document and not a stub, you are **revising**
+it, and your facts include a `change` saying what in the model changed. Then:
+- Change only what that model change requires: the fields, invariants, scenarios, error
+  flows and dependencies it touches. Add what is new; correct what it makes wrong.
+- Leave every other sentence exactly as it is. Do not reword, reorder, renumber or tidy.
+  Existing invariant ids keep their numbers; new invariants take the next free number.
+- Leave the frontmatter alone, including `status`, `version` and the shipped and conformed
+  fields.
+- Record a decision for each choice the revision forced, as for a new doc.
+
 ## Rules
-- Write ONLY `slices/<key>.md`. Never edit the model, the constitution, another slice's doc,
+- Write ONLY the slice doc you were given (`slices/<key>.md`, wherever the model keeps it). Never edit the model, the constitution, another slice's doc,
   or anything else.
 - The model is the source for what exists: commands, events, views and who reads what. If
   you conclude the model itself is wrong or missing something (an event that should exist,
