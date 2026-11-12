@@ -8,7 +8,10 @@
  *   percheron reopen   <engagement.yaml> <node> --reason "<why>"
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
  *   percheron decisions <engagement.yaml> [--all] [--json]
- *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --except) [--reason "<why>"] [--by <name>] [--dry-run]
+ *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --overrule-with "<text>" | --except) [--reason "<why>"] [--class-wide] [--by <name>] [--dry-run]
+ *   percheron precedents <engagement.yaml> [--json]
+ *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--from <decision-id>] [--by <name>]
+ *   percheron precedent-retire <engagement.yaml> <rule-id> --reason "<why>" [--by <name>]
  *   percheron stop     <engagement.yaml>
  *
  * validate: static spec validation — ok/issues with severity, exact field path
@@ -43,7 +46,10 @@ const USAGE = [
   "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback]   (controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
   "  percheron decisions <engagement.yaml> [--all] [--json]   (the review queue; --all includes ruled and superseded)",
-  "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --except) [--reason \"<why>\"] [--by <name>] [--dry-run]   (controller stopped)",
+  "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (controller stopped)",
+  "  percheron precedents <engagement.yaml> [--json]          (rules in force, and how rulings have gone per decision class)",
+  "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--from <decision-id>] [--by <name>]   (a standing rule; controller stopped)",
+  "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (controller stopped)",
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
   "",
 ].join("\n");
@@ -218,12 +224,14 @@ async function decisions(file: string, args: string[]): Promise<number> {
 
 async function rule(file: string, args: string[]): Promise<number> {
   const id = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
-  const outcomes = [args.includes("--confirm"), args.includes("--overrule"), args.includes("--except")].filter(Boolean).length;
+  const overruling = args.includes("--overrule") || args.includes("--overrule-with");
+  const outcomes = [args.includes("--confirm"), overruling, args.includes("--except")].filter(Boolean).length;
   if (!id || outcomes !== 1) {
     process.stderr.write(USAGE);
     return 2;
   }
   const replacementChoice = flag(args, "--overrule");
+  const replacementText = flag(args, "--overrule-with");
   const reason = flag(args, "--reason");
   const by = flag(args, "--by");
   const dryRun = args.includes("--dry-run");
@@ -231,8 +239,10 @@ async function rule(file: string, args: string[]): Promise<number> {
   const res = await rt.controller.rule(
     id,
     {
-      outcome: args.includes("--confirm") ? "confirm" : args.includes("--overrule") ? "overrule" : "confirm-with-exception",
+      outcome: args.includes("--confirm") ? "confirm" : overruling ? "overrule" : "confirm-with-exception",
       ...(replacementChoice ? { replacementChoice } : {}),
+      ...(replacementText ? { replacementText } : {}),
+      ...(args.includes("--class-wide") ? { effect: "class-in-scope" as const } : {}),
       ...(reason ? { reason } : {}),
       ...(by ? { by } : {}),
     },
@@ -246,6 +256,52 @@ async function rule(file: string, args: string[]): Promise<number> {
           "\n"
         : ""),
   );
+  return 0;
+}
+
+async function precedents(file: string, args: string[]): Promise<number> {
+  const rt = await buildRuntime(file, { log: () => {} });
+  await rt.controller.plan();
+  const res = await rt.controller.precedents();
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+    return 0;
+  }
+  process.stdout.write(`${rt.spec.name}: ${res.precedents.length} precedent(s) in force\n`);
+  for (const p of res.precedents) process.stdout.write(`\n${p.ref.id}  [${p.authority}]  class ${p.class}\n  ${p.statement}\n`);
+  process.stdout.write(`\nrulings per decision class (overrule rate = overrules / ruled; exceptions are not overrules)\n`);
+  for (const r of res.rates) {
+    const rate = r.overruleRate === null ? "   n/a" : `${(r.overruleRate * 100).toFixed(0).padStart(5)}%`;
+    process.stdout.write(`  ${r.class.padEnd(20)} ${String(r.decisions).padStart(3)} decision(s) · confirm ${r.confirm} · exception ${r.exception} · overrule ${r.overrule} · unruled ${r.unruled} · rate ${rate}\n`);
+  }
+  return 0;
+}
+
+async function precedentAdd(file: string, args: string[]): Promise<number> {
+  const cls = flag(args, "--class");
+  const text = flag(args, "--text");
+  if (!cls || !text) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  const from = args.flatMap((a, i) => (a === "--from" && args[i + 1] ? [args[i + 1] as string] : []));
+  const by = flag(args, "--by");
+  const rt = await buildRuntime(file);
+  const rule = await rt.controller.addStandingRule({ class: cls, statement: text, ...(from.length ? { from } : {}), ...(by ? { by } : {}) });
+  process.stdout.write(`standing rule ${rule.ref.id} is in force\n`);
+  return 0;
+}
+
+async function precedentRetire(file: string, args: string[]): Promise<number> {
+  const id = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
+  const reason = flag(args, "--reason");
+  if (!id || !reason) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  const rt = await buildRuntime(file);
+  await rt.controller.retireRule(id, reason, flag(args, "--by"));
+  process.stdout.write(`standing rule ${id} retired\n`);
   return 0;
 }
 
@@ -271,6 +327,12 @@ async function main(argv: string[]): Promise<number> {
       return decisions(file, rest);
     case "rule":
       return rule(file, rest);
+    case "precedents":
+      return precedents(file, rest);
+    case "precedent-add":
+      return precedentAdd(file, rest);
+    case "precedent-retire":
+      return precedentRetire(file, rest);
     case "stop":
       return stop(file);
     default:

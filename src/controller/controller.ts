@@ -29,11 +29,15 @@ import { fileURLToPath } from "node:url";
 
 import type { Adapter, TaskRequest, TaskRef, WorkspaceRef } from "../contracts/adapter.js";
 import type { Artifact, ExitKind } from "../contracts/core.js";
-import type { DecisionRecord, InputManifest, Ruling, RulingOutcome } from "../contracts/decision.js";
+import type { DecisionRecord, InputManifest, Precedent, Ruling, RulingOutcome } from "../contracts/decision.js";
 import {
   admit,
+  classRates,
   foldDecisions,
+  foldPrecedents,
   manifestOf,
+  renderPrecedents,
+  type ClassRate,
   normalizeDecisions,
   parseDecisionArtifact,
   renderInForce,
@@ -466,7 +470,16 @@ export class Controller {
    */
   async rule(
     decisionId: string,
-    input: { outcome: RulingOutcome; replacementChoice?: string; reason?: string; effect?: Ruling["effect"]; by?: string; via?: Ruling["via"] },
+    input: {
+      outcome: RulingOutcome;
+      replacementChoice?: string;
+      /** The human's own option, when none of the agent's was right. Overrule only. */
+      replacementText?: string;
+      reason?: string;
+      effect?: Ruling["effect"];
+      by?: string;
+      via?: Ruling["via"];
+    },
     opts: { dryRun?: boolean } = {},
   ): Promise<{ ruling: Ruling; reopened: string[]; direct: string[]; downstream: string[] }> {
     if (!this.graph) await this.plan();
@@ -476,10 +489,19 @@ export class Controller {
     if (!st) throw new Error(`rule: no decision "${decisionId}" on the ledger`);
     if (st.status === "superseded") throw new Error(`rule: "${decisionId}" is superseded; the step that made it no longer makes it`);
     if (input.outcome !== "confirm" && !input.reason?.trim()) throw new Error(`rule: ${input.outcome} needs a reason; it becomes the rerun's feedback and the precedent's text`);
+    let written: Ruling["replacementOption"];
     if (input.outcome === "overrule") {
       const ids = st.record.options.map((o) => o.id);
-      if (!input.replacementChoice || !ids.includes(input.replacementChoice)) throw new Error(`rule: overrule needs a replacement choice, one of: ${ids.join(", ")}`);
-      if (input.replacementChoice === st.record.choice) throw new Error(`rule: "${input.replacementChoice}" is already the choice in force; use confirm`);
+      if (input.replacementText?.trim()) {
+        if (input.replacementChoice) throw new Error("rule: give an existing option or your own text, not both");
+        let n = 1;
+        while (ids.includes(`human-${n}`)) n += 1;
+        written = { id: `human-${n}`, text: input.replacementText.trim() };
+        input = { ...input, replacementChoice: written.id };
+      } else {
+        if (!input.replacementChoice || !ids.includes(input.replacementChoice)) throw new Error(`rule: overrule needs a replacement choice, one of: ${ids.join(", ")}; or your own text`);
+        if (input.replacementChoice === st.record.choice) throw new Error(`rule: "${input.replacementChoice}" is already the choice in force; use confirm`);
+      }
     }
     const previousChoice = st.record.choice;
     const ruling: Ruling = {
@@ -487,6 +509,7 @@ export class Controller {
       decision: { ...st.record.ref },
       outcome: input.outcome,
       ...(input.outcome === "overrule" && input.replacementChoice ? { replacementChoice: input.replacementChoice } : {}),
+      ...(written ? { replacementOption: written } : {}),
       ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
       effect: input.effect ?? "this-decision",
       ruledBy: { kind: "actor", id: `human/${input.by ?? "operator"}` },
@@ -516,9 +539,17 @@ export class Controller {
     for (const key of reopened) {
       const node = this.graph.nodes.find((n) => n.key === key)!;
       const state = states.get(key)!;
+      // Several rulings may land on one node before it runs again; the rerun must hear all of them.
+      const earlier = state.refs["lastCheckFailure"];
+      state.refs["lastCheckFailure"] = earlier?.startsWith("ruling on decision ") ? `${earlier}\n\n${feedback}` : feedback;
+      if (state.stepId === null && !state.terminal && (state.generation ?? 0) > 0) {
+        // Already sent back by an earlier ruling and not yet rerun: one rerun covers both.
+        await this.deps.ledger.setNodeState(state);
+        this.log(`${key}: already waiting to rerun; ruling ${ruling.ref.id} added to its feedback`);
+        continue;
+      }
       await this.cancelLive(state);
       this.newGeneration(state);
-      state.refs["lastCheckFailure"] = feedback;
       const why = direct.includes(key) ? "consumed the overruled decision" : "downstream of a node that consumed it";
       await this.deps.ledger.append({ kind: "reopened", nodeKey: key, summary: `ruling ${ruling.ref.id}: ${why}` });
       await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
@@ -527,6 +558,57 @@ export class Controller {
     }
     this.log(`${decisionId}: overruled by ${ruling.ruledBy.id}; ${reopened.length} node(s) reopened`);
     return { ruling, reopened, direct, downstream };
+  }
+
+  /** Precedents in force, and how rulings have gone per decision class. */
+  async precedents(): Promise<{ precedents: Precedent[]; rates: ClassRate[] }> {
+    const { events } = await this.deps.ledger.load();
+    const index = foldDecisions(events);
+    return { precedents: foldPrecedents(events, index), rates: classRates(index) };
+  }
+
+  /**
+   * Operator action: a person writes a standing rule for a class of decision.
+   * It is in force at once (the person writing it is the one ratifying it) and
+   * is handed to every later dispatch. It does not reopen anything: rule on the
+   * decisions it contradicts to send their work back.
+   */
+  async addStandingRule(input: { class: string; statement: string; by?: string; from?: string[] }): Promise<Precedent> {
+    const classes = this.spec.decisions?.classes;
+    if (classes && !classes.includes(input.class)) throw new Error(`precedent: class "${input.class}" is not one of the engagement's decision classes (${classes.join(", ")})`);
+    if (!input.statement.trim()) throw new Error("precedent: the rule needs a statement");
+    const { events } = await this.deps.ledger.load();
+    const index = foldDecisions(events);
+    const rulings = (input.from ?? []).flatMap((id) => {
+      const st = index.get(id);
+      if (!st) throw new Error(`precedent: no decision "${id}" on the ledger`);
+      return st.rulings.map((r) => ({ ...r.ref }));
+    });
+    const n = events.filter((e) => e.event.kind === "rule-proposed").length + 1;
+    const by = { kind: "actor" as const, id: `human/${input.by ?? "operator"}` };
+    const rule: Precedent = {
+      ref: { kind: "rule", id: `${this.spec.name}/${input.class}/${n}` },
+      class: input.class,
+      scope: { level: "engagement", ref: { kind: "engagement", id: this.spec.name } },
+      statement: input.statement.trim(),
+      turnedOn: (input.from ?? []).map((id) => index.get(id)!.record.question),
+      support: { rulings, confirm: 0, overrule: 0, exception: 0 },
+      authority: "standing",
+      validFrom: new Date().toISOString(),
+    };
+    await this.deps.ledger.append({ kind: "rule-proposed", rule });
+    await this.deps.ledger.append({ kind: "rule-ratified", rule: { ...rule.ref }, by });
+    this.log(`${rule.ref.id}: standing rule ratified by ${by.id}`);
+    return rule;
+  }
+
+  /** Operator action: a standing rule no longer holds. It stays on the record and stops being handed out. */
+  async retireRule(ruleId: string, reason: string, by?: string): Promise<void> {
+    const { precedents } = await this.precedents();
+    if (!precedents.some((p) => p.authority === "standing" && p.ref.id === ruleId)) throw new Error(`precedent: no standing rule "${ruleId}" in force`);
+    if (!reason.trim()) throw new Error("precedent: retiring a rule needs a reason");
+    await this.deps.ledger.append({ kind: "rule-retired", rule: { kind: "rule", id: ruleId }, by: { kind: "actor", id: `human/${by ?? "operator"}` }, reason: reason.trim() });
+    this.log(`${ruleId}: retired: ${reason.trim()}`);
   }
 
   /** Best effort: stop whatever a node has running before it is sent back. */
@@ -556,18 +638,21 @@ export class Controller {
     context: NodeContext,
   ): Promise<InputManifest | undefined> {
     const { events } = await this.deps.ledger.load();
-    if (!events.some((e) => e.event.kind === "decided")) return undefined;
-    const visible = visibleTo(foldDecisions(events), this.graph, node.key);
-    if (visible.length === 0) return undefined;
-    const body = renderInForce(visible);
-    let ref: string | undefined;
-    if (adapter.recordEvidence) {
-      const name = `decisions-in-force-${stepId}-g${state.generation ?? 0}r${state.round}.json`;
-      ref = await adapter.recordEvidence(node.key, name, body).catch(() => undefined);
-    }
-    if (ref) context.briefRefs = [...context.briefRefs, ref];
-    else context.facts["decisionsInForce"] = JSON.stringify(JSON.parse(body).decisions);
-    return manifestOf(visible);
+    if (!events.some((e) => e.event.kind === "decided" || e.event.kind === "rule-ratified")) return undefined;
+    const index = foldDecisions(events);
+    const visible = visibleTo(index, this.graph, node.key);
+    const precedents = foldPrecedents(events, index);
+    if (visible.length === 0 && precedents.length === 0) return undefined;
+    const run = `${stepId}-g${state.generation ?? 0}r${state.round}`;
+    const hand = async (name: string, body: string, fact: string, key: string) => {
+      const ref = adapter.recordEvidence ? await adapter.recordEvidence(node.key, `${name}-${run}.json`, body).catch(() => undefined) : undefined;
+      if (ref) context.briefRefs = [...context.briefRefs, ref];
+      else context.facts[fact] = JSON.stringify(JSON.parse(body)[key]);
+    };
+    // Rules before cases: an agent should meet the house rules first.
+    if (precedents.length) await hand("precedents-in-force", renderPrecedents(precedents), "precedentsInForce", "precedents");
+    if (visible.length) await hand("decisions-in-force", renderInForce(visible), "decisionsInForce", "decisions");
+    return manifestOf(visible, precedents);
   }
 
   /** A step that must write decisions is told how, and which classes the engagement allows. */

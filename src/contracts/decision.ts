@@ -95,6 +95,12 @@ export interface Ruling {
   outcome: RulingOutcome;
   /** An option id. Required for `overrule`. */
   replacementChoice?: string;
+  /**
+   * Present when none of the agent's options was right and the human wrote
+   * their own: the option is added to the record and `replacementChoice`
+   * names it. In the first replay this was nearly half of all overrules.
+   */
+  replacementOption?: DecisionOption;
   /** Required unless the outcome is `confirm`. It becomes the rerun's feedback and the precedent's text. */
   reason?: string;
   /** Whether this settles one decision or speaks to its whole class in scope. */
@@ -112,6 +118,8 @@ export interface Precedent {
   ref: Ref;
   class: string;
   scope: DecisionRecord["scope"];
+  /** The rule as an agent should read it: one or two sentences, in the human's words where there are any. */
+  statement: string;
   /** The facts the supporting rulings turned on, so a later case can be told apart. */
   turnedOn: string[];
   support: { rulings: Ref[]; confirm: number; overrule: number; exception: number };

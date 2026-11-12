@@ -184,6 +184,34 @@ reopened too, including one whose branch has merged, so read the list before you
 Add `--dry-run` to any of the three to see what would be recorded and reopened without
 writing anything. Add `--by <name>` to record who ruled; the default is `operator`.
 
+If none of the agent's options is right, write your own:
+`percheron rule <spec> <decision-id> --overrule-with "<your option>" --reason "<why>"`. The
+option is added to the record and becomes the choice.
+
+Add `--class-wide` to any ruling to make it a case precedent: later agents deciding a
+question of the same class are shown what you ruled and why.
+
+`percheron precedent-add <spec> --class <class> --text "<the rule>"` writes a standing rule.
+It is in force at once and is handed to every dispatch from then on. It does not reopen
+anything by itself; rule on the decisions it contradicts to send that work back. Add
+`--from <decision-id>` to record which decisions prompted it.
+
+`percheron precedent-retire <spec> <rule-id> --reason "<why>"` stops a standing rule being
+handed out. It stays on the ledger.
+
+`percheron precedents <spec>` lists the precedents in force, then one line per decision
+class: how many decisions, how the latest ruling on each came out, and the overrule rate.
+
+```
+rulings per decision class (overrule rate = overrules / ruled; exceptions are not overrules)
+  invariant             19 decision(s) · confirm 16 · exception 3 · overrule 0 · unruled 0 · rate     0%
+  actor                  6 decision(s) · confirm 1 · exception 1 · overrule 4 · unruled 0 · rate    67%
+```
+
+A class with a high rate is one where agents are missing a rule. Write it as a standing
+rule and watch whether the rate falls on the next work. A falling rate only means something
+if you are still reading the decisions; a class nobody rules on shows `n/a`, not zero.
+
 Three things to know when reading the ledger:
 
 - A `decided` event holds one step's whole batch. Its `dropped` list names every decision

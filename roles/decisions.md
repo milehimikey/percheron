@@ -33,6 +33,21 @@ If your reading list includes a `decisions-in-force` file, or your facts include
 on a question one of them already answers. If you believe one is wrong, say so in your
 report and follow it anyway. One marked with a ruling was settled by a person.
 
+## Precedents
+
+If your reading list includes a `precedents-in-force` file, or your facts include
+`precedentsInForce`, read it before you decide anything. It holds two kinds of entry:
+
+- A `standing` rule was written by a person for a whole class of question. Follow it. A
+  question it answers is not yours to decide, so do not record a decision on it.
+- A `case` is what a person ruled on one earlier question of that class. If your question
+  is the same kind, decide the same way and cite the case in your basis. If yours differs
+  in a way that matters, record your decision, cite the case, and say what differs.
+
+Precedents tell you how this project settles a kind of question. Expect them to change
+choices you would otherwise have made, and apply each one everywhere it bears, not only
+where it is easy.
+
 ## The artifact
 
 Write `decision.md` containing one JSON list and nothing else. Write `[]` if you made no

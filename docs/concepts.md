@@ -131,6 +131,21 @@ A ruling is final for agents. If the step that made a ruled decision runs again 
 it differently, the agent's version is not stored. Nothing is edited or deleted: an
 overrule is a new version, and the old one stays on the ledger.
 
+An overrule can also carry the person's own option when none of the agent's was right.
+
+**Precedent.** Rulings are also how later work learns. Two things are handed to every
+dispatch after they exist:
+
+- A **standing rule** is a rule a person writes for a whole class of decision, such as "a
+  repeated command succeeds and records nothing". Agents follow it and do not record
+  decisions on questions it answers. It stays in force until a person retires it, and a
+  retired rule stays on the ledger with the reason.
+- A **case** is a single ruling a person marked as speaking for its class. Agents decide
+  the same way when their question is the same kind, and cite it when they depart.
+
+The measure of whether this is working is the overrule rate per decision class: of the
+decisions in a class that a person has ruled on, the share that were overruled.
+
 The third ruling exists so that a narrow exception does not have to be recorded as an
 overrule. That keeps the overrule rate, counted per decision class, an honest measure of
 whether agents are deciding better over time.

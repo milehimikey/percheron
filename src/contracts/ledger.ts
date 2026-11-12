@@ -86,6 +86,8 @@ export type LedgerEvent =
   /** Repeated rulings generalised into a rule, awaiting a human. */
   | { kind: "rule-proposed"; rule: Precedent }
   | { kind: "rule-ratified"; rule: Ref; by: Ref }
+  /** A rule that no longer holds. It stays on the record with the reason; it is no longer handed out. */
+  | { kind: "rule-retired"; rule: Ref; by: Ref; reason: string }
   /** A scout pinned the context a later step will read. */
   | { kind: "brief-pinned"; nodeKey: string; stepId: string; sources: SourcePin[] }
   /** A translator saw something happen in an outside system. */

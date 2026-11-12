@@ -16,7 +16,7 @@ import type { DecisionRecord } from "../contracts/decision.js";
 import type { Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";
 import type { Provider } from "../contracts/provider.js";
 import { Controller } from "./controller.js";
-import { admit, foldDecisions, normalizeDecisions, parseDecisionArtifact, staleNodes, type DecisionIndex } from "./decisions.js";
+import { admit, classRates, foldDecisions, foldPrecedents, normalizeDecisions, parseDecisionArtifact, staleNodes, type DecisionIndex } from "./decisions.js";
 import type { EngagementSpec } from "./spec.js";
 
 class MemLedger implements Ledger {
@@ -310,4 +310,68 @@ test("the artifact parser reads a bare list, a fenced list, or a `decisions` key
   assert.equal(parseDecisionArtifact("no json here"), null);
   const { dropped } = normalizeDecisions([{ key: "Bad Key" }], { engagement: "t", nodeKey: "a", role: "r", run: { kind: "run", id: "x" }, now: "n" });
   assert.match(dropped[0]!, /`key` must be a slug/);
+});
+
+// ----- precedent -----
+
+test("a standing rule and a class-wide ruling are handed to every later dispatch, rules first", async () => {
+  const { adapter, ledger, controller, settle } = await setup(spec(["naming", "actor"]));
+  adapter.decisionText.set("a", idFormat("uuid"));
+  await assert.rejects(controller.addStandingRule({ class: "vibes", statement: "x" }), /not one of the engagement's decision classes/);
+  const rule = await controller.addStandingRule({ class: "actor", statement: "Every neighbour command is refused unless it comes from the signed-in neighbour it names.", by: "mk" });
+  assert.equal(rule.ref.id, "t/actor/1");
+
+  // Tick until a is done and nothing downstream has started, then rule class-wide with the human's own option.
+  for (let i = 0; i < 3; i++) await controller.tick();
+  assert.equal(ledger.nodes.get("a")?.terminal, "done");
+  const aFacts = adapter.for("a")[0]!.context.facts;
+  assert.deepEqual((JSON.parse(aFacts["precedentsInForce"]!) as Array<{ id: string }>).map((p) => p.id), ["t/actor/1"]);
+  assert.deepEqual(adapter.for("a")[0]!.inputs, { decisions: [], precedents: [{ kind: "rule", id: "t/actor/1" }] });
+
+  const res = await controller.rule(ID, { outcome: "overrule", replacementText: "Sequential numbers with a prefix", reason: "people read them aloud", effect: "class-in-scope" });
+  assert.equal(res.ruling.replacementChoice, "human-1");
+  assert.deepEqual(res.ruling.replacementOption, { id: "human-1", text: "Sequential numbers with a prefix" });
+  await settle();
+
+  const now = foldDecisions(ledger.events).get(ID)!;
+  assert.deepEqual([now.record.choice, now.record.options.map((o) => o.id)], ["human-1", ["uuid", "slug", "human-1"]]);
+  const handed = JSON.parse(adapter.for("d").at(-1)!.context.facts["precedentsInForce"]!) as Array<{ id: string; authority: string; statement: string }>;
+  assert.deepEqual(handed.map((p) => [p.id, p.authority]), [["t/actor/1", "standing"], [`${ID}#case`, "case"]]);
+  assert.match(handed[1]!.statement, /a person ruled: Sequential numbers with a prefix\. Reason: people read them aloud/);
+  assert.deepEqual(adapter.for("d").at(-1)!.inputs?.precedents, [{ kind: "rule", id: "t/actor/1" }, { kind: "rule", id: `${ID}#case` }]);
+  assert.equal(adapter.for("c").length, 1, "c ran before the ruling and never consumed the decision, so it is not redone");
+
+  // A second overrule before the node reruns adds to the feedback instead of replacing it.
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "slug", reason: "first" });
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "uuid", reason: "second thoughts" });
+  const fb = ledger.nodes.get("a")!.refs["lastCheckFailure"]!;
+  assert.match(fb, /Reason: first\./);
+  assert.match(fb, /Reason: second thoughts\./);
+
+  await controller.retireRule("t/actor/1", "sign-in moved to the gateway");
+  assert.deepEqual((await controller.precedents()).precedents.map((p) => p.ref.id), [`${ID}#case`]);
+  await assert.rejects(controller.retireRule("t/actor/1", "again"), /no standing rule/);
+});
+
+test("the overrule rate is counted per class from the latest ruling, and exceptions are not overrules", () => {
+  const at = "2026-11-11T00:00:00Z";
+  const named = (id: string, cls: string): DecisionRecord => ({ ...rec(id, "x"), class: cls });
+  const ruled = (id: string, n: number, outcome: "confirm" | "overrule" | "confirm-with-exception"): LedgerEventRecord => ({
+    at,
+    event: { kind: "ruled", ruling: { ref: { kind: "ruling", id: `${id}#r${n}` }, decision: { kind: "decision", id }, outcome, ...(outcome === "overrule" ? { replacementChoice: "y" } : { reason: "r" }), effect: "this-decision", ruledBy: { kind: "actor", id: "human/x" }, ruledAt: at, via: "cli" } },
+  });
+  const events: LedgerEventRecord[] = [
+    { at, event: { kind: "decided", nodeKey: "a", stepId: "implement", decisions: [named("t/a/1", "naming"), named("t/a/2", "naming"), named("t/a/3", "naming"), named("t/a/4", "actor"), named("t/a/5", "actor")] } },
+    ruled("t/a/1", 1, "confirm"),
+    ruled("t/a/2", 1, "overrule"),
+    ruled("t/a/3", 1, "confirm-with-exception"),
+    ruled("t/a/4", 1, "overrule"),
+    ruled("t/a/4", 2, "confirm"),
+  ];
+  const rates = classRates(foldDecisions(events));
+  assert.deepEqual(rates, [
+    { class: "naming", decisions: 3, unruled: 0, confirm: 1, exception: 1, overrule: 1, overruleRate: 1 / 3 },
+    { class: "actor", decisions: 2, unruled: 1, confirm: 1, exception: 0, overrule: 0, overruleRate: 0 },
+  ]);
+  assert.deepEqual(foldPrecedents(events), [], "rulings on one decision only are not precedent");
 });

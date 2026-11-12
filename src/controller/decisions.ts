@@ -13,6 +13,7 @@ import {
   type DecisionRecord,
   type DecisionStatus,
   type InputManifest,
+  type Precedent,
   type Ruling,
 } from "../contracts/decision.js";
 import type { LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";
@@ -69,8 +70,10 @@ export function foldDecisions(events: LedgerEventRecord[]): DecisionIndex {
       if (!st) continue;
       st.rulings.push(event.ruling);
       if (event.ruling.outcome === "overrule" && event.ruling.replacementChoice) {
+        const added = event.ruling.replacementOption;
         st.record = {
           ...st.record,
+          ...(added && !st.record.options.some((o) => o.id === added.id) ? { options: [...st.record.options, added] } : {}),
           choice: event.ruling.replacementChoice,
           ref: { ...st.record.ref, version: String(versionOf(st.record.ref) + 1) },
         };
@@ -110,8 +113,111 @@ export function visibleTo(index: DecisionIndex, graph: WorkGraph, nodeKey: strin
     .sort((a, b) => a.record.ref.id.localeCompare(b.record.ref.id));
 }
 
-export function manifestOf(states: DecisionState[]): InputManifest {
-  return { decisions: states.map((st) => ({ kind: "decision", id: st.record.ref.id, version: st.record.ref.version ?? "1" })) };
+export function manifestOf(states: DecisionState[], precedents: Precedent[] = []): InputManifest {
+  return {
+    decisions: states.map((st) => ({ kind: "decision", id: st.record.ref.id, version: st.record.ref.version ?? "1" })),
+    ...(precedents.length ? { precedents: precedents.map((p) => ({ ...p.ref })) } : {}),
+  };
+}
+
+/**
+ * The precedents in force, from the ledger alone.
+ *  - A ruling made class-wide is a case precedent: what a person decided once
+ *    on this kind of question, and why. The latest class-wide ruling on a
+ *    decision is the one that counts.
+ *  - A rule a person wrote and ratified is a standing rule, until retired.
+ * Standing rules come first; within each kind, by class.
+ */
+export function foldPrecedents(events: LedgerEventRecord[], index: DecisionIndex = foldDecisions(events)): Precedent[] {
+  const standing = new Map<string, Precedent>();
+  const ratified = new Set<string>();
+  const retired = new Set<string>();
+  const cases = new Map<string, Precedent>();
+  for (const { event } of events) {
+    if (event.kind === "rule-proposed") standing.set(event.rule.ref.id, event.rule);
+    else if (event.kind === "rule-ratified") ratified.add(event.rule.id);
+    else if (event.kind === "rule-retired") retired.add(event.rule.id);
+    else if (event.kind === "ruled" && event.ruling.effect === "class-in-scope") {
+      const st = index.get(event.ruling.decision.id);
+      if (!st) continue;
+      const r = event.ruling;
+      const chosenId = r.outcome === "overrule" && r.replacementChoice ? r.replacementChoice : st.record.choice;
+      const chosen = [...st.record.options, ...(r.replacementOption ? [r.replacementOption] : [])].find((o) => o.id === chosenId);
+      cases.set(st.record.ref.id, {
+        ref: { kind: "rule", id: `${st.record.ref.id}#case` },
+        class: st.record.class,
+        scope: { level: "engagement", ref: { kind: "engagement", id: st.record.ref.id.split("/")[0] ?? "" } },
+        statement:
+          `Asked "${st.record.question}", a person ruled: ${chosen?.text ?? chosenId}.` +
+          (r.reason ? ` ${r.outcome === "confirm-with-exception" ? "Exception" : "Reason"}: ${r.reason}` : ""),
+        turnedOn: [st.record.question],
+        support: {
+          rulings: [{ ...r.ref }],
+          confirm: Number(r.outcome === "confirm"),
+          overrule: Number(r.outcome === "overrule"),
+          exception: Number(r.outcome === "confirm-with-exception"),
+        },
+        authority: "case",
+        validFrom: r.ruledAt,
+      });
+    }
+  }
+  const byClass = (a: Precedent, b: Precedent) => a.class.localeCompare(b.class) || a.ref.id.localeCompare(b.ref.id);
+  return [
+    ...[...standing.values()].filter((p) => ratified.has(p.ref.id) && !retired.has(p.ref.id)).sort(byClass),
+    ...[...cases.values()].sort(byClass),
+  ];
+}
+
+/** The file an agent reads: the house rules, then what was ruled on earlier questions of each kind. */
+export function renderPrecedents(precedents: Precedent[]): string {
+  return JSON.stringify(
+    {
+      note:
+        "Precedents for this work. A `standing` rule was written and ratified by a person: follow it, and do not record a decision on a question it answers. " +
+        "A `case` is what a person ruled on one earlier question of that class: follow it when your question is the same kind; " +
+        "if yours differs in a way that matters, record a decision, cite the case in its basis, and say what differs.",
+      precedents: precedents.map((p) => ({ id: p.ref.id, authority: p.authority, class: p.class, statement: p.statement })),
+    },
+    null,
+    2,
+  );
+}
+
+export interface ClassRate {
+  class: string;
+  decisions: number;
+  unruled: number;
+  confirm: number;
+  exception: number;
+  overrule: number;
+  /** Overrules over ruled decisions; null when none has been ruled. Exceptions are not overrules. */
+  overruleRate: number | null;
+}
+
+/**
+ * The measure of whether agents are deciding better: per decision class, how
+ * the latest ruling on each decision came out. Superseded decisions are left
+ * out. A class nobody has ruled on has no rate, which is different from zero.
+ */
+export function classRates(index: DecisionIndex): ClassRate[] {
+  const out = new Map<string, ClassRate>();
+  for (const st of index.values()) {
+    if (st.status === "superseded") continue;
+    const r = out.get(st.record.class) ?? { class: st.record.class, decisions: 0, unruled: 0, confirm: 0, exception: 0, overrule: 0, overruleRate: null };
+    r.decisions += 1;
+    const last = st.rulings.at(-1);
+    if (!last) r.unruled += 1;
+    else if (last.outcome === "confirm") r.confirm += 1;
+    else if (last.outcome === "confirm-with-exception") r.exception += 1;
+    else r.overrule += 1;
+    out.set(st.record.class, r);
+  }
+  for (const r of out.values()) {
+    const ruled = r.confirm + r.exception + r.overrule;
+    r.overruleRate = ruled ? r.overrule / ruled : null;
+  }
+  return [...out.values()].sort((a, b) => b.decisions - a.decisions || a.class.localeCompare(b.class));
 }
 
 /** The file an agent reads: what is settled, and who settled it. */
@@ -171,7 +277,8 @@ export function staleNodes(
   const consumed = consumedVersions(events);
   const started = (key: string) => {
     const s = states.get(key);
-    return !!s && (s.stepId !== null || s.terminal !== undefined);
+    // A node already sent back and waiting to rerun has started: it has work that rests on the decision.
+    return !!s && (s.stepId !== null || s.terminal !== undefined || (s.generation ?? 0) > 0);
   };
   const direct = new Set<string>();
   for (const node of graph.nodes) {
