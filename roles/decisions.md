@@ -35,8 +35,14 @@ report and follow it anyway. One marked with a ruling was settled by a person.
 
 An entry marked `yours` is a decision this same step recorded on an earlier attempt, and you
 are now redoing the work. If a person has ruled on it, it is settled like any other. If no
-one has, and you face the same question again, record it again under the same `key`, with
-whatever choice you now make. Do not give an old question a new key.
+one has, it stays in force and still awaits a ruling, whether or not you mention it:
+
+- If you keep the choice, you need not record it again.
+- If you now choose differently, record it again under the same `key` with the new choice.
+  Do not give an old question a new key.
+- If the question no longer arises, because the work changed and the choice is no longer in
+  it, withdraw it: add `{ "key": "<its key>", "withdrawn": true }` to your list. Do not
+  withdraw a decision whose choice is still in your work.
 
 ## Precedents
 

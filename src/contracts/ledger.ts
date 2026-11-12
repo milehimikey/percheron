@@ -76,11 +76,14 @@ export type LedgerEvent =
   | { kind: "reopened"; nodeKey: string; summary: string }
   /**
    * The decisions one agent step recorded, as one batch. A later batch from
-   * the same node and step replaces the earlier one: a decision it no longer
-   * names is superseded, unless a human has ruled on it. `dropped` names what
-   * was refused at the boundary and why (no basis, unknown class).
+   * the same node and step adds to the earlier ones and may revise them by
+   * key. A decision the step does not name again stays in force: a rerun that
+   * only revises its work keeps its earlier choices without restating them,
+   * and those choices still need a ruling. Only a decision the step names in
+   * `withdrawn` is superseded, and never one a human has ruled on. `dropped`
+   * names what was refused at the boundary and why (no basis, unknown class).
    */
-  | { kind: "decided"; nodeKey: string; stepId: string; decisions: DecisionRecord[]; dropped?: string[] }
+  | { kind: "decided"; nodeKey: string; stepId: string; decisions: DecisionRecord[]; dropped?: string[]; withdrawn?: string[] }
   /** A human (or a ratified standing rule) confirmed or overruled a decision. */
   | { kind: "ruled"; ruling: Ruling }
   /** Repeated rulings generalised into a rule, awaiting a human. */

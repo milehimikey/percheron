@@ -37,9 +37,13 @@ const versionOf = (ref: Ref): number => Number(ref.version ?? "1") || 1;
  *  - a decision a human has ruled on is not replaced by an agent's rerun;
  *  - a rerun that makes the same choice keeps the version, a different choice
  *    raises it (work that consumed the old one is now stale);
- *  - an unruled decision this step made before and no longer makes is superseded.
+ *  - a decision this step made before and does not name again stays in force.
+ *    The first feature run lost 17 live decisions from the review queue to
+ *    the opposite rule: a rerun that revises a doc keeps its earlier choices
+ *    without restating them;
+ *  - an unruled decision this step explicitly withdraws is superseded.
  */
-export function admit(index: DecisionIndex, nodeKey: string, stepId: string, incoming: DecisionRecord[]): DecisionRecord[] {
+export function admit(index: DecisionIndex, nodeKey: string, stepId: string, incoming: DecisionRecord[], withdrawn: string[] = []): DecisionRecord[] {
   const stored: DecisionRecord[] = [];
   const named = new Set<string>();
   for (const rec of incoming) {
@@ -55,7 +59,7 @@ export function admit(index: DecisionIndex, nodeKey: string, stepId: string, inc
   for (const st of index.values()) {
     if (st.originNode !== nodeKey || st.originStep !== stepId) continue;
     if (named.has(st.record.ref.id) || st.rulings.length > 0 || st.status !== "in-force") continue;
-    st.status = "superseded";
+    if (withdrawn.includes(st.record.ref.id)) st.status = "superseded";
   }
   return stored;
 }
@@ -64,7 +68,7 @@ export function foldDecisions(events: LedgerEventRecord[]): DecisionIndex {
   const index: DecisionIndex = new Map();
   for (const { event } of events) {
     if (event.kind === "decided") {
-      admit(index, event.nodeKey, event.stepId, event.decisions);
+      admit(index, event.nodeKey, event.stepId, event.decisions, event.withdrawn);
     } else if (event.kind === "ruled") {
       const st = index.get(event.ruling.decision.id);
       if (!st) continue;
@@ -377,15 +381,18 @@ const isStr = (v: unknown): v is string => typeof v === "string" && v.trim().len
  * Turn what the agent wrote into records, refusing what does not qualify. A
  * refusal names the entry and the reason; nothing is repaired by guessing.
  */
-export function normalizeDecisions(raw: unknown[], ctx: NormalizeContext): { records: DecisionRecord[]; dropped: string[] } {
+export function normalizeDecisions(raw: unknown[], ctx: NormalizeContext): { records: DecisionRecord[]; dropped: string[]; withdrawn: string[] } {
   const records: DecisionRecord[] = [];
   const dropped: string[] = [];
+  const withdrawn: string[] = [];
   const seen = new Set<string>();
   raw.forEach((entry, i) => {
     const r = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
     const label = isStr(r["key"]) ? r["key"] : `#${i + 1}`;
     const drop = (why: string) => void dropped.push(`${label}: ${why}`);
     if (!isStr(r["key"]) || !/^[a-z0-9][a-z0-9._-]*$/.test(r["key"])) return drop("`key` must be a slug (lowercase letters, digits, . _ -)");
+    // An earlier decision the step no longer makes: the question went away.
+    if (r["withdrawn"] === true) return void withdrawn.push(`${ctx.engagement}/${ctx.nodeKey}/${r["key"]}`);
     if (seen.has(r["key"])) return drop("duplicate key in this batch");
     if (!isStr(r["class"])) return drop("missing `class`");
     if (ctx.classes && !ctx.classes.includes(r["class"])) return drop(`class "${r["class"]}" is not one of the engagement's decision classes (${ctx.classes.join(", ")})`);
@@ -440,5 +447,5 @@ export function normalizeDecisions(raw: unknown[], ctx: NormalizeContext): { rec
       decidedAt: ctx.now,
     });
   });
-  return { records, dropped };
+  return { records, dropped, withdrawn };
 }

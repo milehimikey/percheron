@@ -717,7 +717,7 @@ export class Controller {
     state: NodePipelineState,
     step: AgentStepSpec,
     artifacts: Artifact[],
-  ): Promise<{ records: DecisionRecord[]; dropped: string[] } | { failure: string } | null> {
+  ): Promise<{ records: DecisionRecord[]; dropped: string[]; withdrawn: string[] } | { failure: string } | null> {
     const artifact = artifacts.find((a) => a.kind === "decision");
     if (!artifact) return null;
     const { readFile } = await import("node:fs/promises");
@@ -742,9 +742,15 @@ export class Controller {
   }
 
   /** Store one step's batch. Versions are settled against what the ledger already holds. */
-  private async recordDecisions(node: WorkNode, step: AgentStepSpec, harvest: { records: DecisionRecord[]; dropped: string[] }): Promise<void> {
+  private async recordDecisions(node: WorkNode, step: AgentStepSpec, harvest: { records: DecisionRecord[]; dropped: string[]; withdrawn: string[] }): Promise<void> {
     const { events } = await this.deps.ledger.load();
-    const stored = admit(foldDecisions(events), node.key, step.id, harvest.records);
+    const index = foldDecisions(events);
+    // A withdrawal counts only for an unruled decision this same step made.
+    const withdrawn = harvest.withdrawn.filter((id) => {
+      const st = index.get(id);
+      return !!st && st.originNode === node.key && st.originStep === step.id && st.rulings.length === 0 && st.status === "in-force";
+    });
+    const stored = admit(index, node.key, step.id, harvest.records, withdrawn);
     const ignored = harvest.records.length - stored.length;
     const dropped = [...harvest.dropped, ...(ignored ? [`${ignored} decision(s) not stored: a human has already ruled on them`] : [])];
     await this.deps.ledger.append({
@@ -753,6 +759,7 @@ export class Controller {
       stepId: step.id,
       decisions: stored,
       ...(dropped.length ? { dropped } : {}),
+      ...(withdrawn.length ? { withdrawn } : {}),
     });
     // A decision that only applies a standing rule is filed under that rule, out of the review queue.
     const filed = stored.filter((d) => d.applies);
@@ -772,7 +779,7 @@ export class Controller {
     }
     this.log(
       `${node.key}: ${step.id} recorded ${stored.length} decision(s)` +
-        `${filed.length ? `, ${filed.length} filed under a standing rule` : ""}${dropped.length ? `, ${dropped.length} note(s)` : ""}`,
+        `${filed.length ? `, ${filed.length} filed under a standing rule` : ""}${withdrawn.length ? `, ${withdrawn.length} withdrawn` : ""}${dropped.length ? `, ${dropped.length} note(s)` : ""}`,
     );
     for (const d of dropped) this.log(`${node.key}:   ${d}`);
   }

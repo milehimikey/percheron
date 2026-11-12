@@ -274,12 +274,13 @@ const rec = (id: string, choice: string): DecisionRecord => ({
   decidedAt: "2026-11-11T00:00:00Z",
 });
 
-test("a rerun that changes an unruled choice raises the version; the same choice keeps it; a dropped one is superseded", () => {
+test("a rerun that changes an unruled choice raises the version; the same choice keeps it; only a withdrawn one is superseded", () => {
   const index: DecisionIndex = new Map();
-  admit(index, "a", "implement", [rec("t/a/one", "x"), rec("t/a/two", "x")]);
-  admit(index, "a", "implement", [rec("t/a/one", "x")]);
+  admit(index, "a", "implement", [rec("t/a/one", "x"), rec("t/a/two", "x"), rec("t/a/three", "x")]);
+  admit(index, "a", "implement", [rec("t/a/one", "x")], ["t/a/three"]);
   assert.equal(index.get("t/a/one")!.record.ref.version, "1");
-  assert.equal(index.get("t/a/two")!.status, "superseded");
+  assert.equal(index.get("t/a/two")!.status, "in-force", "not named again, not withdrawn: its choice is still in the work and still needs a ruling");
+  assert.equal(index.get("t/a/three")!.status, "superseded");
   const stored = admit(index, "a", "implement", [rec("t/a/one", "y")]);
   assert.equal(stored[0]!.ref.version, "2");
   admit(index, "a", "review", []);
@@ -462,4 +463,24 @@ test("handover: upstream hands a node everything behind it; the default is direc
   await near.settle();
   assert.deepEqual(near.adapter.for("d")[0]!.inputs?.decisions, [{ kind: "decision", id: ID, version: "1" }], "an engagement-wide decision reaches every node");
   assert.deepEqual(near.adapter.for("c")[0]!.inputs, undefined, "c was dispatched before a decided anything");
+});
+
+test("a rerun that restates nothing keeps its earlier decisions in the queue; a withdrawal removes one", async () => {
+  const { adapter, ledger, controller, settle } = await setup();
+  adapter.decisionText.set("a", two("uuid"));
+  await settle();
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "slug", reason: "emails" });
+  adapter.decisionText.set("a", "[]"); // the rerun revises its work and records nothing new
+  await settle();
+  const waiting = async () => (await controller.decisions()).filter((d) => d.status === "in-force").map((d) => d.record.ref.id);
+  assert.deepEqual(await waiting(), ["t/a/id-prefix"], "the unruled decision is still awaiting a ruling");
+
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "uuid", reason: "changed my mind" });
+  adapter.decisionText.set("a", JSON.stringify([{ key: "id-prefix", withdrawn: true }, { key: "id-format", withdrawn: true }]));
+  await settle();
+  assert.deepEqual(await waiting(), []);
+  const index = foldDecisions(ledger.events);
+  assert.equal(index.get("t/a/id-prefix")!.status, "superseded");
+  assert.equal(index.get(ID)!.status, "overruled", "a decision a person ruled on cannot be withdrawn by an agent");
+  assert.deepEqual(ledger.of("decided").filter((e) => e.nodeKey === "a").at(-1)!.withdrawn, ["t/a/id-prefix"]);
 });
