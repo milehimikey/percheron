@@ -53,6 +53,49 @@ Relative paths resolve against the directory the spec file is in.
 | `emBin` | no | The em binary. Default `em` on `PATH`. |
 | `branchPrefix` | no | A branch name fragment such as `percheron/`. Nodes then build on `<prefix><key>` instead of em's `impl/<key>`. Letters, digits, `.`, `_`, `-`, `/` only. |
 
+### work.config for the workplan provider
+
+Use this provider when no domain tool describes the work. The graph comes from a plain YAML
+file that a person maintains.
+
+| Key | Required | Rule |
+|---|---|---|
+| `file` | yes | Path to the plan file, relative to the spec's directory. |
+
+The plan file:
+
+```yaml
+workplanVersion: "0.1"
+defaults:
+  base: main                 # branch every node is cut from
+  branchPrefix: shape/       # a node works on <branchPrefix><key>
+  briefs: [constitution.md]  # read first by every node's agents
+nodes:
+  - key: network
+    title: Network and firewall
+    briefs: [stacks/network/README.md]
+  - key: database
+    dependsOn: [network]
+    facts: { stateful: "true" }
+    hold: waiting on the account    # remove the line to release the node
+```
+
+| Node key | Required | Rule |
+|---|---|---|
+| `key` | yes | A slug, unique in the plan. |
+| `title` | no | Shown to the agent and in logs. |
+| `dependsOn` | no | Keys of nodes that must finish first. An unknown key or a cycle is refused before anything runs. |
+| `briefs` | no | Files the node's agents read first, after `defaults.briefs`. Write them as the agent's workspace sees them, relative to the repository root. |
+| `facts` | no | A mapping of names to strings, handed to the agent as facts. |
+| `branch`, `base` | no | Override the defaults for this node. |
+| `hold` | no | A reason the node must not start. |
+
+The provider records the business states named under `transitions` in
+`<plan file>.state.json`, beside the plan. Two state names mean something to the controller
+when it starts from an empty ledger: a node recorded as `merged` is treated as done, and one
+recorded as `awaiting-merge` goes back to its gate. Name your gate-cleared state `merged` if
+finished nodes should stay finished.
+
 ## policy
 
 | Key | Required | Rule |

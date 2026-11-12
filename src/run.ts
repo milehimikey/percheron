@@ -23,6 +23,7 @@ import type { Provider } from "./contracts/provider.js";
 import { Controller } from "./controller/controller.js";
 import { FileLedger } from "./controller/file-ledger.js";
 import { loadSpecFile } from "./controller/spec-loader.js";
+import { WorkplanProvider } from "./providers/workplan.js";
 import type { SpecIssue } from "./controller/spec-loader.js";
 import type { EngagementSpec } from "./controller/spec.js";
 import { GitMergedObserver } from "./observers/git-merged.js";
@@ -59,8 +60,11 @@ export async function buildRuntime(
     case "em":
       provider = new EmProvider() as Provider<unknown>;
       break;
+    case "workplan":
+      provider = new WorkplanProvider() as Provider<unknown>;
+      break;
     default:
-      throw new Error(`run: no provider registered for "${spec.work.provider}" (known: em)`);
+      throw new Error(`run: no provider registered for "${spec.work.provider}" (known: em, workplan)`);
   }
   // The provider's config is opaque and path-bearing: resolve it where the spec lives.
   process.chdir(specDir);

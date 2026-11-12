@@ -1,5 +1,6 @@
 export * from "./contracts/index.js";
 export * from "./providers/em.js";
+export * from "./providers/workplan.js";
 export * from "./adapters/local-subagent.js";
 export * from "./controller/spec.js";
 export * from "./controller/controller.js";

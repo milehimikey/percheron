@@ -26,6 +26,10 @@ an em file directly; everything goes through `--json` commands with pinned schem
 | `nodeContext(config, node)` | Return the small set of things an agent on this node must read first and the named facts it needs. Keep it minimal; this is not a dumping ground. |
 | `onTransition(config, key, transition)` | The only write. Record the business state the spec's `transitions` block named, with any refs such as a branch or PR. Idempotent per node and state. |
 
+Two providers ship. `em` derives the graph from an event model. `workplan` derives it from
+a plain YAML list of nodes and dependencies, for work no domain tool describes; it is also
+the shortest example of the contract to read (`src/providers/workplan.ts`).
+
 Rules: read methods have no side effects. Business state names are the provider's own
 vocabulary; the controller writes them and compares them for equality, nothing more.
 
