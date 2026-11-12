@@ -107,9 +107,33 @@ was checked, a continuation note for whoever resumes, or the findings of a revie
 checks leave their full output. All of it lands under the adapter's state directory, per
 node, where a human at a gate can read it.
 
-**Operator actions.** Two commands exist for the human who runs the controller. `reopen`
+**Operator actions.** Three commands exist for the human who runs the controller. `reopen`
 un-escalates a node and sends it back through the pipeline in a new generation, carrying
-the failure or a note from the human as feedback. `reject` says no at a parked gate.
+the failure or a note from the human as feedback. `reject` says no at a parked gate. `rule`
+confirms or overrules a decision an agent recorded.
+
+**Decisions and rulings.** An agent step that declares a `decision` artifact may settle a
+choice the spec leaves open and carry on, as long as it leaves a record: the question, the
+options it weighed, the one it took, what that rests on, how sure the basis makes it, and
+how hard the choice is to undo. A decision with no basis is refused, the same way an
+uncited finding is. Later dispatches that could be affected are handed the decisions in
+force, and the ledger records exactly which versions each task was given.
+
+A person rules on the record afterwards, in one of three ways:
+
+| Ruling | Meaning | Effect |
+|---|---|---|
+| `confirm` | The choice stands. | Recorded. Nothing reruns. |
+| `confirm-with-exception` | The choice stands in general and is narrowed here. | Recorded with the reason. Nothing reruns. |
+| `overrule` | Another of the recorded options is the right one. | The decision gets the new choice and the next version. Every node that was handed the old version, the node that made it, and every started node downstream of those go back through the pipeline. No other node is touched. |
+
+A ruling is final for agents. If the step that made a ruled decision runs again and makes
+it differently, the agent's version is not stored. Nothing is edited or deleted: an
+overrule is a new version, and the old one stays on the ledger.
+
+The third ruling exists so that a narrow exception does not have to be recorded as an
+overrule. That keeps the overrule rate, counted per decision class, an honest measure of
+whether agents are deciding better over time.
 
 ## The evidence hierarchy
 

@@ -25,8 +25,23 @@
  *     in-engagement upstreams as ordering only.
  */
 
-import type { Adapter, TaskRequest, WorkspaceRef } from "../contracts/adapter.js";
-import type { ExitKind } from "../contracts/core.js";
+import { fileURLToPath } from "node:url";
+
+import type { Adapter, TaskRequest, TaskRef, WorkspaceRef } from "../contracts/adapter.js";
+import type { Artifact, ExitKind } from "../contracts/core.js";
+import type { DecisionRecord, InputManifest, Ruling, RulingOutcome } from "../contracts/decision.js";
+import {
+  admit,
+  foldDecisions,
+  manifestOf,
+  normalizeDecisions,
+  parseDecisionArtifact,
+  renderInForce,
+  reviewOrder,
+  staleNodes,
+  visibleTo,
+  type DecisionState,
+} from "./decisions.js";
 import type {
   AcceptanceObserver,
   Ledger,
@@ -42,6 +57,9 @@ import type {
   RouteTarget,
   StepSpec,
  JudgeStepSpec } from "./spec.js";
+
+/** The shipped contract fragment every step that declares a `decision` artifact is given. */
+const DECISIONS_CONTRACT = fileURLToPath(new URL("../../roles/decisions.md", import.meta.url));
 
 export interface ControllerDeps {
   provider: Provider<unknown>;
@@ -371,20 +389,7 @@ export class Controller {
     if (!state || state.terminal !== "escalated") {
       throw new Error(`reopen: "${nodeKey}" is not escalated (${state?.terminal ?? state?.stepId ?? "never started"})`);
     }
-    delete state.terminal;
-    delete state.activeTask;
-    delete state.groupTasks;
-    delete state.parked;
-    state.stepId = null;
-    state.round = 0;
-    delete state.rounds;
-    state.generation = (state.generation ?? 0) + 1;
-    // maxHops bounds ONE traversal of the pipeline. A reopen is a new traversal
-    // under a human's authority, so hops restart; the lifetime count stays on
-    // the record for reporting (benchmark: a reopened node at 15/16 hops died
-    // on its first step for nothing it did in this generation).
-    state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
-    state.hops = 0;
+    this.newGeneration(state);
     // The human may replace the recorded failure with their own context (the
     // cause was fixed elsewhere; what the retry must know) or clear it.
     if (opts.feedback === null) delete state.refs["lastCheckFailure"];
@@ -420,6 +425,205 @@ export class Controller {
     this.log(`${nodeKey}: gate ${gateStepId} REJECTED by human: ${reason}`);
     await this.route(node, state, gateStepId, step.on["failed"] ?? "escalate");
     await this.deps.ledger.setNodeState(state);
+  }
+
+  /**
+   * Send a node back to the start of the pipeline as a new generation: round
+   * and hops restart, spend and refs stay. maxHops bounds ONE traversal of the
+   * pipeline. A reopen is a new traversal under a human's authority, so hops
+   * restart; the lifetime count stays on the record for reporting (benchmark:
+   * a reopened node at 15/16 hops died on its first step for nothing it did in
+   * this generation).
+   */
+  private newGeneration(state: NodePipelineState): void {
+    delete state.terminal;
+    delete state.activeTask;
+    delete state.groupTasks;
+    delete state.parked;
+    state.stepId = null;
+    state.round = 0;
+    delete state.rounds;
+    state.generation = (state.generation ?? 0) + 1;
+    state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
+    state.hops = 0;
+  }
+
+  /** The review queue: every decision on the ledger, the ones awaiting a ruling first. */
+  async decisions(): Promise<Array<DecisionState & { consumers: number }>> {
+    const { events } = await this.deps.ledger.load();
+    return reviewOrder(foldDecisions(events), events);
+  }
+
+  /**
+   * Operator action: a human rules on a decision. `confirm` and
+   * `confirm-with-exception` are recorded and change nothing else. `overrule`
+   * replaces the choice, raises the decision's version, and sends back through
+   * the pipeline exactly the nodes whose work rests on the old version: those
+   * that were handed it at dispatch, the node that made it, and every started
+   * node downstream of either. Nodes that never consumed it are not touched.
+   * `dryRun` reports what would be reopened and writes nothing. Run it while
+   * the controller is stopped: the ledger has one writer.
+   */
+  async rule(
+    decisionId: string,
+    input: { outcome: RulingOutcome; replacementChoice?: string; reason?: string; effect?: Ruling["effect"]; by?: string; via?: Ruling["via"] },
+    opts: { dryRun?: boolean } = {},
+  ): Promise<{ ruling: Ruling; reopened: string[]; direct: string[]; downstream: string[] }> {
+    if (!this.graph) await this.plan();
+    const before = await this.deps.ledger.load();
+    const index = foldDecisions(before.events);
+    const st = index.get(decisionId);
+    if (!st) throw new Error(`rule: no decision "${decisionId}" on the ledger`);
+    if (st.status === "superseded") throw new Error(`rule: "${decisionId}" is superseded; the step that made it no longer makes it`);
+    if (input.outcome !== "confirm" && !input.reason?.trim()) throw new Error(`rule: ${input.outcome} needs a reason; it becomes the rerun's feedback and the precedent's text`);
+    if (input.outcome === "overrule") {
+      const ids = st.record.options.map((o) => o.id);
+      if (!input.replacementChoice || !ids.includes(input.replacementChoice)) throw new Error(`rule: overrule needs a replacement choice, one of: ${ids.join(", ")}`);
+      if (input.replacementChoice === st.record.choice) throw new Error(`rule: "${input.replacementChoice}" is already the choice in force; use confirm`);
+    }
+    const previousChoice = st.record.choice;
+    const ruling: Ruling = {
+      ref: { kind: "ruling", id: `${decisionId}#r${st.rulings.length + 1}` },
+      decision: { ...st.record.ref },
+      outcome: input.outcome,
+      ...(input.outcome === "overrule" && input.replacementChoice ? { replacementChoice: input.replacementChoice } : {}),
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      effect: input.effect ?? "this-decision",
+      ruledBy: { kind: "actor", id: `human/${input.by ?? "operator"}` },
+      ruledAt: new Date().toISOString(),
+      via: input.via ?? "cli",
+    };
+    if (input.outcome !== "overrule") {
+      if (!opts.dryRun) {
+        await this.deps.ledger.append({ kind: "ruled", ruling });
+        this.log(`${decisionId}: ${input.outcome} by ${ruling.ruledBy.id}`);
+      }
+      return { ruling, reopened: [], direct: [], downstream: [] };
+    }
+
+    const after = foldDecisions([...before.events, { at: ruling.ruledAt, event: { kind: "ruled", ruling } }]).get(decisionId)!;
+    const states = new Map(before.nodes.map((n) => [n.nodeKey, n]));
+    const { direct, downstream } = staleNodes(after, this.graph, before.events, states);
+    const reopened = [...direct, ...downstream];
+    if (opts.dryRun) return { ruling, reopened, direct, downstream };
+
+    await this.deps.ledger.append({ kind: "ruled", ruling });
+    const text = (id: string) => after.record.options.find((o) => o.id === id)?.text ?? id;
+    const feedback =
+      `ruling on decision ${decisionId} ("${after.record.question}"): a human overruled the choice ` +
+      `"${text(previousChoice)}" and chose "${text(after.record.choice)}" instead. Reason: ${ruling.reason}. ` +
+      `Redo the work that rested on the old choice; the decision is settled and must not be re-decided.`;
+    for (const key of reopened) {
+      const node = this.graph.nodes.find((n) => n.key === key)!;
+      const state = states.get(key)!;
+      await this.cancelLive(state);
+      this.newGeneration(state);
+      state.refs["lastCheckFailure"] = feedback;
+      const why = direct.includes(key) ? "consumed the overruled decision" : "downstream of a node that consumed it";
+      await this.deps.ledger.append({ kind: "reopened", nodeKey: key, summary: `ruling ${ruling.ref.id}: ${why}` });
+      await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
+      await this.deps.ledger.setNodeState(state);
+      this.log(`${key}: REOPENED by ruling ${ruling.ref.id} (${why})`);
+    }
+    this.log(`${decisionId}: overruled by ${ruling.ruledBy.id}; ${reopened.length} node(s) reopened`);
+    return { ruling, reopened, direct, downstream };
+  }
+
+  /** Best effort: stop whatever a node has running before it is sent back. */
+  private async cancelLive(state: NodePipelineState): Promise<void> {
+    const refs: TaskRef[] = [
+      ...(state.activeTask ? [state.activeTask] : []),
+      ...Object.values(state.groupTasks ?? {}).filter((g) => !g.exit).map((g) => g.ref),
+    ];
+    for (const ref of refs) {
+      const adapter = Object.values(this.deps.adapters).find((a) => a.info().id === ref.adapterId) ?? this.anyAdapter();
+      await adapter.cancel(ref).catch((err: unknown) => this.log(`${state.nodeKey}: could not cancel task ${ref.id}: ${(err as Error).message}`));
+    }
+  }
+
+  /**
+   * The decisions in force for a task on this node. They reach the agent as a
+   * file at the head of its reading list (or as a fact, on an adapter with no
+   * evidence store), and the manifest of exactly which versions were handed
+   * over goes on the task and on the ledger. Nothing in force: no file, no
+   * manifest.
+   */
+  private async decisionInputs(
+    node: WorkNode,
+    state: NodePipelineState,
+    stepId: string,
+    adapter: Adapter,
+    context: NodeContext,
+  ): Promise<InputManifest | undefined> {
+    const { events } = await this.deps.ledger.load();
+    if (!events.some((e) => e.event.kind === "decided")) return undefined;
+    const visible = visibleTo(foldDecisions(events), this.graph, node.key);
+    if (visible.length === 0) return undefined;
+    const body = renderInForce(visible);
+    let ref: string | undefined;
+    if (adapter.recordEvidence) {
+      const name = `decisions-in-force-${stepId}-g${state.generation ?? 0}r${state.round}.json`;
+      ref = await adapter.recordEvidence(node.key, name, body).catch(() => undefined);
+    }
+    if (ref) context.briefRefs = [...context.briefRefs, ref];
+    else context.facts["decisionsInForce"] = JSON.stringify(JSON.parse(body).decisions);
+    return manifestOf(visible);
+  }
+
+  /** A step that must write decisions is told how, and which classes the engagement allows. */
+  private decisionBrief(step: AgentStepSpec, context: NodeContext): void {
+    if (!step.produces.includes("decision")) return;
+    context.briefRefs = [...context.briefRefs, DECISIONS_CONTRACT];
+    const classes = this.spec.decisions?.classes;
+    if (classes) context.facts["decisionClasses"] = classes.join(",");
+  }
+
+  /**
+   * Read the `decision` artifact a step wrote. Returns the records to store
+   * and what was refused, or a failure when the artifact is not a list at all:
+   * a step that declares decisions and writes something unreadable has not met
+   * its exit contract.
+   */
+  private async harvestDecisions(
+    node: WorkNode,
+    state: NodePipelineState,
+    step: AgentStepSpec,
+    artifacts: Artifact[],
+  ): Promise<{ records: DecisionRecord[]; dropped: string[] } | { failure: string } | null> {
+    const artifact = artifacts.find((a) => a.kind === "decision");
+    if (!artifact) return null;
+    const { readFile } = await import("node:fs/promises");
+    const raw = parseDecisionArtifact(await readFile(artifact.ref, "utf8").catch(() => ""));
+    if (!raw) {
+      return { failure: `${step.id}: the decision artifact (${artifact.ref}) is not a JSON list of decisions. Write a JSON array, empty if you made none.` };
+    }
+    const role = this.spec.roles[step.role];
+    return normalizeDecisions(raw, {
+      engagement: this.spec.name,
+      nodeKey: node.key,
+      role: step.role,
+      ...(role?.model ? { model: role.model } : {}),
+      run: { kind: "run", id: this.taskKey(node, state, step.id) },
+      ...(this.spec.decisions?.classes ? { classes: this.spec.decisions.classes } : {}),
+      now: new Date().toISOString(),
+    });
+  }
+
+  /** Store one step's batch. Versions are settled against what the ledger already holds. */
+  private async recordDecisions(node: WorkNode, step: AgentStepSpec, harvest: { records: DecisionRecord[]; dropped: string[] }): Promise<void> {
+    const { events } = await this.deps.ledger.load();
+    const stored = admit(foldDecisions(events), node.key, step.id, harvest.records);
+    const ignored = harvest.records.length - stored.length;
+    const dropped = [...harvest.dropped, ...(ignored ? [`${ignored} decision(s) not stored: a human has already ruled on them`] : [])];
+    await this.deps.ledger.append({
+      kind: "decided",
+      nodeKey: node.key,
+      stepId: step.id,
+      decisions: stored,
+      ...(dropped.length ? { dropped } : {}),
+    });
+    this.log(`${node.key}: ${step.id} recorded ${stored.length} decision(s)${dropped.length ? `, ${dropped.length} refused` : ""}`);
+    for (const d of dropped) this.log(`${node.key}:   refused ${d}`);
   }
 
   async summary(): Promise<SettleSummary> {
@@ -611,12 +815,15 @@ export class Controller {
       // round number says (a reopened node restarts at round 0 WITH its history).
       const lastFail = state.refs["lastCheckFailure"];
       if (lastFail) context.facts["lastValidateFailure"] = lastFail;
+      this.decisionBrief(step, context);
+      const inputs = await this.decisionInputs(node, state, step.id, adapter, context);
       const request: TaskRequest = {
         idempotencyKey: this.taskKey(node, state, step.id),
         role: step.role,
         ...(role.model ? { model: role.model } : {}),
         contractRef: step.contractRef,
         context,
+        ...(inputs ? { inputs } : {}),
         workspace: ws,
         ...(step.readOnly ? { readOnly: true } : {}),
         produces: step.produces,
@@ -628,6 +835,7 @@ export class Controller {
         nodeKey: node.key,
         stepId: step.id,
         task: state.activeTask,
+        ...(inputs ? { inputs } : {}),
       });
       this.log(`${node.key}: dispatched ${step.id} (${step.role}) round ${state.round}`);
       return;
@@ -660,6 +868,15 @@ export class Controller {
       this.log(`${node.key}: ${step.id} violated guarantees: ${result.violations.join("; ")}`);
     }
 
+    // Decisions the step recorded. An unreadable decision artifact is a
+    // broken exit contract, the same as a missing one.
+    const harvest = exit === "failed" ? null : await this.harvestDecisions(node, state, step, result.artifacts);
+    if (harvest && "failure" in harvest) {
+      exit = "failed";
+      state.refs["lastCheckFailure"] = harvest.failure;
+      this.log(`${node.key}: ${step.id} exit demoted to failed: ${harvest.failure}`);
+    }
+
     // Harvest refs: a `pr` artifact's first line is the PR URL/branch ref.
     const pr = result.artifacts.find((a) => a.kind === "pr");
     if (pr) {
@@ -676,6 +893,7 @@ export class Controller {
       artifacts: result.artifacts,
     });
     this.log(`${node.key}: ${step.id} exited ${exit} (${result.artifacts.length} artifact(s))`);
+    if (harvest && "records" in harvest) await this.recordDecisions(node, step, harvest);
 
     // No post-exit budget guard: the budget is checked at dispatch (see
     // dispatchLimits) and enforced per task by the adapter. A finished task
@@ -723,19 +941,22 @@ export class Controller {
       });
       const context = await this.deps.provider.nodeContext(this.providerConfig, node);
       context.briefRefs = [...this.specBriefs(), ...context.briefRefs];
+      this.decisionBrief(m, context);
+      const inputs = await this.decisionInputs(node, state, m.id, adapter, context);
       const ref = await adapter.createTask({
         idempotencyKey: this.taskKey(node, state, m.id),
         role: m.role,
         ...(role.model ? { model: role.model } : {}),
         contractRef: m.contractRef,
         context,
+        ...(inputs ? { inputs } : {}),
         workspace: ws,
         ...(m.readOnly ? { readOnly: true } : {}),
         produces: m.produces,
         ...(limits && Object.keys(limits).length ? { limits } : {}),
       });
       state.groupTasks[m.id] = { ref };
-      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref });
+      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref, ...(inputs ? { inputs } : {}) });
       this.log(`${node.key}: dispatched ${m.id} (${m.role}) ‖ group of ${members.length}`);
     }
 
@@ -764,11 +985,17 @@ export class Controller {
         failureFeedback.push(this.violationFeedback(m.id, result.violations));
         this.log(`${node.key}: ${m.id} violated guarantees: ${result.violations.join("; ")}`);
       }
+      const harvest = exit === "failed" ? null : await this.harvestDecisions(node, state, m, result.artifacts);
+      if (harvest && "failure" in harvest) {
+        exit = "failed";
+        failureFeedback.push(harvest.failure);
+      }
       entry.exit = exit;
       await this.deps.ledger.append({
         kind: "exited", nodeKey: node.key, stepId: m.id, exit, artifacts: result.artifacts,
       });
       this.log(`${node.key}: ${m.id} exited ${exit} (group member)`);
+      if (harvest && "records" in harvest) await this.recordDecisions(node, m, harvest);
       if (exit === "failed") {
         const findings = result.artifacts.find((a) => a.kind === "findings");
         if (findings) {

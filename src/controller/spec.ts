@@ -152,6 +152,14 @@ export interface EngagementSpec {
   scheduling?: {
     maxConcurrent?: number;
   };
+  /**
+   * The decision loop. `classes` is the closed set of question kinds an agent
+   * may record a decision under; a decision of any other class is dropped at
+   * the boundary. Absent: any class is accepted.
+   */
+  decisions?: {
+    classes?: string[];
+  };
   budgets?: {
     /**
      * Node-wide cap. Checked AT DISPATCH: a step is not dispatched when the

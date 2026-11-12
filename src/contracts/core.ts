@@ -12,7 +12,11 @@
 export const EXIT_KINDS = ["done", "handoff", "blocked", "failed"] as const;
 export type ExitKind = (typeof EXIT_KINDS)[number];
 
-/** The three-artifact exit contract (L5), the two review products, and the judge's typed verdict. */
+/**
+ * The three-artifact exit contract (L5), the two review products, the judge's
+ * typed verdict, the decisions an agent made on the way (`decision`), and a
+ * scout's pinned context (`brief`).
+ */
 export const ARTIFACT_KINDS = [
   "pr",
   "findings",
@@ -20,6 +24,8 @@ export const ARTIFACT_KINDS = [
   "continuationNote",
   "report",
   "verdict",
+  "decision",
+  "brief",
 ] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 
@@ -31,6 +37,53 @@ export interface Artifact {
   sha256?: string;
   summary?: string;
 }
+
+/**
+ * What a `Ref` may name. Closed, like the exits: the identifier scheme is the
+ * join between the work record, the design, the code and the running system,
+ * and a join key that anyone may invent joins nothing.
+ */
+export const REF_KINDS = [
+  "engagement",
+  "node",
+  "step",
+  "run",
+  "decision",
+  "ruling",
+  "rule",
+  "spec",
+  "source",
+  "actor",
+  "repo",
+  "commit",
+  "pullRequest",
+  "symbol",
+  "service",
+  "deploy",
+  "signal",
+] as const;
+export type RefKind = (typeof REF_KINDS)[number];
+
+/**
+ * A stable reference to one thing, inside or outside percheron. `id` is
+ * deterministic (`<namespace>/<name>`, for example `toolshed/flag-neighbor`),
+ * never a database-generated value, so the same thing gets the same id from
+ * every translator and on every rebuild.
+ */
+export interface Ref {
+  kind: RefKind;
+  id: string;
+  /** Version or content hash where the thing is versioned (a decision's version, a commit SHA). */
+  version?: string;
+}
+
+/**
+ * How a link between two things is known. `observed`: the controller or a
+ * deterministic translator wrote it from a typed event. `inferred`: an actor
+ * claimed it. An inferred link is never silently promoted; a ruling or a
+ * check confirms it and the claim stays on the record.
+ */
+export type Basis = "observed" | "inferred";
 
 /** A versioned schema the controller pins and CI-checks (S4). */
 export interface SchemaRef {

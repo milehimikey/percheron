@@ -26,6 +26,7 @@ import type {
   BudgetSpend,
   ExitKind,
 } from "./core.js";
+import type { InputManifest } from "./decision.js";
 import type { NodeContext } from "./provider.js";
 
 export interface AdapterInfo {
@@ -38,11 +39,37 @@ export interface AdapterInfo {
   maxConcurrentTasks?: number;
 }
 
+/**
+ * One repository inside a workspace. A node that spans repositories has one
+ * member per repository; at most one should be writable under any single task
+ * credential.
+ */
+export interface WorkspaceMember {
+  /** `<host>/<owner>/<name>`, the same id a `Ref` of kind `repo` carries. */
+  repo: string;
+  /** Working branch the node's changes land on. */
+  branch?: string;
+  /** Base pinned to a commit when the workspace was provisioned. */
+  baseRevision?: string;
+  /** Where it is mounted inside the workspace. */
+  path?: string;
+  writable?: boolean;
+}
+
 export interface WorkspaceRef {
   id: string;
   kind: "worktree" | "branch" | "vm" | "container";
   /** Path, branch name, or environment id — adapter-interpreted. */
   location: string;
+  /**
+   * The commit the workspace held when last handed over. Two adapters do not
+   * share a filesystem: when a node's steps run on different adapters, the
+   * pushed branch at this revision is how the second one reaches the first
+   * one's work. Absent on a single-adapter engagement.
+   */
+  revision?: string;
+  /** Present when the node spans more than one repository. */
+  members?: WorkspaceMember[];
 }
 
 export interface TaskRequest {
@@ -59,6 +86,12 @@ export interface TaskRequest {
   /** Path to the role's node contract file (L1) — inputs/outputs/forbidden. */
   contractRef: string;
   context: NodeContext;
+  /**
+   * The decisions in force for this task, by id and version. The readable
+   * form travels in `context` (a file in `briefRefs`); this is the record of
+   * exactly what was handed over, for adapters that keep their own trace.
+   */
+  inputs?: InputManifest;
   workspace: WorkspaceRef;
   /** Reviewer/critic run read-only; adapters must enforce it (a guarantee,
    * not a request — the harness denies writes, the prompt doesn't ask). */

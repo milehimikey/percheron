@@ -21,6 +21,7 @@ Relative paths resolve against the directory the spec file is in.
 | `tools` | no | A mapping of tool id to version range or nested mapping. Carried for your CI; the controller does not check it. |
 | `policy` | no | See below |
 | `scheduling` | no | See below |
+| `decisions` | no | See below |
 | `roles` | yes | See below |
 | `adapters` | no | A mapping of adapter id to its config. When present, every adapter a role names must appear here. |
 | `pipeline` | yes | See below |
@@ -73,6 +74,15 @@ Relative paths resolve against the directory the spec file is in.
 | `dispatchWhen` | no | Only `upstreamsMerged && ready` is implemented. |
 | `maxConcurrent` | no | Positive integer. Default 4. Live, unparked nodes at once. |
 | `levels` | no | Only `orderingHintOnly`. Levels never gate dispatch. |
+
+## decisions
+
+| Key | Required | Rule |
+|---|---|---|
+| `classes` | no | A non-empty list of slugs: the kinds of question an agent may record a decision under, for example `[naming, field-shape, invariant]`. A decision of any other class is refused and named in the ledger. Absent: any class is accepted. |
+
+Keep the list short and stable. Rates and precedent are counted per class, so a class that
+changes meaning makes its history useless.
 
 ## roles
 
@@ -136,7 +146,7 @@ lint failure, is always the node's own and is never re-run.
 |---|---|---|
 | `role` | yes | A role declared under `roles`. |
 | `contract` | yes | Path to the role's contract file. A missing file is a warning. |
-| `produces` | yes | A non-empty list from the closed registry: `pr`, `findings`, `evidenceMap`, `continuationNote`, `report`. The agent must write each as a file; a missing one demotes the exit to `failed`. |
+| `produces` | yes | A non-empty list from the closed registry: `pr`, `findings`, `evidenceMap`, `continuationNote`, `report`, `verdict`, `decision`, `brief`. The agent must write each as a file; a missing one demotes the exit to `failed`. A step that lists `decision` is also given the shipped `roles/decisions.md`, which says when to record a decision and the JSON list to write; a `decision` file that is not a JSON list fails the step. |
 | `readOnly` | no | Boolean. The adapter denies writes. Use it for reviewers and critics. |
 | `parallelWith` | no | A list of other agent step ids. Every member lists the others, and all members have an identical `on` map. The group is dispatched together and joins when all exit: `failed` if any failed, else `blocked` if any blocked, else `done`. |
 | `on` | yes | Exits `done`, `handoff`, `blocked`, `failed`. |

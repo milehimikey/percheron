@@ -1,0 +1,72 @@
+# Recording decisions
+
+This step declares a `decision` artifact. Read this after your role contract.
+
+## When to record a decision
+
+You will meet choices the spec and the project's rules do not settle: a name, the shape of
+a field, which of two reasonable readings of a sentence is meant. When that happens, do not
+stop to ask and do not choose silently. Make the choice a careful engineer would make from
+what is written, carry on, and record it. A person will review the record afterwards and
+may overrule it, in which case the work that rested on it is redone.
+
+Record a decision when all of these are true:
+
+- More than one option is defensible.
+- The spec, the rules and the decisions already in force do not pick one.
+- Someone reviewing your work could reasonably have expected the other option.
+
+Do not record routine implementation detail that follows an established idiom in the repo.
+
+## When to stop instead
+
+Exit `blocked`, with the question in your continuation note, when either is true:
+
+- The choice cannot be undone once made (data is destroyed, something is published or
+  applied to a live system).
+- You are guessing. You cannot cite anything that favours one option over another.
+
+## Decisions already in force
+
+If your reading list includes a `decisions-in-force` file, or your facts include
+`decisionsInForce`, those decisions are settled. Follow them. Do not record a new decision
+on a question one of them already answers. If you believe one is wrong, say so in your
+report and follow it anyway. One marked with a ruling was settled by a person.
+
+## The artifact
+
+Write `decision.md` containing one JSON list and nothing else. Write `[]` if you made no
+decisions. An unreadable file fails the step.
+
+```json
+[
+  {
+    "key": "loan-id-format",
+    "class": "naming",
+    "question": "What form do loan ids take?",
+    "options": [
+      { "id": "uuid", "text": "Random UUIDs", "pro": "No coordination", "con": "Unreadable in emails" },
+      { "id": "slug", "text": "Readable slugs", "pro": "Readable", "con": "Needs a uniqueness check" }
+    ],
+    "choice": "uuid",
+    "basis": ["docs/model.md:12", "constitution.md:40"],
+    "confidence": "medium",
+    "reversibility": "costly",
+    "scope": "node",
+    "dependents": ["my-loans"]
+  }
+]
+```
+
+| Field | Rule |
+|---|---|
+| `key` | A short slug, unique within this node. Use the same key if you are asked to redo the work and face the same question. |
+| `class` | The kind of question. If your facts or briefing name the engagement's decision classes, use one of them; any other class is refused. |
+| `question` | One sentence. |
+| `options` | At least two, each with an `id` and `text`. Include the ones you rejected. |
+| `choice` | The `id` of the option you took. |
+| `basis` | At least one citation: `path:line`, a rule id, or a URL. A decision with no basis is refused. |
+| `confidence` | `low`, `medium` or `high`. How strongly the basis favours your choice, not how sure you feel. |
+| `reversibility` | `cheap`, `costly` or `irreversible`: what it takes to change this later. |
+| `scope` | `node` (default) or `engagement`, for a choice every node should follow. |
+| `dependents` | Optional. Keys of other nodes you believe will rest on this. |

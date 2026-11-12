@@ -145,6 +145,56 @@ The reason is recorded in the event log.
 gate. The gate's `failed` route runs, usually `escalate`. A note is recorded the same way,
 so a following `reopen` carries it to the implementer.
 
+## Decisions and rulings
+
+Decisions appear when a pipeline step lists `decision` under `produces`. Rule on them with
+the controller stopped.
+
+`percheron decisions <spec>` prints the review queue: decisions no one has ruled on,
+ordered by how hard each is to undo, then by how many nodes were handed it, then by how
+unsure the agent was. For each it shows the id, the question, every option with the chosen
+one starred, and the basis.
+
+```
+checkout-2026-11: 1 decision(s) awaiting a ruling, 3 on the ledger
+
+checkout-2026-11/place-hold/hold-expiry-unit  v1  [in-force]
+  class field-shape · costly to undo · confidence medium · consumed by 2 node(s) · made at place-hold/implement
+  Q: Is a hold's expiry stored as a duration or as a timestamp?
+  * duration: Days from placement
+    timestamp: An absolute expiry time
+  basis: slices/place-hold.md:31
+```
+
+`--all` adds decisions that are already ruled or superseded. `--json` prints the same data
+for a script.
+
+`percheron rule <spec> <decision-id> --confirm` records that the choice stands.
+
+`percheron rule <spec> <decision-id> --except --reason "<why>"` records that the choice
+stands with an exception. The reason is required.
+
+`percheron rule <spec> <decision-id> --overrule <option-id> --reason "<why>"` replaces the
+choice with another of the recorded options. The reason is required: it is what the redone
+work is told. The command prints the nodes it reopened, split into those that consumed the
+decision and those downstream of them. Each reopened node starts a new generation, as with
+`reopen`, and a running task on it is cancelled first. A node that is already done is
+reopened too, including one whose branch has merged, so read the list before you confirm.
+
+Add `--dry-run` to any of the three to see what would be recorded and reopened without
+writing anything. Add `--by <name>` to record who ruled; the default is `operator`.
+
+Three things to know when reading the ledger:
+
+- A `decided` event holds one step's whole batch. Its `dropped` list names every decision
+  the controller refused and why: no basis, a class the spec does not declare, a choice
+  that is not one of the options.
+- A `dispatched` event's `inputs.decisions` lists the decisions that task was handed, with
+  versions. This is how an overrule finds the work to redo.
+- An agent can still absorb a choice without being handed it, for example by reading a
+  merged neighbour's code. That dependency is not on the ledger and an overrule will not
+  find it. Check the neighbours of an overruled decision by eye.
+
 ## Workspace confinement
 
 Every agent task runs in the node's worktree. Two layers keep it there, and neither is a

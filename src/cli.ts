@@ -7,6 +7,8 @@
  *   percheron status   <engagement.yaml> [--json]
  *   percheron reopen   <engagement.yaml> <node> --reason "<why>"
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
+ *   percheron decisions <engagement.yaml> [--all] [--json]
+ *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --except) [--reason "<why>"] [--by <name>] [--dry-run]
  *   percheron stop     <engagement.yaml>
  *
  * validate: static spec validation — ok/issues with severity, exact field path
@@ -16,6 +18,11 @@
  *   rerun with the same spec and the same ledger continues. `--plan` derives
  *   and prints the graph without dispatching; `--once` runs a single tick.
  * status: the ledger's per-node view plus the settle summary.
+ * decisions: the review queue. Decisions agents recorded, the ones awaiting a
+ *   ruling first, ordered by how hard they are to undo.
+ * rule: confirm a decision, overrule it with another of its options, or confirm
+ *   it with an exception. An overrule reopens the nodes that consumed the old
+ *   choice and no others; `--dry-run` lists them and changes nothing.
  * stop: end the running controller for this spec and nothing else. Agents are
  *   detached and keep running; a running check is re-run on resume.
  */
@@ -35,6 +42,8 @@ const USAGE = [
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback]   (controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
+  "  percheron decisions <engagement.yaml> [--all] [--json]   (the review queue; --all includes ruled and superseded)",
+  "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --except) [--reason \"<why>\"] [--by <name>] [--dry-run]   (controller stopped)",
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
   "",
 ].join("\n");
@@ -182,6 +191,64 @@ async function reject(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
+async function decisions(file: string, args: string[]): Promise<number> {
+  const rt = await buildRuntime(file, { log: () => {} });
+  await rt.controller.plan();
+  const all = await rt.controller.decisions();
+  const shown = args.includes("--all") ? all : all.filter((d) => d.status === "in-force");
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(shown, null, 2) + "\n");
+    return 0;
+  }
+  const waiting = all.filter((d) => d.status === "in-force").length;
+  process.stdout.write(`${rt.spec.name}: ${waiting} decision(s) awaiting a ruling, ${all.length} on the ledger\n`);
+  for (const d of shown) {
+    const r = d.record;
+    process.stdout.write(
+      `\n${r.ref.id}  v${r.ref.version}  [${d.status}]\n` +
+        `  class ${r.class} · ${r.reversibility} to undo · confidence ${r.confidence} · consumed by ${d.consumers} node(s) · made at ${d.originNode}/${d.originStep}\n` +
+        `  Q: ${r.question}\n` +
+        r.options.map((o) => `  ${o.id === r.choice ? "*" : " "} ${o.id}: ${o.text}`).join("\n") +
+        `\n  basis: ${r.basis.map((b) => b.cite).join("; ")}\n` +
+        d.rulings.map((u) => `  ruled ${u.outcome} by ${u.ruledBy.id}${u.reason ? `: ${u.reason}` : ""}\n`).join(""),
+    );
+  }
+  return 0;
+}
+
+async function rule(file: string, args: string[]): Promise<number> {
+  const id = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
+  const outcomes = [args.includes("--confirm"), args.includes("--overrule"), args.includes("--except")].filter(Boolean).length;
+  if (!id || outcomes !== 1) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  const replacementChoice = flag(args, "--overrule");
+  const reason = flag(args, "--reason");
+  const by = flag(args, "--by");
+  const dryRun = args.includes("--dry-run");
+  const rt = await buildRuntime(file);
+  const res = await rt.controller.rule(
+    id,
+    {
+      outcome: args.includes("--confirm") ? "confirm" : args.includes("--overrule") ? "overrule" : "confirm-with-exception",
+      ...(replacementChoice ? { replacementChoice } : {}),
+      ...(reason ? { reason } : {}),
+      ...(by ? { by } : {}),
+    },
+    { dryRun },
+  );
+  process.stdout.write(
+    `${dryRun ? "would record" : "recorded"} ${res.ruling.outcome} on ${id}\n` +
+      (res.ruling.outcome === "overrule"
+        ? `${dryRun ? "would reopen" : "reopened"} ${res.reopened.length} node(s)` +
+          (res.reopened.length ? `: consumed it [${res.direct.join(", ")}]${res.downstream.length ? `, downstream [${res.downstream.join(", ")}]` : ""}` : "") +
+          "\n"
+        : ""),
+  );
+  return 0;
+}
+
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
   const file = rest.find((a) => !a.startsWith("--") && !/^\d+$/.test(a));
@@ -200,6 +267,10 @@ async function main(argv: string[]): Promise<number> {
       return reopen(file, rest);
     case "reject":
       return reject(file, rest);
+    case "decisions":
+      return decisions(file, rest);
+    case "rule":
+      return rule(file, rest);
     case "stop":
       return stop(file);
     default:

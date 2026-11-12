@@ -15,14 +15,17 @@ import type { EngagementSpec } from "./spec.js";
 class MemLedger implements Ledger {
   nodes = new Map<string, NodePipelineState>();
   events: LedgerEventRecord[] = [];
+  private seq = 0;
   async load() {
-    return { nodes: [...this.nodes.values()].map((n) => structuredClone(n)), events: this.events };
+    return { nodes: [...this.nodes.values()].map((n) => structuredClone(n)), events: this.events, position: String(this.seq) };
   }
   async setNodeState(state: NodePipelineState) {
     this.nodes.set(state.nodeKey, structuredClone(state));
+    return { ok: true as const, position: String(++this.seq) };
   }
   async append(event: LedgerEvent) {
     this.events.push({ at: new Date().toISOString(), event });
+    return { ok: true as const, position: String(++this.seq) };
   }
   kinds() {
     return this.events.map((e) => e.event.kind);

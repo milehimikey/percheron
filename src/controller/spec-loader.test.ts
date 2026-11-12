@@ -120,7 +120,8 @@ test("the Controller accepts the loaded example (constructor validation parity)"
     nodeContext: async () => ({ key: "k", briefRefs: [], facts: {} }),
     onTransition: async () => {},
   } satisfies Provider<unknown>;
-  const ledger = { load: async () => ({ nodes: [], events: [] }), setNodeState: async () => {}, append: async () => {} } satisfies Ledger;
+  const ok = { ok: true as const, position: "0" };
+  const ledger = { load: async () => ({ nodes: [], events: [], position: "0" }), setNodeState: async () => ok, append: async () => ok } satisfies Ledger;
   assert.doesNotThrow(() => new Controller(spec, { provider, adapters: {}, observers: {}, ledger, log: () => {} }));
 });
 
@@ -291,4 +292,15 @@ test("helpers: durations and argv splitting", () => {
   assert.deepEqual(splitArgv(`a "b c" d\\ e 'f"g'`), ["a", "b c", "d e", 'f"g']);
   assert.equal(splitArgv(`a "b`), null);
   assert.deepEqual(splitArgv("   "), []);
+});
+
+test("decisions.classes: a list of slugs loads; anything else is refused at its path", () => {
+  const ok = validateSpecDocument({ ...base(), decisions: { classes: ["naming", "field-shape"] } }, { baseDir: repoRoot });
+  assert.deepEqual(errors(ok), []);
+  assert.deepEqual(ok.spec?.decisions, { classes: ["naming", "field-shape"] });
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), decisions: { classes: ["Has Spaces"] } }, { baseDir: repoRoot })), ["decisions.classes"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), decisions: { autonomy: [] } }, { baseDir: repoRoot })), ["decisions.autonomy"]);
+  const produces = base();
+  ((produces["pipeline"] as { steps: Array<Record<string, unknown>> }).steps[0] as Record<string, unknown>)["produces"] = ["pr", "decision", "brief"];
+  assert.deepEqual(errors(validateSpecDocument(produces, { baseDir: repoRoot })), []);
 });

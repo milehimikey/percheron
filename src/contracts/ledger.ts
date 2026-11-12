@@ -11,6 +11,8 @@
 
 import type { Artifact, BudgetSpend, ExitKind, GuardExceeded } from "./core.js";
 import type { TaskRef } from "./adapter.js";
+import type { DecisionRecord, InputManifest, Precedent, Ruling, SourcePin } from "./decision.js";
+import type { Ref } from "./core.js";
 
 export interface NodePipelineState {
   nodeKey: string;
@@ -56,7 +58,12 @@ export interface JudgeVerdict {
 }
 
 export type LedgerEvent =
-  | { kind: "dispatched"; nodeKey: string; stepId: string; task: TaskRef }
+  /**
+   * `inputs` is what the task was given beyond the provider's context: the
+   * decisions in force, by id and version. The controller builds it, never the
+   * agent, so "which work consumed this decision" is an observed fact.
+   */
+  | { kind: "dispatched"; nodeKey: string; stepId: string; task: TaskRef; inputs?: InputManifest }
   | { kind: "exited"; nodeKey: string; stepId: string; exit: ExitKind; artifacts: Artifact[] }
   | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string }
   | { kind: "judged"; nodeKey: string; stepId: string; rubrics: string[]; verdict: JudgeVerdict | null; detail: string }
@@ -66,21 +73,56 @@ export type LedgerEvent =
   | { kind: "guard-exceeded"; nodeKey: string; exceeded: GuardExceeded }
   | { kind: "escalated"; nodeKey: string; summary: string }
   /** A human reopened an escalated node with a recorded reason (operator action). */
-  | { kind: "reopened"; nodeKey: string; summary: string };
+  | { kind: "reopened"; nodeKey: string; summary: string }
+  /**
+   * The decisions one agent step recorded, as one batch. A later batch from
+   * the same node and step replaces the earlier one: a decision it no longer
+   * names is superseded, unless a human has ruled on it. `dropped` names what
+   * was refused at the boundary and why (no basis, unknown class).
+   */
+  | { kind: "decided"; nodeKey: string; stepId: string; decisions: DecisionRecord[]; dropped?: string[] }
+  /** A human (or a ratified standing rule) confirmed or overruled a decision. */
+  | { kind: "ruled"; ruling: Ruling }
+  /** Repeated rulings generalised into a rule, awaiting a human. */
+  | { kind: "rule-proposed"; rule: Precedent }
+  | { kind: "rule-ratified"; rule: Ref; by: Ref }
+  /** A scout pinned the context a later step will read. */
+  | { kind: "brief-pinned"; nodeKey: string; stepId: string; sources: SourcePin[] }
+  /** A translator saw something happen in an outside system. */
+  | { kind: "fact-observed"; subject: Ref; fact: string; source: SourcePin };
 
 export interface LedgerEventRecord {
   at: string; // ISO timestamp
   event: LedgerEvent;
 }
 
+/**
+ * "Write this only if nobody else has written about this node since I looked."
+ * `after` is the opaque position `load` or an earlier write returned. This is
+ * what lets more than one writer share a ledger: a second controller, or an
+ * operator ruling while the controller runs, loses the race cleanly instead
+ * of overwriting. A writer that passes no condition asserts it is alone.
+ */
+export interface AppendCondition {
+  nodeKey: string;
+  after: string;
+}
+
+/** A refused write is a result, not an exception: re-load, re-decide, try again. */
+export type WriteResult =
+  | { ok: true; position: string }
+  | { ok: false; conflict: true; position: string };
+
 export interface Ledger {
   load(): Promise<{
     nodes: NodePipelineState[];
     events: LedgerEventRecord[];
+    /** Where the log stood when this was read; pass it back as `AppendCondition.after`. */
+    position: string;
   }>;
   /** Single write path (em's `engagement set` discipline, kept). */
-  setNodeState(state: NodePipelineState): Promise<void>;
-  append(event: LedgerEvent): Promise<void>;
+  setNodeState(state: NodePipelineState, condition?: AppendCondition): Promise<WriteResult>;
+  append(event: LedgerEvent, condition?: AppendCondition): Promise<WriteResult>;
 }
 
 /**

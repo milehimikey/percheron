@@ -164,7 +164,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "roles", "adapters", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "roles", "adapters", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -282,6 +282,18 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
         ctx.warn("policy.budgets.total", "engagement-wide totals are not enforced by this controller version", "Keep it for intent, or remove it; per-node and per-task caps are the enforced ones.");
       }
       if (!Object.keys(budgets).length) budgets = undefined;
+    }
+  }
+
+  // --- decisions ---
+  let decisions: EngagementSpec["decisions"];
+  const dec = doc["decisions"];
+  if (dec !== undefined && ctx.only("decisions", dec, ["classes"])) {
+    decisions = {};
+    const cls = dec["classes"];
+    if (cls !== undefined) {
+      if (Array.isArray(cls) && cls.length > 0 && cls.every((c) => isStr(c) && /^[a-z0-9][a-z0-9._-]*$/.test(c))) decisions.classes = cls as string[];
+      else ctx.error("decisions.classes", "must be a non-empty list of slugs", "List the kinds of question agents may decide, e.g. `classes: [naming, field-shape, invariant]`.");
     }
   }
 
@@ -439,6 +451,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     pipeline,
     ...(scheduling && Object.keys(scheduling).length ? { scheduling } : {}),
     ...(budgets ? { budgets } : {}),
+    ...(decisions && Object.keys(decisions).length ? { decisions } : {}),
   };
   return { ok: true, issues: ctx.issues, spec };
 }

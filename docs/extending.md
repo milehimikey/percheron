@@ -66,6 +66,39 @@ The `git-merged` observer runs `git merge-base --is-ancestor <branch> main` in t
 repository root. Natural next observers are a pull-request state from a forge API and a
 ratification mark in a document.
 
+## Ledger
+
+The ledger holds pipeline state and the append-only event log. The shipped implementation
+is one JSON file.
+
+| Method | What it must do |
+|---|---|
+| `load()` | Return every node's pipeline state, every event, and a `position`: an opaque marker of where the log stood. |
+| `append(event, condition?)` | Add one event. Return the new position, or a conflict. |
+| `setNodeState(state, condition?)` | Replace one node's pipeline state. Same return. |
+
+A condition is `{ nodeKey, after }`, where `after` is a position from `load` or an earlier
+write. The write must be refused, with nothing changed, if anything was written about that
+node after that position. A refusal is a normal result: the caller loads again, decides
+again and retries. A write with no condition is never refused; the caller is asserting it
+is the only writer.
+
+This is what allows a second writer. The controller still writes without
+conditions and expects to be alone, which is why `reopen`, `reject` and `rule` are run with
+it stopped. The file ledger serialises writes inside one process and replaces the file by
+rename, but it does not lock the file between processes. A shared deployment needs a store
+whose conditional append is atomic.
+
+Two things changed on the adapter contract alongside this, both optional:
+
+- `TaskRequest.inputs` carries the decisions handed to the task, by id and version. An
+  adapter that keeps its own trace can store it. The readable form is already in the
+  task's context.
+- `WorkspaceRef.revision` and `WorkspaceRef.members` describe a workspace as commits in one
+  or more repositories. Two adapters do not share a filesystem, so when a node's steps run
+  on different adapters the pushed branch at `revision` is how the second reaches the
+  first's work. Nothing sets these yet.
+
 ## What the controller promises the seams
 
 - It calls `parseConfig` and `preflight` once at plan time and refuses to run on a blocking
