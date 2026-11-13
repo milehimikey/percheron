@@ -46,11 +46,12 @@ export function sandboxGuarantees(cfg: { readOnlyTools?: unknown } = {}): Adapte
 }
 
 /**
- * t3: a T3 Code thread per task, started through the `t3` CLI, which takes
- * no runtime mode, tool list, budget or turn flag and has no stop command.
- * Read-only and confinement are kept by sweeps after the thread ends; the
- * deadline is the controller's sweep; budget and turns are not kept at all,
- * and spend is not reported. See src/adapters/t3.ts.
+ * t3: one T3 Code thread per node, verification as its subagents, driven
+ * through the `t3` CLI, which takes no budget or turn flag and has no stop
+ * command; T3 has no read-only mode. Read-only and confinement are kept by
+ * sweeps after the step ends; the deadline is the controller's sweep; budget
+ * and turns are not kept at all, and spend is not reported. See
+ * src/adapters/t3.ts.
  */
 export const T3_GUARANTEES: AdapterGuarantees = {
   readOnly: "sweep",

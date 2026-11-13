@@ -86,10 +86,13 @@ reads too, so `percheron validate` can refuse a spec without building anything:
    rests on the sweep. `none` with `confine: false`. (`t3` has the sweep and no deny rules.)
 3. The controller's sweep: the `t3` CLI cannot stop a thread.
 
-What the `t3` CLI would need for each to reach `harness`: a runtime mode or tool allowlist
-on `thread start` (read-only), budget and turn caps on `thread start` and spend in
-`thread show --json` (budgetUsd, maxTurns), and a `thread stop` (cancel, deadline). The
-server already has an interrupt; the CLI does not expose it.
+What T3 would need for each to reach `harness`: a read-only runtime mode, which T3 does
+not have (its narrow modes pause for approval), passable to a delegated child (read-only);
+budget and turn caps, and spend in `thread show --json` (budgetUsd, maxTurns); and a
+`thread stop` on the CLI (cancel, deadline; the server has an interrupt the CLI does not
+expose). One more would remove a sweep `t3` adds of its own: a `--parent <thread>` on
+`thread start`, so the controller could create a slice's verification subagent itself
+instead of having the slice agent relay it and checking the relay afterwards.
 
 How a spec is held to these is in the spec reference, under
 [Guarantees](spec-reference.md#guarantees).

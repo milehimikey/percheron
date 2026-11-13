@@ -306,12 +306,32 @@ Three things work differently from the local adapter:
   the decisions in force are copied into the sandbox when a task is started. Paths relative
   to the repository are left alone.
 
-`t3` runs each agent step as a [T3 Code](https://t3.codes) thread, through the `t3` CLI
-against the running T3 server, so the work can be watched and messaged where you work and
-can use any provider T3 has. Worktrees are cut exactly as `local-subagent` cuts them; each
-is registered as a T3 project titled `<engagement> · <node>`, and each task is a thread on
-it titled `<engagement> · <node> · <step> <round> · <task id>`. Check steps run on this
-machine, in the worktree.
+`t3` runs an engagement in [T3 Code](https://t3.codes), through the `t3` CLI against the
+running T3 server, so the work can be watched and messaged where you work, on any provider
+T3 has. The repository is one T3 project (titled with the engagement's name, or the
+project you already have for it). Each node is one thread in it, titled
+`<engagement> · <node>`:
+
+- **The slice thread.** The node's first writing agent step starts it, in a T3 worktree on
+  the branch and base the provider names. That worktree is the node's workspace; check
+  steps run there, on this machine. Every later writing step (the next round, a retry, a
+  reopen) is a message to the same thread, so the implementer keeps its context.
+- **Verification as subagents.** A read-only step (a reviewer, a critic, a judge) is a
+  subagent of the slice thread, the way T3 delegates: the slice agent is asked to
+  `delegate_task` exactly the task percheron wrote, on the role's model, and to report the
+  child. T3 gives the child its task and no history, so it starts fresh. Parallel members
+  are concurrent subagents.
+- **The delegation is checked.** Before a child's result counts, percheron confirms from T3
+  that it is a subagent of this slice thread, created after the step was dispatched, given
+  the task word for word, on the role's provider and model, and that the brief file it
+  points at is unchanged. Anything else fails the step with `delegation-mismatch`, so the
+  implementer cannot frame its own review. A relay that reports no child fails with
+  `delegation-missing`.
+
+Two consequences. A node's first agent step must be a writing step, because the
+workspace exists only once the slice thread starts. And every writing role on a node runs
+on the slice thread's model, because a message to a thread cannot change it; a writing role
+bound to another model fails at dispatch with `model-mismatch`.
 
 | Key | Rule |
 |---|---|
@@ -320,27 +340,34 @@ machine, in the worktree.
 | `baseDir` | A T3 data directory other than the default, passed as `--base-dir`. |
 | `defaultModel` | Model for roles that bind none. Unset: the T3 project's default. |
 | `models` | A mapping of alias to `<providerInstanceId>/<model>`, over the defaults `haiku`, `sonnet`, `opus`, `fable` → `claudeAgent/claude-…`. |
-| `releaseThreads` | `keep` (default) or `delete`. When a workspace is released, T3 refuses to remove a project that still has threads; `keep` leaves the project and its threads, `delete` removes them. |
-| `launchGraceMs` | How long a task may have no thread before its launch is called lost. Default 120000. |
+| `launchGraceMs` | How long a dispatch may have no run to follow before it is called lost. Default 120000. |
 
 A role's `model` is either `<providerInstanceId>/<model>`, such as `codex/gpt-6.1-sol`, or
 an alias from `models`. Any other bare name is taken as a `claudeAgent` model slug.
 
-The T3 CLI can neither restrict a thread's tools, cap its spend or turns, nor stop it, so
-this adapter keeps fewer guarantees, and a spec that binds it says so with `accept`:
+The T3 CLI can neither restrict a thread's tools, cap its spend or turns, nor stop it, and
+T3 has no read-only mode, so this adapter keeps fewer guarantees, and a spec that binds it
+says so with `accept`:
 
-- **Read-only is a sweep.** The worktree's HEAD, status and dirty files are recorded when a
-  read-only task starts. Anything it changed is moved to `<stateDir>/quarantine/<task>/`
-  (commits as `commits.patch`), the worktree is put back, and the task fails with
-  `read-only-write`. Needs `accept: { readOnly: sweep }`.
+- **Read-only is a sweep.** The slice worktree's HEAD, status and dirty files are recorded
+  when a read-only step is dispatched. Anything changed by the time it is collected, by the
+  subagent or by the slice agent relaying it, is moved to `<stateDir>/quarantine/<task>/`
+  (commits as `commits.patch`), the worktree is put back, and the step fails with
+  `read-only-write`. Parallel subagents share the worktree, so a change is attributed to
+  the first one collected, and the violation names the others. Needs
+  `accept: { readOnly: sweep }`.
 - **No dollar or turn cap.** T3 reports no spend, so a task's `usd` is unknown and node
   budgets cannot see it. A spec with `budgets.perTask.usd`, `perNode.usd` or
   `perTask.maxTurns` needs `accept: { budgetUsd: none }` / `{ maxTurns: none }` on each
   `t3` role.
-- **The deadline is the controller's.** An overdue thread is failed with `timeout` and
-  abandoned: it keeps running, in the node's worktree, until it ends on its own or you stop
-  it in T3. Its result is recorded and ignored. Needs `accept: { deadline: sweep }`.
+- **The deadline is the controller's.** An overdue task is failed with `timeout` and
+  abandoned: the thread keeps running until it ends or you stop it in T3. A retry is a
+  message to the slice thread, which T3 queues behind the running turn, so the two never
+  work the worktree at once. Needs `accept: { deadline: sweep }`.
 - **A thread waiting for an answer is `blocked`**, with the thread's link as the transcript.
+
+Releasing a node removes its worktree. The slice thread and its subagents stay in the
+project.
 
 ```yaml
 adapters:

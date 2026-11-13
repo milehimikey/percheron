@@ -181,9 +181,9 @@ function sandboxAdapter(cfg: Record<string, unknown>, spec: EngagementSpec, spec
   return { adapter, repoRoot, stateDir };
 }
 
-const T3_KEYS = ["repoRoot", "stateDir", "t3Bin", "baseDir", "defaultModel", "models", "maxConcurrentTasks", "confine", "releaseThreads", "launchGraceMs"] as const;
+const T3_KEYS = ["repoRoot", "stateDir", "t3Bin", "baseDir", "defaultModel", "models", "maxConcurrentTasks", "confine", "launchGraceMs"] as const;
 
-/** The t3 adapter from its spec block: worktrees as local-subagent cuts them, each agent step a T3 thread. */
+/** The t3 adapter from its spec block: the repository is one T3 project, each node a thread in it. */
 function t3Adapter(cfg: Record<string, unknown>, spec: EngagementSpec, specDir: string): { adapter: Adapter; repoRoot: string; stateDir: string } {
   for (const k of Object.keys(cfg)) {
     if (!(T3_KEYS as readonly string[]).includes(k)) throw new Error(`run: adapters.t3.${k} is not a t3 option (known: ${T3_KEYS.join(", ")})`);
@@ -195,8 +195,6 @@ function t3Adapter(cfg: Record<string, unknown>, spec: EngagementSpec, specDir: 
   if (models !== undefined && !(typeof models === "object" && models !== null && Object.values(models).every((v) => typeof v === "string"))) {
     throw new Error("run: adapters.t3.models maps an alias to `<providerInstanceId>/<model>`, e.g. `{ sonnet: claudeAgent/claude-sonnet-5-5 }`");
   }
-  const releaseThreads = cfg["releaseThreads"];
-  if (releaseThreads !== undefined && releaseThreads !== "keep" && releaseThreads !== "delete") throw new Error("run: adapters.t3.releaseThreads is `keep` or `delete`");
   const adapter = new T3Adapter({
     repoRoot,
     stateDir,
@@ -207,7 +205,6 @@ function t3Adapter(cfg: Record<string, unknown>, spec: EngagementSpec, specDir: 
     ...(models ? { models: models as Record<string, string> } : {}),
     ...(typeof cfg["maxConcurrentTasks"] === "number" ? { maxConcurrentTasks: cfg["maxConcurrentTasks"] } : {}),
     ...(typeof cfg["confine"] === "boolean" ? { confine: cfg["confine"] } : {}),
-    ...(releaseThreads ? { releaseThreads } : {}),
     ...(typeof cfg["launchGraceMs"] === "number" ? { launchGraceMs: cfg["launchGraceMs"] } : {}),
   });
   return { adapter, repoRoot, stateDir };

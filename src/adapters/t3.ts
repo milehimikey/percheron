@@ -1,49 +1,63 @@
 /**
- * The t3 adapter: every agent step is a T3 Code thread, so the work is
- * visible where the user works. A thread can be watched, messaged, and run on
- * any provider T3 has (`codex/gpt-6.1-sol` as readily as `sonnet`).
+ * The t3 adapter: an engagement is one T3 Code project, a slice (a node) is
+ * one thread in it, and the slice's verification runs as subagents of that
+ * thread, the way T3 itself delegates. The user watches and messages the
+ * slice where they work, on any provider T3 has.
  *
  * Executor: the `t3` CLI against the running T3 server (checked on t3 v0.1.9):
- *   t3 project add [--title] <path>              register a worktree as a project
- *   t3 thread start [--title] [--provider --model] [--json] <project> -
- *   t3 thread show --messages 1 --json <thread>
- *   t3 thread list --project <path> --json
- *   t3 project remove [--force] <project>
- * There is no `--environment` on the thread commands, so a thread runs on the
- * machine whose server the CLI reaches, and no remote environment is offered.
+ *   t3 project add [--title] <repoRoot>                     the engagement's project, once
+ *   t3 thread start --worktree <base> --branch <b> [--provider --model] --json <repoRoot> -
+ *   t3 thread send --json <thread> -
+ *   t3 thread show --messages N --json <thread>
+ *   t3 thread list --project <repoRoot> --json
  *
- * Workspace: percheron's own worktree, cut exactly as local-subagent cuts it
- * (`<stateDir>/worktrees/<key>` on the provider's branch and base), then
- * registered as a T3 project titled `<engagement> · <node>`. A thread started
- * on that project runs with its cwd in the worktree (spike, 2026-11-13: `pwd`
- * in a Haiku thread printed the worktree path). T3's own `--worktree/--branch`
- * is not used: the branch convention is the provider's, never the harness's.
+ * Shape of a slice:
+ *  - The node's first WRITING step starts the slice thread, in a T3 worktree
+ *    on the branch and base the provider names (`--worktree <base> --branch
+ *    <branch>`). That worktree is the node's workspace: check steps and both
+ *    sweeps run there. Every later writing step (a retry, the next round, a
+ *    reopen) is a `thread send` to the same thread, so the implementer keeps
+ *    its context across rounds.
+ *  - A READ-ONLY step (review, critique, judge) is a child of the slice
+ *    thread. The CLI cannot create a child, so the slice agent is sent one
+ *    relay instruction: call `delegate_task` with exactly this task, title and
+ *    model, asynchronously, and reply with the child's id. T3 gives the child
+ *    only its task, no parent history: a fresh context. The brief itself is a
+ *    file the controller wrote; the task text only points at it. The
+ *    controller then follows the child directly.
  *
- * Deliverables are written to `<stateDir>/evidence/...` exactly as for
- * local-subagent. The spike confirmed a thread can write there: T3 starts
- * threads in `full-access` runtime mode on this host, which is also why
- * read-only below can only be a sweep.
+ * Delegation is relayed by an agent, so a faithful relay is a request; this
+ * adapter makes it a guarantee by sweep. Before the child's result counts, it
+ * checks, from `thread show` on the child: its parent is this slice thread
+ * and it is a subagent; it was created after the dispatch; its first message
+ * ends with exactly the task given; its provider and model are the role's;
+ * the brief file is unchanged. Any miss fails the step with
+ * `delegation-mismatch`, so the implementer cannot frame its own review.
  *
- * Guarantees (declared in `declared.ts`, kept here), and what is missing:
- *  - readOnly: SWEEP. `thread start` takes no runtime mode or tool list, so a
- *    write cannot be denied. The worktree's HEAD, `git status` and the content
- *    of every dirty file are snapshotted at dispatch; at collect, any change
- *    is quarantined under `<stateDir>/quarantine/<task>/`, the worktree is
- *    put back, and the task fails `read-only-write`.
- *  - workspaceConfinement: SWEEP. The main-checkout snapshot and sweep
- *    local-subagent has, with no deny rules in front of it (nothing to carry
- *    them).
- *  - budgetUsd, maxTurns: NONE. No flags for either, and `thread show` reports
- *    no spend: a task's `spend.usd` is left unknown, not zero.
- *  - deadline: SWEEP, by the controller. cancel: FALSE. The CLI has no stop
- *    command (the server's MCP surface has `t3_thread_interrupt`; the CLI
- *    does not expose it), so `cancel()` does nothing and says so by
- *    declaration; the controller abandons instead.
+ * Guarantees (declared in `declared.ts`, kept here):
+ *  - readOnly: SWEEP. T3 has no read-only mode (`runtimeMode` only pauses for
+ *    approval), so writes cannot be denied. The worktree's HEAD, status and
+ *    dirty files are snapshotted at dispatch; at collect any change, by the
+ *    child or by the relaying slice agent, is quarantined, undone, and the
+ *    step fails `read-only-write`.
+ *  - workspaceConfinement: SWEEP. The project root (the main checkout) is
+ *    snapshotted and swept as local-subagent sweeps it, with no deny rules in
+ *    front (nothing carries them).
+ *  - budgetUsd, maxTurns: NONE. No flags; `thread show` reports no spend, so
+ *    `spend.usd` is left unknown, not zero.
+ *  - deadline: SWEEP, by the controller. cancel: FALSE (no stop command).
+ *    A retry after a timeout is a send, which T3 queues behind the hung
+ *    turn: it does not run beside it in the same worktree.
  *
- * Durability and idempotency as local-subagent: one record per task under
- * `<stateDir>/tasks/<id>/record.json`, keyed by the hash of the idempotency
- * key. The record is written BEFORE the thread is started; a controller that
- * dies in between finds the thread again by the task id in its title.
+ * A writing step can only run on the slice thread's model: `thread send`
+ * takes no model. A writing role bound to another model fails at dispatch
+ * with `model-mismatch` rather than silently running on the wrong one.
+ *
+ * Durability: a record per task under `<stateDir>/tasks/<id>/record.json`
+ * (keyed by the hash of the idempotency key, written before anything is sent)
+ * and one per slice under `<stateDir>/t3-slices/<node>.json`. A fresh adapter
+ * resumes from both. A lost `thread start` response is recovered by the
+ * slice's title; a lost `send` response is reported as a failed launch.
  */
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -69,7 +83,7 @@ export const DEFAULT_T3_MODELS: Record<string, string> = {
 };
 
 export interface T3AdapterConfig {
-  /** The target project repo (worktrees are cut from here). */
+  /** The target repository: the engagement's T3 project, and the main checkout swept for escapes. */
   repoRoot: string;
   /** Adapter state root; MUST be gitignored. Default: `<repoRoot>/.percheron`. */
   stateDir?: string;
@@ -85,13 +99,7 @@ export interface T3AdapterConfig {
   maxConcurrentTasks?: number;
   /** Main-checkout sweep (default true). Off only for a repo you do not care about. */
   confine?: boolean;
-  /**
-   * On releaseWorkspace, `t3 project remove` refuses while the project has
-   * threads. `keep` (default) leaves the project and its threads for whoever
-   * looks into the node; `delete` passes `--force`, deleting the threads.
-   */
-  releaseThreads?: "keep" | "delete";
-  /** How long a task with no thread id yet may wait before its launch is called lost. Default 120 s. */
+  /** How long a dispatch with no run to follow may wait before it is called lost. Default 120 s. */
   launchGraceMs?: number;
 }
 
@@ -103,24 +111,51 @@ interface Snapshot {
   saved: string[];
 }
 
+/** One node's thread. */
+interface SliceRecord {
+  nodeKey: string;
+  title: string;
+  branch: string;
+  base: string;
+  threadId?: string;
+  /** Provider and model the thread was started on: every send runs on them. */
+  provider?: string;
+  model?: string;
+  /** The T3 worktree, once the thread exists. */
+  worktreePath?: string;
+  link?: string;
+}
+
+/** What a read-only step's child must turn out to be. */
+interface Delegation {
+  task: string;
+  title: string;
+  briefFile: string;
+  briefSha: string;
+  provider?: string;
+  model?: string;
+  childThreadId?: string;
+  /** Set once the child has been checked against the above. */
+  verified?: boolean;
+  mismatch?: string;
+}
+
 interface TaskRecord {
   id: string;
   idempotencyKey: string;
-  title: string;
+  nodeKey: string;
   role: string;
-  readOnly: boolean;
-  workspace: WorkspaceRef;
+  /** `turn`: a run of the slice thread. `delegated`: a child of it. */
+  kind: "turn" | "delegated";
   produces: ArtifactKind[];
   artifactsDir: string;
   startedAt: string;
-  provider?: string;
-  model?: string;
-  threadId?: string;
-  link?: string;
+  sliceThreadId?: string;
+  /** The slice-thread run this task follows: the work itself (turn) or the relay (delegated). */
+  runId?: string;
+  delegation?: Delegation;
   launchError?: string;
-  /** The worktree at dispatch, for the read-only sweep. */
   workspaceSnapshot?: Snapshot;
-  /** `git status` of the main checkout at dispatch. */
   mainSnapshot?: string[];
   result?: TaskResult;
 }
@@ -128,33 +163,46 @@ interface TaskRecord {
 /**
  * The parts of `t3 thread show --json` this adapter depends on (t3 v0.1.9):
  *
- *   { "thread": { "threadId", "title", "link",
+ *   { "thread": { "threadId", "link",
  *                 "status": "idle" | "preparing" | "queued" | "starting" | "running" | "waiting"
  *                         | "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back",
- *                 "latestRunId": string | null, "runCount": number,
- *                 "pendingRequestCount": number,          // > 0: waiting for an answer
- *                 "createdAt", "updatedAt" },             // ISO
- *     "messages": [ { "role": "user" | "assistant", "runId": string, "text": string } ] }
+ *                 "latestRunId", "runCount", "pendingRequestCount",   // > 0: waiting for an answer
+ *                 "providerInstanceId", "model", "worktreePath", "branch",
+ *                 "parentThreadId", "relationshipToParent",           // "subagent" on a delegated child
+ *                 "createdAt", "updatedAt" },
+ *     "messages": [ { "role": "user" | "assistant", "runId", "text" } ] }   // latest N, full text
  *
- * `messages` holds the latest N (here 1), full text. Nothing in it reports
- * spend or turns. `t3 thread start --json` (no --wait) prints
- * `{ "threadId", "projectId", "runId" }`; `thread list --json` an array of
- * thread summaries with `threadId` and `title`.
+ * A delegated child's first user message is T3's role line, a blank line,
+ * then the task verbatim. `thread start --json` prints `{ threadId, projectId,
+ * runId }`; `thread send --json` prints `{ threadId, runId, status, delivery }`;
+ * `thread list --json` an array of `{ threadId, title }`. Nothing reports
+ * spend or turns.
  */
-interface ThreadShow {
-  thread: {
-    threadId: string;
-    title?: string;
-    link?: string;
-    status: string;
-    latestRunId?: string | null;
-    runCount?: number;
-    pendingRequestCount?: number;
-    createdAt?: string;
-    updatedAt?: string;
-  };
+export interface ShownThread {
+  threadId: string;
+  link?: string;
+  status: string;
+  latestRunId?: string | null;
+  runCount?: number;
+  pendingRequestCount?: number;
+  providerInstanceId?: string;
+  model?: string;
+  worktreePath?: string | null;
+  parentThreadId?: string | null;
+  relationshipToParent?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+export interface ThreadShow {
+  thread: ShownThread;
   messages: Array<{ role: string; runId?: string; text: string }>;
 }
+
+/** Where one run of a thread stands. */
+type RunState =
+  | { state: "pending" }
+  | { state: "blocked" }
+  | { state: "ended"; status: string; reply?: string };
 
 const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 
@@ -176,15 +224,56 @@ export function resolveT3Model(model: string, aliases: Record<string, string>): 
 }
 
 /** `<engagement>/<node>/<step>/<gen>r<round>` (the controller's key) → its parts, best effort. */
-function keyParts(key: string): { node?: string; step?: string; round?: string } {
+function keyParts(key: string): { step?: string; round?: string } {
   const parts = key.split("/");
   if (parts.length < 4) return {};
-  return { node: parts.slice(1, -2).join("/"), step: parts[parts.length - 2] as string, round: parts[parts.length - 1] as string };
+  return { step: parts[parts.length - 2] as string, round: parts[parts.length - 1] as string };
+}
+
+/**
+ * What is wrong with a reported child, judged from `thread show` on it: it
+ * must be a subagent of the slice thread, created after the dispatch, given
+ * exactly the task (T3 puts its role line before it), on the role's model.
+ */
+export function delegationProblems(
+  expected: { sliceThreadId: string; dispatchedAt: string; task: string; provider?: string; model?: string },
+  child: ThreadShow,
+): string[] {
+  const t = child.thread;
+  const problems: string[] = [];
+  if (t.parentThreadId !== expected.sliceThreadId || t.relationshipToParent !== "subagent") {
+    problems.push(`it is not a subagent of the slice thread ${expected.sliceThreadId} (parent ${t.parentThreadId ?? "none"}, ${t.relationshipToParent ?? "no relationship"})`);
+  }
+  if (t.createdAt && Date.parse(t.createdAt) < Date.parse(expected.dispatchedAt)) problems.push(`it was created at ${t.createdAt}, before this step was dispatched`);
+  const first = child.messages.find((m) => m.role === "user");
+  if (!first || !first.text.trimEnd().endsWith(expected.task)) problems.push("its first message is not the task it was to be given, verbatim");
+  if (expected.provider && expected.model && (t.providerInstanceId !== expected.provider || t.model !== expected.model)) {
+    problems.push(`it runs ${t.providerInstanceId}/${t.model}, not ${expected.provider}/${expected.model}`);
+  }
+  return problems;
+}
+
+/** The last JSON object in `text` carrying a string `childThreadId`. */
+export function parseChildReport(text: string): string | undefined {
+  for (let at = text.lastIndexOf('"childThreadId"'); at >= 0; at = at > 0 ? text.lastIndexOf('"childThreadId"', at - 1) : -1) {
+    const start = text.lastIndexOf("{", at);
+    for (let end = text.indexOf("}", at); start >= 0 && end >= 0; end = text.indexOf("}", end + 1)) {
+      try {
+        const v = (JSON.parse(text.slice(start, end + 1)) as { childThreadId?: unknown }).childThreadId;
+        if (typeof v === "string" && v) return v;
+        break;
+      } catch {
+        /* not closed yet */
+      }
+    }
+  }
+  return undefined;
 }
 
 export class T3Adapter implements Adapter {
   private readonly cfg: T3AdapterConfig & { stateDir: string; t3Bin: string; confine: boolean };
   private readonly aliases: Record<string, string>;
+  private projectReady = false;
 
   constructor(config: T3AdapterConfig) {
     this.cfg = {
@@ -199,7 +288,7 @@ export class T3Adapter implements Adapter {
   info(): AdapterInfo {
     return {
       id: "t3",
-      version: "0.1.0",
+      version: "0.2.0",
       observation: ["poll"],
       workspaceKinds: ["worktree"],
       maxConcurrentTasks: this.cfg.maxConcurrentTasks ?? 4,
@@ -226,34 +315,111 @@ export class T3Adapter implements Adapter {
         clearTimeout(timer);
         resolve({ code: code ?? 1, stdout, stderr });
       });
+      // A CLI that exits without reading its input (an early error) must not take the controller down with EPIPE.
+      child.stdin.on("error", () => {});
       child.stdin.end(stdin ?? "");
     });
   }
 
-  // ----- workspaces -----
-
-  async provisionWorkspace(nodeKey: string, opts?: { branch?: string; base?: string }): Promise<WorkspaceRef> {
-    const location = join(this.cfg.stateDir, "worktrees", nodeKey);
-    if (!(await exists(location))) {
-      await mkdir(join(this.cfg.stateDir, "worktrees"), { recursive: true });
-      await execFileAsync("git", ["worktree", "add", location, "-b", opts?.branch ?? `impl/${nodeKey}`, opts?.base ?? "main"], {
-        cwd: this.cfg.repoRoot,
-      });
-    }
-    // Idempotent: T3 answers a second add with ProjectAlreadyExistsError.
-    const added = await this.t3(["project", "add", "--title", `${this.cfg.engagement} · ${nodeKey}`, location]);
-    if (added.code !== 0 && !/ProjectAlreadyExists|already exists/i.test(added.stderr + added.stdout)) {
-      throw new Error(`t3: could not register ${location} as a T3 project: ${(added.stderr || added.stdout).trim().split("\n")[0]}`);
-    }
-    return { id: nodeKey, kind: "worktree", location };
+  private firstLine(r: { stdout: string; stderr: string; code: number }): string {
+    return (r.stderr || r.stdout).trim().split("\n")[0] || `exit ${r.code}`;
   }
 
+  private async show(threadId: string, messages: number): Promise<ThreadShow | null> {
+    const r = await this.t3(["thread", "show", "--messages", String(messages), "--json", threadId]);
+    try {
+      const doc = JSON.parse(r.stdout) as ThreadShow;
+      return r.code === 0 && doc.thread ? doc : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The engagement's project is the repository. Idempotent: T3 answers a second add with ProjectAlreadyExistsError. */
+  private async ensureProject(): Promise<void> {
+    if (this.projectReady) return;
+    const added = await this.t3(["project", "add", "--title", this.cfg.engagement, this.cfg.repoRoot]);
+    if (added.code !== 0 && !/ProjectAlreadyExists|already exists/i.test(added.stderr + added.stdout)) {
+      throw new Error(`t3: could not register ${this.cfg.repoRoot} as a T3 project: ${this.firstLine(added)}`);
+    }
+    this.projectReady = true;
+  }
+
+  // ----- slices -----
+
+  private slicePath(nodeKey: string): string {
+    return join(this.cfg.stateDir, "t3-slices", `${nodeKey.replace(/[^\w.-]/g, "_")}.json`);
+  }
+
+  private async readSlice(nodeKey: string): Promise<SliceRecord | null> {
+    try {
+      return JSON.parse(await readFile(this.slicePath(nodeKey), "utf8")) as SliceRecord;
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeSlice(slice: SliceRecord): Promise<void> {
+    await mkdir(dirname(this.slicePath(slice.nodeKey)), { recursive: true });
+    await writeFile(this.slicePath(slice.nodeKey), JSON.stringify(slice, null, 2));
+  }
+
+  /** Fill in a slice's thread id (lost start response) and worktree path, from T3. */
+  private async completeSlice(slice: SliceRecord): Promise<SliceRecord> {
+    if (!slice.threadId) {
+      const listed = await this.t3(["thread", "list", "--project", this.cfg.repoRoot, "--json"]);
+      try {
+        const found = (JSON.parse(listed.stdout) as Array<{ threadId: string; title?: string }>).find((t) => t.title === slice.title);
+        if (found) slice.threadId = found.threadId;
+      } catch {
+        /* not yet */
+      }
+    }
+    if (slice.threadId && !slice.worktreePath) {
+      const doc = await this.show(slice.threadId, 1);
+      if (doc?.thread.worktreePath) {
+        slice.worktreePath = doc.thread.worktreePath;
+        if (doc.thread.link) slice.link = doc.thread.link;
+        if (!slice.provider && doc.thread.providerInstanceId) slice.provider = doc.thread.providerInstanceId;
+        if (!slice.model && doc.thread.model) slice.model = doc.thread.model;
+      }
+    }
+    if (slice.threadId) await this.writeSlice(slice);
+    return slice;
+  }
+
+  /**
+   * The node's workspace is its slice thread's T3 worktree. Before the slice
+   * thread exists there is none yet: the ref then has an empty location, and
+   * the first writing step creates it on the branch and base given here.
+   */
+  async provisionWorkspace(nodeKey: string, opts?: { branch?: string; base?: string }): Promise<WorkspaceRef> {
+    await this.ensureProject();
+    let slice = await this.readSlice(nodeKey);
+    if (!slice) {
+      slice = { nodeKey, title: `${this.cfg.engagement} · ${nodeKey}`, branch: opts?.branch ?? `impl/${nodeKey}`, base: opts?.base ?? "main" };
+      await this.writeSlice(slice);
+    } else if (!slice.worktreePath) {
+      slice = await this.completeSlice(slice);
+    }
+    return { id: nodeKey, kind: "worktree", location: slice.worktreePath ?? "" };
+  }
+
+  /** The worktree goes; the thread and its subagents stay in the project, for whoever looks into the node. */
   async releaseWorkspace(ws: WorkspaceRef): Promise<void> {
-    const location = ws.location || join(this.cfg.stateDir, "worktrees", ws.id);
-    const force = this.cfg.releaseThreads === "delete" ? ["--force"] : [];
-    // Refused while threads exist unless --force: the project then stays, with its threads.
-    await this.t3(["project", "remove", ...force, location]);
-    await execFileAsync("git", ["worktree", "remove", "--force", location], { cwd: this.cfg.repoRoot }).catch(() => {});
+    const slice = await this.readSlice(ws.id);
+    const location = slice?.worktreePath || ws.location;
+    if (location) await execFileAsync("git", ["worktree", "remove", "--force", location], { cwd: this.cfg.repoRoot }).catch(() => {});
+    await rm(this.slicePath(ws.id), { force: true });
+  }
+
+  /** The workspace path of a node, or an error a person can act on. */
+  private async location(ws: WorkspaceRef): Promise<string> {
+    if (ws.location) return ws.location;
+    const slice = await this.readSlice(ws.id);
+    const done = slice && (slice.worktreePath ? slice : await this.completeSlice(slice));
+    if (done?.worktreePath) return done.worktreePath;
+    throw new Error(`t3: node ${ws.id} has no workspace yet: its slice thread starts with its first writing agent step, so that must be the node's first step`);
   }
 
   // ----- tasks -----
@@ -263,46 +429,131 @@ export class T3Adapter implements Adapter {
     const ref: TaskRef = { adapterId: "t3", id };
     if (await this.readRecord(id)) return ref;
 
+    const nodeKey = request.context.key;
     const taskDir = join(this.cfg.stateDir, "tasks", id);
-    const artifactsDir = join(this.cfg.stateDir, "evidence", request.context.key, `${request.role}-${id.slice(0, 8)}`);
+    const artifactsDir = join(this.cfg.stateDir, "evidence", nodeKey, `${request.role}-${id.slice(0, 8)}`);
     await mkdir(taskDir, { recursive: true });
     await mkdir(artifactsDir, { recursive: true });
+    await this.ensureProject();
+    let slice = (await this.readSlice(nodeKey)) ?? { nodeKey, title: `${this.cfg.engagement} · ${nodeKey}`, branch: `impl/${nodeKey}`, base: "main" };
+    if (!slice.threadId || !slice.worktreePath) slice = await this.completeSlice(slice);
 
-    const { node, step, round } = keyParts(request.idempotencyKey);
-    // The task id in the title is how a controller that died mid-launch finds the thread.
-    const title = `${this.cfg.engagement} · ${node ?? request.context.key} · ${step ?? request.role}${round ? ` ${round}` : ""} · ${id.slice(0, 8)}`;
     const modelName = request.model ?? this.cfg.defaultModel;
     const model = modelName ? resolveT3Model(modelName, this.aliases) : undefined;
-
     const record: TaskRecord = {
       id,
       idempotencyKey: request.idempotencyKey,
-      title,
+      nodeKey,
       role: request.role,
-      readOnly: !!request.readOnly,
-      workspace: request.workspace,
+      kind: request.readOnly ? "delegated" : "turn",
       produces: request.produces,
       artifactsDir,
       startedAt: new Date().toISOString(),
-      ...(model ? { provider: model.provider, model: model.model } : {}),
-      ...(request.readOnly ? { workspaceSnapshot: await this.snapshotWorkspace(request.workspace.location, taskDir) } : {}),
+      ...(slice.threadId ? { sliceThreadId: slice.threadId } : {}),
       ...(this.cfg.confine ? { mainSnapshot: await checkoutStatus(this.cfg.repoRoot, this.cfg.stateDir) } : {}),
     };
-    await this.writeRecord(record);
+    const fail = async (violation: string): Promise<TaskRef> => {
+      record.result = { exit: "failed", artifacts: [], spend: {}, violations: [violation] };
+      await this.writeRecord(record);
+      return ref;
+    };
 
-    const started = await this.t3(
-      ["thread", "start", "--title", title, ...(model ? ["--provider", model.provider, "--model", model.model] : []), "--json", request.workspace.location, "-"],
-      agentPrompt(request, artifactsDir),
-    );
+    if (record.kind === "turn") {
+      const prompt = agentPrompt(request, artifactsDir);
+      if (!slice.threadId) {
+        // The slice starts here: a thread in its own T3 worktree, on the provider's branch and base.
+        await this.writeRecord(record);
+        const started = await this.t3(
+          ["thread", "start", "--title", slice.title, ...(model ? ["--provider", model.provider, "--model", model.model] : []), "--worktree", slice.base, "--branch", slice.branch, "--json", this.cfg.repoRoot, "-"],
+          prompt,
+        );
+        try {
+          const out = JSON.parse(started.stdout) as { threadId?: string; runId?: string | null };
+          if (started.code !== 0 || typeof out.threadId !== "string") throw new Error();
+          slice.threadId = out.threadId;
+          if (out.runId) record.runId = out.runId;
+        } catch {
+          record.launchError = this.firstLine(started);
+        }
+        if (model) Object.assign(slice, { provider: model.provider, model: model.model });
+        await this.writeSlice(slice);
+        if (slice.threadId) record.sliceThreadId = slice.threadId;
+        await this.writeRecord(record);
+        return ref;
+      }
+      // A later writing step is a turn of the same thread, on the thread's own model.
+      if (model && slice.model && (model.provider !== slice.provider || model.model !== slice.model)) {
+        return fail(`model-mismatch: role ${request.role} binds ${model.provider}/${model.model}, but the slice thread runs ${slice.provider}/${slice.model}, and a turn of a thread cannot change its model`);
+      }
+      await this.writeRecord(record);
+      await this.send(record, slice.threadId, prompt);
+      return ref;
+    }
+
+    // Read-only: a child of the slice thread, relayed by the slice agent.
+    if (!slice.threadId || !slice.worktreePath) {
+      return fail(`no-slice-thread: read-only step for ${nodeKey} dispatched before the node's slice thread exists; on t3 a node's first agent step must be a writing step`);
+    }
+    record.workspaceSnapshot = await this.snapshotWorkspace(slice.worktreePath, taskDir);
+    const brief = agentPrompt(request, artifactsDir);
+    const briefFile = join(taskDir, "brief.md");
+    await writeFile(briefFile, brief);
+    const { step, round } = keyParts(request.idempotencyKey);
+    const title = `${this.cfg.engagement} · ${nodeKey} · ${step ?? request.role}${round ? ` ${round}` : ""} · ${id.slice(0, 8)}`;
+    const task = `Read the file ${briefFile} and follow it exactly. It is your whole assignment.`;
+    record.delegation = {
+      task, title, briefFile, briefSha: sha256(brief),
+      ...(model ? { provider: model.provider, model: model.model } : {}),
+    };
+    await this.writeRecord(record);
+    await this.send(record, slice.threadId, this.relayInstruction(record.delegation, step ?? request.role));
+    return ref;
+  }
+
+  /** What the slice agent is asked to do for a read-only step: delegate it, unchanged, and report the child. */
+  private relayInstruction(d: Delegation, step: string): string {
+    const args = {
+      task: d.task,
+      title: d.title,
+      role: "review",
+      mode: "async",
+      isolation: "shared",
+      ...(d.provider && d.model ? { target: { providerInstanceId: d.provider, model: d.model } } : {}),
+    };
+    return [
+      `percheron: step "${step}" verifies this slice. Do not do it yourself, and do not change any file.`,
+      "Call the delegate_task tool once, with exactly these arguments (the task text verbatim):",
+      JSON.stringify(args, null, 2),
+      "Do not wait for the child. Reply with only this JSON, filled in from what delegate_task returned:",
+      '{"childThreadId":"<childThreadId>"}',
+    ].join("\n");
+  }
+
+  private async send(record: TaskRecord, threadId: string, message: string): Promise<void> {
+    const sent = await this.t3(["thread", "send", "--json", threadId, "-"], message);
     try {
-      const out = JSON.parse(started.stdout) as { threadId?: string };
-      if (started.code !== 0 || typeof out.threadId !== "string") throw new Error("no thread id");
-      record.threadId = out.threadId;
+      const out = JSON.parse(sent.stdout) as { runId?: string };
+      if (sent.code !== 0 || typeof out.runId !== "string") throw new Error();
+      record.runId = out.runId;
     } catch {
-      record.launchError = (started.stderr || started.stdout).trim().split("\n")[0] ?? `exit ${started.code}`;
+      record.launchError = this.firstLine(sent);
     }
     await this.writeRecord(record);
-    return ref;
+  }
+
+  /** Where one run of a thread stands, from enough of its latest messages to find the run's reply. */
+  private runState(doc: ThreadShow, runId: string | undefined): RunState {
+    const t = doc.thread;
+    const latest = !runId || t.latestRunId === runId;
+    const reply = [...doc.messages].reverse().find((m) => m.role === "assistant" && (!runId || m.runId === runId));
+    if (latest) {
+      if ((t.pendingRequestCount ?? 0) > 0 || t.status === "waiting") return { state: "blocked" };
+      if (["preparing", "queued", "starting", "running"].includes(t.status)) return { state: "pending" };
+      if (t.status === "idle" && !(t.runCount ?? 0)) return { state: "pending" };
+      return { state: "ended", status: t.status === "idle" ? "completed" : t.status, ...(reply ? { reply: reply.text } : {}) };
+    }
+    // A later run exists: ours ended if it left a reply; otherwise it is still queued behind another.
+    return reply ? { state: "ended", status: "completed", reply: reply.text } : { state: "pending" };
   }
 
   async status(ref: TaskRef): Promise<TaskStatus> {
@@ -310,71 +561,118 @@ export class T3Adapter implements Adapter {
     if (!record) throw new Error(`t3: unknown task ${ref.id}`);
     if (record.result) return { state: "exited", result: record.result };
 
-    if (!record.threadId) {
-      const found = await this.findThread(record);
-      if (found) {
-        record.threadId = found;
-        delete record.launchError;
-        await this.writeRecord(record);
-      } else if (record.launchError || Date.now() - Date.parse(record.startedAt) > (this.cfg.launchGraceMs ?? 120_000)) {
-        // No thread, and none will appear: the launch failed or was lost. Failed, said plainly.
-        return { state: "exited", result: await this.finalize(record, { exit: "failed", artifacts: [], spend: {}, violations: [`launch-failed: no T3 thread for this task${record.launchError ? `: ${record.launchError}` : ""}`] }) };
-      } else return { state: "queued" };
+    if (!record.runId) {
+      // A start whose response was lost is found again by the slice's title; its run is the thread's first.
+      if (!record.sliceThreadId && record.kind === "turn") {
+        const slice = await this.readSlice(record.nodeKey);
+        if (slice) {
+          const done = await this.completeSlice(slice);
+          if (done.threadId) {
+            record.sliceThreadId = done.threadId;
+            delete record.launchError;
+            const doc = await this.show(done.threadId, 1);
+            if (doc?.thread.latestRunId) record.runId = doc.thread.latestRunId;
+            await this.writeRecord(record);
+          }
+        }
+      }
+      if (!record.runId) {
+        if (record.launchError || Date.now() - Date.parse(record.startedAt) > (this.cfg.launchGraceMs ?? 120_000)) {
+          return this.exit(record, { exit: "failed", artifacts: [], spend: {}, violations: [`launch-failed: no T3 run for this task${record.launchError ? `: ${record.launchError}` : ""}`] });
+        }
+        return { state: "queued" };
+      }
     }
 
-    const shown = await this.t3(["thread", "show", "--messages", "1", "--json", record.threadId]);
-    let doc: ThreadShow;
-    try {
-      doc = JSON.parse(shown.stdout) as ThreadShow;
-      if (shown.code !== 0 || !doc.thread) throw new Error();
-    } catch {
-      // The server did not answer: say running and ask again. A thread that
-      // never answers again is the controller's deadline to catch.
-      return { state: "running" };
+    const slice = await this.show(record.sliceThreadId!, 40);
+    // The server did not answer: running, ask again. A thread that never answers is the controller's deadline to catch.
+    if (!slice) return { state: "running" };
+    const run = this.runState(slice, record.runId);
+    if (run.state === "pending") return { state: "running" };
+    if (run.state === "blocked") return this.exit(record, { exit: "blocked", artifacts: [], spend: {}, ...(slice.thread.link ? { transcriptRef: slice.thread.link } : {}) });
+
+    if (record.kind === "turn") {
+      await writeFile(join(this.cfg.stateDir, "tasks", record.id, "thread.json"), JSON.stringify(slice, null, 2));
+      const exit = run.status === "completed" ? (parseExitDeclaration(run.reply ?? "")?.exit ?? "failed") : "failed";
+      return this.exit(record, { exit, artifacts: await this.artifacts(record), spend: {}, ...(slice.thread.link ? { transcriptRef: slice.thread.link } : {}) });
     }
-    const t = doc.thread;
-    if (t.link && record.link !== t.link) {
-      record.link = t.link;
+
+    // Delegated: the relay has ended. Find the child, check it, then follow it.
+    const d = record.delegation!;
+    if (!d.childThreadId) {
+      const child = run.status === "completed" ? parseChildReport(run.reply ?? "") : undefined;
+      if (!child) {
+        return this.exit(record, { exit: "failed", artifacts: [], spend: {}, ...(slice.thread.link ? { transcriptRef: slice.thread.link } : {}), violations: [`delegation-missing: the slice thread's relay turn ended ${run.status} without reporting a child for this step`] });
+      }
+      d.childThreadId = child;
       await this.writeRecord(record);
     }
-    const waiting = (t.pendingRequestCount ?? 0) > 0 || t.status === "waiting";
-    if (!waiting && ["preparing", "queued", "starting"].includes(t.status)) return { state: "queued" };
-    if (!waiting && t.status === "running") return { state: "running" };
-    if (!waiting && t.status === "idle" && !(t.runCount ?? 0)) return { state: "queued" };
-
-    await writeFile(join(this.cfg.stateDir, "tasks", record.id, "thread.json"), JSON.stringify(doc, null, 2));
-    const transcriptRef = t.link ?? join(this.cfg.stateDir, "tasks", record.id, "thread.json");
-    const wallClockMs = t.createdAt && t.updatedAt ? Date.parse(t.updatedAt) - Date.parse(t.createdAt) : undefined;
-    // T3 reports no spend: usd stays unknown, not zero.
-    const spend = wallClockMs !== undefined && wallClockMs >= 0 ? { wallClockMs } : {};
-
-    let exit: ExitKind;
-    if (waiting) {
-      // Waiting for an answer nobody here will give: blocked, with the thread as the pointer.
-      exit = "blocked";
-    } else if (t.status === "completed" || t.status === "idle") {
-      const last = doc.messages.at(-1);
-      const fromLatestRun = last?.role === "assistant" && (!t.latestRunId || !last.runId || last.runId === t.latestRunId);
-      exit = (fromLatestRun ? parseExitDeclaration(last.text)?.exit : undefined) ?? "failed";
-    } else {
-      exit = "failed"; // failed, interrupted, cancelled, rolled_back
+    const child = await this.show(d.childThreadId, 50);
+    if (!child) {
+      if (!d.verified && Date.now() - Date.parse(record.startedAt) > (this.cfg.launchGraceMs ?? 120_000)) {
+        return this.exit(record, { exit: "failed", artifacts: [], spend: {}, violations: [`delegation-mismatch: the reported child ${d.childThreadId} cannot be read from T3`] });
+      }
+      return { state: "running" };
     }
-    return { state: "exited", result: await this.finalize(record, { exit, artifacts: await this.artifacts(record), spend, transcriptRef }) };
+    if (!d.verified && !d.mismatch) {
+      const why = await this.checkDelegation(record, child);
+      if (why) d.mismatch = why;
+      else d.verified = true;
+      await this.writeRecord(record);
+    }
+    const childRun = this.runState(child, child.thread.latestRunId ?? undefined);
+    if (childRun.state === "pending") return { state: "running" };
+    await writeFile(join(this.cfg.stateDir, "tasks", record.id, "thread.json"), JSON.stringify(child, null, 2));
+    const t = child.thread;
+    const wallClockMs = t.createdAt && t.updatedAt ? Date.parse(t.updatedAt) - Date.parse(t.createdAt) : undefined;
+    const exit: ExitKind =
+      childRun.state === "blocked" ? "blocked" : childRun.status === "completed" ? (parseExitDeclaration(childRun.reply ?? "")?.exit ?? "failed") : "failed";
+    return this.exit(record, {
+      exit,
+      artifacts: await this.artifacts(record),
+      // T3 reports no spend: usd stays unknown, not zero.
+      spend: wallClockMs !== undefined && wallClockMs >= 0 ? { wallClockMs } : {},
+      ...(t.link ? { transcriptRef: t.link } : {}),
+      ...(d.mismatch ? { violations: [d.mismatch] } : {}),
+    });
+  }
+
+  /** The child is the one asked for, or the reason it is not. */
+  private async checkDelegation(record: TaskRecord, child: ThreadShow): Promise<string | undefined> {
+    const d = record.delegation!;
+    const problems = delegationProblems(
+      { sliceThreadId: record.sliceThreadId!, dispatchedAt: record.startedAt, task: d.task, ...(d.provider && d.model ? { provider: d.provider, model: d.model } : {}) },
+      child,
+    );
+    const brief = await readFile(d.briefFile).catch(() => null);
+    if (!brief || sha256(brief) !== d.briefSha) problems.push(`its brief ${d.briefFile} was changed`);
+    return problems.length ? `delegation-mismatch: child ${d.childThreadId}: ${problems.join("; ")}` : undefined;
+  }
+
+  /** Sweep, demote on any violation, persist: the single exit path. */
+  private async exit(record: TaskRecord, result: TaskResult): Promise<TaskStatus> {
+    const violations = [...(result.violations ?? [])];
+    if (record.workspaceSnapshot) violations.push(...(await this.sweepWorkspace(record)));
+    if (record.mainSnapshot) {
+      violations.push(
+        ...(await sweepCheckout({
+          repoRoot: this.cfg.repoRoot,
+          stateDir: this.cfg.stateDir,
+          snapshot: record.mainSnapshot,
+          taskId: record.id,
+          workspace: (await this.readSlice(record.nodeKey))?.worktreePath ?? `the slice of ${record.nodeKey}`,
+          concurrent: () => this.otherLiveTasks(record.id),
+        })),
+      );
+    }
+    const final: TaskResult = { ...result, ...(violations.length ? { exit: "failed" as ExitKind, violations } : {}) };
+    record.result = final;
+    await this.writeRecord(record);
+    return { state: "exited", result: final };
   }
 
   /** The CLI cannot stop a thread (declared `cancel: false`); the controller never relies on this. */
   async cancel(_ref: TaskRef): Promise<void> {}
-
-  /** A thread whose title carries this task's id, in the node's project. */
-  private async findThread(record: TaskRecord): Promise<string | undefined> {
-    const listed = await this.t3(["thread", "list", "--project", record.workspace.location, "--json"]);
-    try {
-      const threads = JSON.parse(listed.stdout) as Array<{ threadId: string; title?: string }>;
-      return threads.find((th) => th.title === record.title)?.threadId;
-    } catch {
-      return undefined;
-    }
-  }
 
   private async artifacts(record: TaskRecord): Promise<Artifact[]> {
     const out: Artifact[] = [];
@@ -387,28 +685,6 @@ export class T3Adapter implements Adapter {
       }
     }
     return out;
-  }
-
-  /** Both sweeps, then demote on any violation and persist. The single exit path. */
-  private async finalize(record: TaskRecord, result: TaskResult): Promise<TaskResult> {
-    const violations = [...(result.violations ?? [])];
-    if (record.workspaceSnapshot) violations.push(...(await this.sweepWorkspace(record)));
-    if (record.mainSnapshot) {
-      violations.push(
-        ...(await sweepCheckout({
-          repoRoot: this.cfg.repoRoot,
-          stateDir: this.cfg.stateDir,
-          snapshot: record.mainSnapshot,
-          taskId: record.id,
-          workspace: record.workspace.location,
-          concurrent: () => this.otherLiveTasks(record.id),
-        })),
-      );
-    }
-    const final: TaskResult = { ...result, ...(violations.length ? { exit: "failed" as ExitKind, violations } : {}) };
-    record.result = final;
-    await this.writeRecord(record);
-    return final;
   }
 
   // ----- the read-only sweep -----
@@ -449,13 +725,14 @@ export class T3Adapter implements Adapter {
   }
 
   /**
-   * A read-only task changed nothing, or it is undone here: commits it made
-   * are taken off the branch (kept as a patch), and every path that differs
-   * from the dispatch snapshot is quarantined and put back.
+   * A read-only step changed nothing, or it is undone here: commits are taken
+   * off the branch (kept as a patch), and every path that differs from the
+   * dispatch snapshot is quarantined and put back.
    */
   private async sweepWorkspace(record: TaskRecord): Promise<string[]> {
     const snap = record.workspaceSnapshot!;
-    const loc = record.workspace.location;
+    const loc = (await this.readSlice(record.nodeKey))?.worktreePath;
+    if (!loc) return [];
     const taskDir = join(this.cfg.stateDir, "tasks", record.id);
     const qdir = join(this.cfg.stateDir, "quarantine", record.id, "workspace");
     const notes: string[] = [];
@@ -500,10 +777,14 @@ export class T3Adapter implements Adapter {
     }
     if (changed.length) notes.push(`${changed.length} path(s) changed: ${changed.join(", ")}`);
     if (!notes.length) return [];
-    return [`read-only-write: a read-only task changed its workspace ${loc}: ${notes.join("; ")}; quarantined to ${qdir}, workspace restored`];
+    // Parallel verifications share the slice's worktree: a change is attributed to the first one collected.
+    const shared = await this.otherLiveTasks(record.id, record.nodeKey);
+    const attribution = shared.length ? ` (tasks ${shared.join(", ")} were live in this worktree at the same time; the change is attributed to the first task collected)` : "";
+    return [`read-only-write: the workspace ${loc} changed during a read-only step: ${notes.join("; ")}; quarantined to ${qdir}, workspace restored${attribution}`];
   }
 
-  private async otherLiveTasks(exceptId: string): Promise<string[]> {
+  /** Tasks not yet collected, other than this one; on one node only, when it is given. */
+  private async otherLiveTasks(exceptId: string, nodeKey?: string): Promise<string[]> {
     let ids: string[] = [];
     try {
       ids = await readdir(join(this.cfg.stateDir, "tasks"));
@@ -514,19 +795,20 @@ export class T3Adapter implements Adapter {
     for (const id of ids) {
       if (id === exceptId) continue;
       const r = await this.readRecord(id);
-      if (r && !r.result) live.push(id);
+      if (r && !r.result && (!nodeKey || r.nodeKey === nodeKey)) live.push(id);
     }
     return live;
   }
 
   // ----- checks, evidence -----
 
-  /** Check steps run here, in the worktree, as for local-subagent. */
+  /** Check steps run here, in the slice's worktree, as for local-subagent. */
   async exec(ws: WorkspaceRef, command: string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
     const [bin, ...rest] = command;
     if (!bin) throw new Error("t3: exec needs a command");
+    const cwd = await this.location(ws);
     const started = Date.now();
-    const pending = execFileAsync(bin, rest, { cwd: ws.location, timeout: opts?.timeoutMs, maxBuffer: 16 * 1024 * 1024 });
+    const pending = execFileAsync(bin, rest, { cwd, timeout: opts?.timeoutMs, maxBuffer: 16 * 1024 * 1024 });
     const child = pending.child;
     this.execChildren.add(child);
     try {
