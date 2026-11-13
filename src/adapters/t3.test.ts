@@ -21,7 +21,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { T3Adapter, DEFAULT_T3_MODELS, delegationProblems, parseChildReport, resolveT3Model } from "./t3.js";
+import { T3Adapter, DEFAULT_T3_MODELS, delegationProblems, parseChildReport, relayInstruction, resolveT3Model } from "./t3.js";
 import type { ThreadShow } from "./t3.js";
 import type { TaskRef, TaskRequest, TaskResult } from "../contracts/adapter.js";
 
@@ -40,6 +40,19 @@ test("guarantees: read-only and confinement by sweep, deadline by the controller
   const a = new T3Adapter({ repoRoot: "/r", engagement: "e" });
   assert.deepEqual(a.info().guarantees, { readOnly: "sweep", budgetUsd: "none", maxTurns: "none", deadline: "sweep", cancel: false, workspaceConfinement: "sweep" });
   assert.equal(new T3Adapter({ repoRoot: "/r", engagement: "e", confine: false }).info().guarantees.workspaceConfinement, "none");
+});
+
+test("the relay waits for its child and settles it, so no unowned turn wakes the slice and nothing is left live", () => {
+  const d = { task: "Read the file /x/brief.md and follow it exactly. It is your whole assignment.", title: "e · n · review r0 · abcd1234", provider: "claudeAgent", model: "claude-haiku-4-5" };
+  const text = relayInstruction(d, "review", 600_000);
+  const argsOf = (t: string) => JSON.parse(t.slice(t.indexOf("verbatim):\n") + 11, t.indexOf("\nWhen it returns"))) as Record<string, unknown>;
+  const args = argsOf(text);
+  assert.equal(args.mode, "wait");
+  assert.equal(args.timeoutMs, 600_000, "bounded by the step's deadline");
+  assert.equal(args.task, d.task);
+  assert.deepEqual(args.target, { providerInstanceId: "claudeAgent", model: "claude-haiku-4-5" });
+  assert.match(text, /t3_thread_organize tool with \{"action": "settle"/);
+  assert.equal(argsOf(relayInstruction(d, "review")).timeoutMs, 3_600_000, "an hour without a deadline");
 });
 
 test("the relay's report: the last JSON object naming a childThreadId", () => {
@@ -219,6 +232,7 @@ test("live: one project, one thread per slice; verification is a checked subagen
   assert.equal(child.thread.parentThreadId, sliceId);
   assert.equal(child.thread.relationshipToParent, "subagent");
   assert.equal(child.thread.model, "claude-haiku-4-5");
+  assert.equal(child.thread.settled, true, "the relay settled its child: T3 does not show it as live work");
 
   // Round 1: the same thread, its context kept.
   const again = await a.createTask(request(key, { idempotencyKey: `${engagement}/${key}/implement/r1`, contractRef: join(root, "implement-2.md"), workspace: ws }));
@@ -227,7 +241,7 @@ test("live: one project, one thread per slice; verification is a checked subagen
   assert.match(await readFile(join(ws.location, "hello.txt"), "utf8"), /hello\nagain/);
   const after1 = JSON.parse((await execFileAsync(T3, ["thread", "list", "--project", repo, "--json"])).stdout) as unknown[];
   assert.equal(after1.length, 1, "still one top-level thread");
-  assert.ok((await show(sliceId)).thread.runCount! >= 3, "start, relay and round 1 are runs of the slice thread");
+  assert.equal((await show(sliceId)).thread.runCount, 3, "start, relay and round 1: no unprompted turn woke the slice when its child finished");
 
   await a.releaseWorkspace(ws);
   assert.ok(!existsSync(ws.location), "release removes the slice's worktree");
