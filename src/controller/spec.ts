@@ -7,6 +7,7 @@
  * provider-owned business-state mapping as data.
  */
 
+import type { AcceptableGuarantee } from "../contracts/adapter.js";
 import type { ArtifactKind, ExitKind, Guards } from "../contracts/core.js";
 
 /** Routing target: another step, node completion, or human escalation. */
@@ -136,6 +137,13 @@ export interface RoleBinding {
   adapter: string;
   model?: string;
   independence?: RoleIndependence;
+  /**
+   * Guarantees this role's adapter keeps below "harness" that the spec takes
+   * on knowingly, each at the weakest level accepted. Without it a "sweep" is
+   * a warning and a "none" an error (see controller/guarantees.ts). Read-only
+   * accepts `sweep` at most.
+   */
+  accept?: Partial<Record<AcceptableGuarantee, "sweep" | "none">>;
 }
 
 export interface RoleIndependence {

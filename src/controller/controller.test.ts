@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import type { Adapter, TaskRef, TaskRequest, TaskResult, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
+import type { Adapter, AdapterGuarantees, TaskRef, TaskRequest, TaskResult, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
 import type { Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";
 import type { Provider } from "../contracts/provider.js";
 import { Controller } from "./controller.js";
@@ -32,15 +32,22 @@ class MemLedger implements Ledger {
   }
 }
 
-/** Scripted adapter: each createTask pops the next result off the queue. */
+const HARNESS: AdapterGuarantees = { readOnly: "harness", budgetUsd: "harness", maxTurns: "harness", deadline: "harness", cancel: true, workspaceConfinement: "harness" };
+
+/**
+ * Scripted adapter: each createTask pops the next result off the queue. It
+ * stands in for a harness whose stops are scripted (a violation in the
+ * result), so it declares every guarantee unless a test says otherwise.
+ */
 class ScriptedAdapter implements Adapter {
   requests: TaskRequest[] = [];
   results: TaskResult[] = [];
+  guarantees: AdapterGuarantees = HARNESS;
   constructor(private readonly script: TaskResult[]) {
     this.results = [...script];
   }
   info() {
-    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const] };
+    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const], guarantees: this.guarantees };
   }
   async provisionWorkspace(nodeKey: string): Promise<WorkspaceRef> {
     return { id: nodeKey, kind: "worktree", location: `/ws/${nodeKey}` };
@@ -55,7 +62,7 @@ class ScriptedAdapter implements Adapter {
     if (!result) throw new Error("unscripted task");
     return { state: "exited", result };
   }
-  async cancel() {}
+  async cancel(_ref?: TaskRef) {}
   async exec(_ws: WorkspaceRef, _command: string[]) {
     return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
   }
@@ -797,4 +804,125 @@ test("runUntilSettled returns when every pending node waits behind an escalated 
   const stop = lines.find((l) => l.startsWith("stopping:"));
   assert.ok(stop, `the controller says why it stopped (ran to the tick limit instead?)\n${lines.join("\n")}`);
   assert.match(stop, /b waits behind a \(escalated\); c waits behind a \(escalated\); e waits behind d \(parked\)/);
+});
+
+// ----- guarantees -----
+
+const reviewSpec = (accept?: EngagementSpec["roles"][string]["accept"]): EngagementSpec => {
+  const s = spec({ perTask: { timeoutMs: 60_000 } });
+  s.roles["reviewer"] = { adapter: "fake", ...(accept ? { accept } : {}) };
+  s.pipeline.steps.push({ id: "review", kind: "agent", role: "reviewer", contractRef: "roles/reviewer.md", produces: ["findings"], readOnly: true, on: { done: "node-done" } });
+  return s;
+};
+
+test("guarantees: a spec that needs read-only from an adapter that declares none is refused before any dispatch", () => {
+  const adapter = new ScriptedAdapter([done(0.1)]);
+  adapter.guarantees = { ...HARNESS, readOnly: "none" };
+  assert.throws(
+    () => new Controller(reviewSpec(), { provider, adapters: { fake: adapter }, observers: {}, ledger: new MemLedger(), log: () => {} }),
+    /refused before any dispatch, 1 guarantee\(s\)[\s\S]*roles\.reviewer\.adapter[\s\S]*does not enforce read-only/,
+  );
+  assert.equal(adapter.requests.length, 0);
+});
+
+test("guarantees: a sweep is logged as a warning unless the role accepts it", () => {
+  const adapter = new ScriptedAdapter([]);
+  adapter.guarantees = { ...HARNESS, readOnly: "sweep", deadline: "none" };
+  const logs: string[] = [];
+  new Controller(reviewSpec(), { provider, adapters: { fake: adapter }, observers: {}, ledger: new MemLedger(), log: (l) => logs.push(l) });
+  assert.deepEqual(logs.map((l) => l.match(/needs (\w+) from role (\w+)/)?.slice(1).join("/")).sort(), ["deadline/implementer", "deadline/reviewer", "readOnly/reviewer"]);
+  const quiet: string[] = [];
+  const s = reviewSpec({ readOnly: "sweep", deadline: "sweep" });
+  s.roles["implementer"] = { adapter: "fake", accept: { deadline: "sweep" } };
+  new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger: new MemLedger(), log: (l) => quiet.push(l) });
+  assert.deepEqual(quiet, []);
+});
+
+/** Tasks report `running` until released; then the scripted result. */
+class HangingAdapter extends ScriptedAdapter {
+  hung = new Set<string>();
+  cancelled: string[] = [];
+  async createTask(request: TaskRequest): Promise<TaskRef> {
+    const ref = await super.createTask(request);
+    this.hung.add(ref.id);
+    return ref;
+  }
+  async status(ref: TaskRef): Promise<TaskStatus> {
+    return this.hung.has(ref.id) ? { state: "running" } : super.status(ref);
+  }
+  async cancel(ref: TaskRef) {
+    this.cancelled.push(ref.id);
+    this.hung.delete(ref.id);
+  }
+}
+
+test("deadline sweep, cancel false: an overdue task fails with timeout, is abandoned, and its late result is collected and ignored", async () => {
+  const adapter = new HangingAdapter([done(0.3), done(0.2)]);
+  adapter.guarantees = { ...HARNESS, deadline: "sweep", cancel: false };
+  const s = spec({ perTask: { timeoutMs: 30 } });
+  s.roles["implementer"] = { adapter: "fake", accept: { deadline: "sweep" } };
+  const ledger = new MemLedger();
+  const logs: string[] = [];
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: (l) => logs.push(l) });
+  await c.plan();
+  for (let i = 0; i < 3 && adapter.requests.length === 0; i++) await c.tick();
+  assert.equal(adapter.requests.length, 1);
+  assert.ok(ledger.nodes.get("n1")?.taskDeadlines?.["1"], "the controller keeps the deadline");
+  await c.tick();
+  assert.equal(ledger.nodes.get("n1")?.round, 0, "not overdue yet: still running");
+
+  await new Promise((r) => setTimeout(r, 50));
+  await c.tick(); // overdue: failed with timeout, routed back to implement
+  const exited = ledger.events.map((e) => e.event).filter((e) => e.kind === "exited");
+  assert.deepEqual(exited.map((e) => e.kind === "exited" && e.exit), ["failed"]);
+  const st = ledger.nodes.get("n1")!;
+  assert.match(st.refs["lastCheckFailure"] ?? "", /timeout: still running after 30ms; abandoned by the controller/);
+  assert.deepEqual(st.abandoned?.map((a) => [a.ref.id, a.reason, a.stepId]), [["1", "timeout", "implement"]]);
+  assert.equal(st.taskDeadlines, undefined);
+  assert.deepEqual(adapter.cancelled, [], "cancel is never called on an adapter that cannot cancel");
+  assert.ok(logs.some((l) => /could not stop task 1 \(implement\): fake cannot stop a task/.test(l)));
+  assert.ok(ledger.kinds().includes("abandoned"));
+
+  // The retry runs; the abandoned task then finishes with a `done` that must not route anything.
+  for (let i = 0; i < 3 && adapter.requests.length < 2; i++) await c.tick();
+  assert.equal(adapter.requests.length, 2);
+  adapter.hung.delete("1");
+  await c.tick();
+  const late = ledger.events.map((e) => e.event).filter((e) => e.kind === "abandoned-exited");
+  assert.deepEqual(late.map((e) => e.kind === "abandoned-exited" && [e.task.id, e.exit]), [["1", "done"]]);
+  assert.equal(ledger.nodes.get("n1")?.abandoned, undefined);
+  assert.equal(ledger.nodes.get("n1")?.terminal, undefined, "the late `done` did not finish the node");
+  assert.equal(ledger.nodes.get("n1")?.spend.usd, 0.3, "what the abandoned task spent still counts");
+
+  adapter.hung.delete("2");
+  for (let i = 0; i < 3; i++) await c.tick();
+  assert.equal(ledger.nodes.get("n1")?.terminal, "done");
+  assert.equal(ledger.events.filter((e) => e.event.kind === "exited").length, 2, "only the retry's exit was routed");
+});
+
+test("deadline sweep, cancel true: the overdue task is cancelled, not abandoned", async () => {
+  const adapter = new HangingAdapter([done(0.1), done(0.1)]);
+  adapter.guarantees = { ...HARNESS, deadline: "none", cancel: true };
+  const s = spec({ perTask: { timeoutMs: 20 } });
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 3 && adapter.requests.length === 0; i++) await c.tick();
+  await new Promise((r) => setTimeout(r, 40));
+  await c.tick();
+  assert.deepEqual(adapter.cancelled, ["1"]);
+  assert.equal(ledger.nodes.get("n1")?.abandoned, undefined);
+  assert.match(ledger.nodes.get("n1")?.refs["lastCheckFailure"] ?? "", /timeout: still running after 20ms; cancelled by the controller/);
+});
+
+test("a harness deadline is the adapter's: the controller keeps none of its own", async () => {
+  const adapter = new HangingAdapter([done(0.1)]);
+  const ledger = new MemLedger();
+  const c = new Controller(spec({ perTask: { timeoutMs: 1 } }), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 3 && adapter.requests.length === 0; i++) await c.tick();
+  await new Promise((r) => setTimeout(r, 10));
+  await c.tick();
+  assert.equal(ledger.nodes.get("n1")?.taskDeadlines, undefined);
+  assert.equal(ledger.kinds().includes("exited"), false, "still running: the adapter kills at its deadline, not the controller");
 });

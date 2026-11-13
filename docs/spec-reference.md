@@ -106,11 +106,11 @@ finished nodes should stay finished.
 | `ratifiers` | no | A list of handles: who may clear human gates. Recorded, not enforced. |
 | `mergeAuthority` | no | Only `human` is implemented. |
 | `exceptionRouting` | no | Only `human_only` is implemented. |
-| `budgets.perNode.usd` | no | Non-negative number. Checked at dispatch; remaining headroom travels with the task. |
+| `budgets.perNode.usd` | no | Non-negative number. Checked at dispatch; remaining headroom travels with the task as its dollar cap, so it needs `budgetUsd` from each agent role's adapter (see [Guarantees](#guarantees)). |
 | `budgets.perNode.dispatchFloorUsd` | no | Non-negative number. Headroom at or below it counts as exhausted. |
-| `budgets.perTask.usd` | no | Non-negative number. Enforced by the adapter. |
-| `budgets.perTask.maxTurns` | no | Positive integer. Enforced by the adapter. |
-| `budgets.perTask.wallClock` | no | A duration: `90s`, `15m`, `2h`, or milliseconds as a number. Enforced by the adapter as a deadline. |
+| `budgets.perTask.usd` | no | Non-negative number. Enforced by the adapter; needs `budgetUsd`. |
+| `budgets.perTask.maxTurns` | no | Positive integer. Enforced by the adapter; needs `maxTurns`. |
+| `budgets.perTask.wallClock` | no | A duration: `90s`, `15m`, `2h`, or milliseconds as a number. A deadline: the adapter stops the task, or, if it cannot, the controller fails it with `timeout` and ignores what it produces later. Needs `deadline`. |
 | `budgets.total` | no | Accepted with a warning. Not enforced. |
 
 ## scheduling
@@ -209,11 +209,51 @@ A mapping of role name to binding. Every role an agent step names must be declar
 
 | Key | Required | Rule |
 |---|---|---|
-| `adapter` | yes | A registered adapter id, and declared under `adapters` when that block exists. Only `local-subagent` exists. |
+| `adapter` | yes | A registered adapter id (`local-subagent`, `sandbox`), and declared under `adapters` when that block exists. |
 | `model` | no | A model name the adapter understands, such as `sonnet` or `opus`. Unbound means the adapter's default. |
 | `independence.freshContext` | no | Boolean. Documents that each task is a fresh session, which is true for every adapter so far. |
 | `independence.modelNot` | no | A list of role names. This role must not bind the same model as any of them. Checked statically; a warning if either model is unbound. |
 | `independence.blindTo` | no | A list of step ids whose outputs are withheld from this role. Documents the default: agents never see each other's output. |
+| `accept` | no | Guarantees this role's adapter keeps below the harness that the spec takes on knowingly: a mapping of `readOnly`, `budgetUsd`, `maxTurns`, `deadline` to `sweep` or `none`, the weakest level accepted. `readOnly` accepts `sweep` at most. See [Guarantees](#guarantees). |
+
+### Guarantees
+
+Each adapter declares how it keeps each guarantee: `harness` (the executor prevents the
+breach), `sweep` (the breach is found after the task, undone where it can be, and the task
+fails with the violation named) or `none`. The spec depends on a guarantee from a role when:
+
+| Guarantee | The spec depends on it when |
+|---|---|
+| `readOnly` | an agent step bound to the role has `readOnly: true`, or a judge step runs under it |
+| `budgetUsd` | `budgets.perTask.usd` or `budgets.perNode.usd` is set and the role runs an agent or judge step |
+| `maxTurns` | `budgets.perTask.maxTurns` is set, likewise |
+| `deadline` | `budgets.perTask.wallClock` is set, likewise |
+
+Against what the role's adapter declares:
+
+- `harness`: nothing to say.
+- `sweep`: a warning, unless the role says `accept: { <guarantee>: sweep }`.
+- `none`: an error. For `budgetUsd` and `maxTurns`, `accept: { <guarantee>: none }` states
+  that the cap does not bind this role and clears it. `readOnly` cannot be accepted as
+  `none`: bind a reviewer to an adapter that keeps it.
+
+An adapter that cannot stop a task at its deadline is still given one: the controller
+fails it with `timeout` when it is overdue. So the effective `deadline` is never below
+`sweep`. Two more guarantees are reported but never required: `cancel` (whether the
+adapter can stop a task; if not, the controller abandons a task it would have cancelled and
+ignores its result) and workspace `confinement`.
+
+`percheron validate` checks the adapters it knows from their config and prints, per role,
+the effective guarantees, with a `*` on each the spec depends on:
+
+```
+guarantees per role (* = the spec depends on it):
+  implementer → local-subagent: readOnly harness, budgetUsd* harness, maxTurns* harness, deadline* harness, cancel yes, confinement sweep
+  reviewer → local-subagent: readOnly* harness, budgetUsd* harness, maxTurns* harness, deadline* harness, cancel yes, confinement sweep
+```
+
+`percheron run` checks again against the adapters as built, and refuses before any
+dispatch.
 
 ## adapters
 
@@ -229,7 +269,7 @@ A mapping of adapter id to its config. Two adapters ship.
 | `defaultModel` | Model for roles that bind none. |
 | `maxConcurrentTasks` | Honest ceiling the adapter reports. Default 4. |
 | `confine` | Boolean. Workspace confinement on or off. Default on. |
-| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. |
+| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. The adapter adds one write rule to it, `Edit(//<the task's artifacts dir>/**)`, so a reviewer can write its findings and nothing else. A write-capable tool here (`Write`, `Edit`, `Bash`, …, scoped or not) means the adapter no longer keeps `readOnly`, and a read-only step on it is refused. |
 | `writeTools` | Tool list for writing tasks. Default `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. |
 
 `sandbox` gives each node its own sandbox. The repository is cloned inside it, the agent
@@ -336,7 +376,7 @@ in. The controller's own diff for `retryUnrelated` is taken the same way.
 | `role` | yes | A role declared under `roles`. |
 | `contract` | yes | Path to the role's contract file. A missing file is a warning. |
 | `produces` | yes | A non-empty list from the closed registry: `pr`, `findings`, `evidenceMap`, `continuationNote`, `report`, `verdict`, `decision`, `brief`. The agent must write each as a file; a missing one demotes the exit to `failed`. A step that lists `decision` is also given the shipped `roles/decisions.md`, which says when to record a decision and the JSON list to write; a `decision` file that is not a JSON list fails the step. |
-| `readOnly` | no | Boolean. The adapter denies writes. Use it for reviewers and critics. |
+| `readOnly` | no | Boolean. The adapter denies writes, or on an adapter that keeps it by sweep, undoes them and fails the task with `read-only-write`. Use it for reviewers and critics. See [Guarantees](#guarantees). |
 | `parallelWith` | no | A list of other agent step ids. Every member lists the others, and all members have an identical `on` map. The group is dispatched together and joins when all exit: `failed` if any failed, else `blocked` if any blocked, else `done`. |
 | `on` | yes | Exits `done`, `handoff`, `blocked`, `failed`. |
 

@@ -18,6 +18,10 @@
  *     error, not a hope;
  *   - `escalate` and `node-done` are route keywords, never step ids;
  *   - role `independence.modelNot` is checked statically;
+ *   - every guarantee the pipeline and budgets depend on (read-only steps,
+ *     per-task caps) is checked against what the bound adapter declares: a
+ *     "sweep" warns unless the role's `accept` takes it on, a "none" errors
+ *     (controller/guarantees.ts);
  *   - `policy.mergeAuthority` / `exceptionRouting` accept only the implemented
  *     values; `policy.budgets.total` is accepted with a WARNING (not enforced).
  *
@@ -50,6 +54,10 @@ import type {
   StepSpec,
 } from "./spec.js";
 import { isBuiltInGate } from "./spec.js";
+import { ACCEPTABLE_GUARANTEES } from "../contracts/adapter.js";
+import { declaredGuarantees } from "../adapters/declared.js";
+import { checkGuarantees, roleGuarantees } from "./guarantees.js";
+import type { RoleGuarantees } from "./guarantees.js";
 
 export const SUPPORTED_SPEC_MAJORS = ["0"] as const;
 const RESERVED_TARGETS = ["node-done", "escalate"] as const;
@@ -68,6 +76,8 @@ export interface SpecValidation {
   issues: SpecIssue[];
   /** Present when ok (warnings do not block). */
   spec?: EngagementSpec;
+  /** Per role, the effective guarantees of its adapter, when roles and pipeline parsed. */
+  guarantees?: Record<string, RoleGuarantees>;
 }
 
 type Obj = Record<string, unknown>;
@@ -383,7 +393,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
   } else {
     for (const [role, raw] of Object.entries(r)) {
       const p = `roles.${role}`;
-      if (!ctx.only(p, raw, ["adapter", "model", "independence"], ["adapter"])) continue;
+      if (!ctx.only(p, raw, ["adapter", "model", "independence", "accept"], ["adapter"])) continue;
       if (!isStr(raw["adapter"])) { if (raw["adapter"] !== undefined) ctx.error(`${p}.adapter`, "must be an adapter id", "Name a registered adapter, e.g. `local-subagent`."); continue; }
       if (adapters && !(raw["adapter"] in adapters)) {
         ctx.error(`${p}.adapter`, `"${raw["adapter"]}" is not declared under \`adapters\``, `Add \`${raw["adapter"]}: {}\` under \`adapters\`, or fix the id.`);
@@ -404,6 +414,18 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
           if (ind[k] === undefined) continue;
           if (Array.isArray(ind[k]) && (ind[k] as unknown[]).every(isStr)) binding.independence[k] = ind[k] as string[];
           else ctx.error(`${p}.independence.${k}`, "must be a list of names", k === "modelNot" ? "List role names whose model this role must not share." : "List step ids whose outputs are withheld.");
+        }
+      }
+      const acc = raw["accept"];
+      if (acc !== undefined && ctx.only(`${p}.accept`, acc, ACCEPTABLE_GUARANTEES)) {
+        binding.accept = {};
+        for (const k of ACCEPTABLE_GUARANTEES) {
+          const v = acc[k];
+          if (v === undefined) continue;
+          if (k === "readOnly" && v === "none") {
+            ctx.error(`${p}.accept.readOnly`, "read-only cannot be accepted as unenforced", "Accept `sweep` at most, or bind the role to an adapter that enforces read-only.");
+          } else if (v === "sweep" || v === "none") binding.accept[k] = v;
+          else ctx.error(`${p}.accept.${k}`, `unknown level ${JSON.stringify(v)}`, "Use `sweep` (detected and undone after the task) or `none` (not enforced at all).");
         }
       }
       roles[role] = binding;
@@ -499,8 +521,20 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     if (guards && isStr(pl["entry"])) pipeline = { entry: pl["entry"], guards, steps };
   }
 
+  // Guarantees the pipeline and budgets depend on, against what each bound
+  // adapter declares for its config. An adapter id this build does not know
+  // is checked when the controller builds it.
+  let guarantees: Record<string, RoleGuarantees> | undefined;
+  if (pipeline) {
+    const cfgOf = (id: string) => (isObj(adapters?.[id]) ? (adapters![id] as Obj) : {});
+    const declared = (id: string) => declaredGuarantees(id, cfgOf(id));
+    const subject = { pipeline, roles, ...(budgets ? { budgets } : {}) };
+    ctx.issues.push(...checkGuarantees(subject, declared));
+    guarantees = roleGuarantees(subject, declared);
+  }
+
   tidy();
-  if (ctx.failed || !work || !pipeline || !name) return { ok: false, issues: ctx.issues };
+  if (ctx.failed || !work || !pipeline || !name) return { ok: false, issues: ctx.issues, ...(guarantees ? { guarantees } : {}) };
 
   const spec: EngagementSpec = {
     specVersion: specVersion as string,
@@ -519,7 +553,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(upstream?.length ? { upstream } : {}),
     ...(ledger ? { ledger } : {}),
   };
-  return { ok: true, issues: ctx.issues, spec };
+  return { ok: true, issues: ctx.issues, spec, ...(guarantees ? { guarantees } : {}) };
 }
 
 function parseOn<K extends string>(
