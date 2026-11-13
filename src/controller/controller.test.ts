@@ -600,3 +600,65 @@ test("parseJudgeVerdict: fenced or bare JSON, boolean scores, and rejection of t
   assert.equal(parseJudgeVerdict('{"criteria":[]}'), null, "no rubric");
   assert.deepEqual(parseJudgeVerdict('text\n```json\n{"rubric":"x","criteria":[],"summary":"s"}\n```')?.summary, "s");
 });
+
+test("a check that names {base} is given the commit the branch left its base at, not the branch name", async () => {
+  const seen: string[][] = [];
+  class Recording extends ExecAdapter {
+    override async exec(ws: WorkspaceRef, command: string[]) {
+      seen.push(command);
+      return super.exec(ws, command);
+    }
+  }
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const adapter = new Recording([done(0.1), done(0.1)], { git: [{ exitCode: 0, stdout: `${sha}\n` }, { exitCode: 0, stdout: "89abcdef0123456789abcdef0123456789abcdef\n" }] });
+  const s = pipelineWithCheck();
+  s.pipeline.steps[1] = { id: "validate", kind: "check", run: [["sh", "check.sh", "{key}", "{base}"]], on: { done: "critique", failed: "implement" } };
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 12; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.deepEqual(seen, [
+    ["git", "merge-base", "HEAD", "main"],
+    ["git", "rev-parse", "main"],
+    ["sh", "check.sh", "n1", sha],
+  ]);
+  assert.equal(ledger.nodes.get("n1")?.refs["baseRevision"], sha);
+});
+
+test("a sign-off gate is cleared only by a named person, and the name reaches the steps after it", async () => {
+  const seen: string[][] = [];
+  class Recording extends ExecAdapter {
+    override async exec(ws: WorkspaceRef, command: string[]) {
+      seen.push(command);
+      return super.exec(ws, command);
+    }
+  }
+  const adapter = new Recording([done(0.1)], {});
+  const s = spec({ perNodeUsd: 50 });
+  s.work.transitions = { onGateParked: "awaiting-merge", onGateCleared: "merged" };
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "roles/implementer.md", produces: ["report"], on: { done: "sign", failed: "escalate", blocked: "escalate" } },
+    { id: "sign", kind: "human", gate: { summary: "ratify the slice" }, acceptance: { observer: "sign-off", candidateRef: "", verdicts: ["signed"] }, on: { done: "ratify", failed: "escalate" } },
+    { id: "ratify", kind: "check", run: [["em", "slice", "ratify", "m.em", "{key}", "--by", "{signedBy}"]], on: { done: "node-done", failed: "escalate" } },
+  ];
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 8; i++) await c.tick();
+  assert.deepEqual((await c.summary()).parked, ["n1"], "no number of ticks clears it");
+  assert.deepEqual(await c.awaitingSignOff(), [{ nodeKey: "n1", stepId: "sign", summary: "ratify the slice" }]);
+  assert.ok(!ledger.events.some((e) => e.event.kind === "exited" && e.event.stepId.startsWith("business:")), "a sign-off is not the delivery gate: no business transition");
+
+  await assert.rejects(c.acceptGates(["n1"], " "), /names the person/);
+  await assert.rejects(c.acceptGates(["n1", "nope"], "Mike Key"), /"nope" is not a node/);
+  assert.ok(ledger.nodes.get("n1")?.parked, "a batch with a mistake changes nothing");
+
+  assert.deepEqual(await c.acceptGates(["n1"], "Mike Key", { note: "walked it" }), ["n1"]);
+  const cleared = ledger.events.map((e) => e.event).find((e) => e.kind === "gate-cleared");
+  assert.deepEqual(cleared && cleared.kind === "gate-cleared" && cleared.evidence, [{ kind: "report", ref: "human/Mike Key", summary: "signed off by Mike Key: walked it" }]);
+  for (let i = 0; i < 6; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.deepEqual(seen.at(-1), ["em", "slice", "ratify", "m.em", "n1", "--by", "Mike Key"]);
+  await assert.rejects(c.acceptGates(["n1"], "Mike Key"), /not parked at a gate/);
+});

@@ -16,7 +16,7 @@ import {
   type Precedent,
   type Ruling,
 } from "../contracts/decision.js";
-import type { LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";
+import type { LedgerEventRecord, NodePipelineState, UpstreamSnapshot, UpstreamSource } from "../contracts/ledger.js";
 
 export interface DecisionState {
   /** The record as it stands now: after an overrule it carries the human's choice and the next version. */
@@ -29,7 +29,7 @@ export interface DecisionState {
 
 export type DecisionIndex = Map<string, DecisionState>;
 
-const versionOf = (ref: Ref): number => Number(ref.version ?? "1") || 1;
+export const versionOf = (ref: Ref): number => Number(ref.version ?? "1") || 1;
 
 /**
  * Take one step's batch of decisions into the index and return the records as
@@ -245,12 +245,14 @@ export function renderInForce(states: DecisionState[], self?: { nodeKey: string;
         "Decisions in force for this work. Treat each as settled. One a human has ruled on must not be re-decided; " +
         "if you believe it is wrong, say so in your report and carry on with it. " +
         "An entry marked `yours` is one this step recorded on an earlier attempt: if you face that question again and no person has ruled on it, " +
-        "record it under the same `key`; do not invent a new key for it.",
+        "record it under the same `key`; do not invent a new key for it. " +
+        "`madeAt` is the node whose work the decision was made in: words like \"here\" or \"this doc\" in it mean that node's work, not yours.",
       decisions: states.map((st) => {
         const last = st.rulings.at(-1);
         return {
           id: st.record.ref.id,
           ...(mine(st) ? { yours: true, key: st.record.ref.id.split("/").at(-1) } : {}),
+          madeAt: st.originNode,
           version: st.record.ref.version,
           class: st.record.class,
           question: st.record.question,
@@ -315,6 +317,110 @@ export function staleNodes(
   }
   const order = (set: Set<string>) => graph.nodes.map((n) => n.key).filter((k) => set.has(k));
   return { direct: order(direct), downstream: order(downstream) };
+}
+
+// ----- an earlier engagement this one builds on -----
+
+/** One earlier engagement as this one sees it: what stands there now. */
+export interface Imported {
+  engagement: string;
+  mode: UpstreamSource["decisions"];
+  wait: UpstreamSource["wait"];
+  /** Decisions that stand: not superseded, and made by a node still in that engagement's plan. */
+  states: DecisionState[];
+  precedents: Precedent[];
+  nodes: Map<string, NodePipelineState>;
+  liveNodes: Set<string>;
+}
+
+export function foldUpstream(source: Pick<UpstreamSource, "engagement" | "decisions" | "wait">, snap: UpstreamSnapshot): Imported {
+  const index = foldDecisions(snap.events);
+  const liveNodes = new Set(snap.liveNodes);
+  return {
+    engagement: source.engagement,
+    mode: source.decisions,
+    wait: source.wait,
+    states: [...index.values()]
+      .filter((st) => st.status !== "superseded" && liveNodes.has(st.originNode))
+      .sort((a, b) => a.record.ref.id.localeCompare(b.record.ref.id)),
+    precedents: foldPrecedents(snap.events, index),
+    nodes: new Map(snap.nodes.map((n) => [n.nodeKey, n])),
+    liveNodes,
+  };
+}
+
+/** The earlier engagement's decisions a task on this node is handed. */
+export function importedFor(imp: Imported, nodeKey: string): DecisionState[] {
+  if (imp.mode === "all") return imp.states;
+  return imp.states.filter((st) => st.originNode === nodeKey || st.record.scope.level !== "node");
+}
+
+/**
+ * Why this node may not start yet, as far as one earlier engagement goes; empty
+ * when it may. Work there counts as finished when its node is done or parked
+ * at a human gate: a stage commonly starts while the one before it waits for
+ * its merge. With `wait: ruled`, every decision the node would be handed also
+ * needs a ruling.
+ */
+export function upstreamBlockers(imp: Imported, nodeKey: string): string[] {
+  const why: string[] = [];
+  const relevant = imp.mode === "all" ? [...imp.liveNodes] : imp.liveNodes.has(nodeKey) ? [nodeKey] : [];
+  for (const key of relevant) {
+    const s = imp.nodes.get(key);
+    if (s?.terminal === "done" || s?.parked) continue;
+    why.push(`${imp.engagement}/${key} is ${s?.terminal === "escalated" ? "escalated" : s && (s.stepId !== null || (s.generation ?? 0) > 0) ? "still being worked on" : "not started"}`);
+  }
+  if (imp.wait === "ruled") {
+    const unruled = importedFor(imp, nodeKey).filter((st) => st.rulings.length === 0);
+    if (unruled.length) why.push(`${unruled.length} decision(s) in ${imp.engagement} have no ruling (first: ${unruled[0]!.record.ref.id})`);
+  }
+  return why;
+}
+
+/** For each node, the highest version of each handed-over decision it has already been sent back for. */
+export function acknowledgedVersions(events: LedgerEventRecord[]): Map<string, Map<string, number>> {
+  const out = new Map<string, Map<string, number>>();
+  for (const { event } of events) {
+    if (event.kind !== "inputs-changed") continue;
+    const forNode = out.get(event.nodeKey) ?? new Map<string, number>();
+    for (const ref of event.decisions) forNode.set(ref.id, Math.max(forNode.get(ref.id) ?? 0, versionOf(ref)));
+    out.set(event.nodeKey, forNode);
+  }
+  return out;
+}
+
+/**
+ * The handed-over decisions whose version has risen since this node was last
+ * dispatched with them: its work rests on a choice that no longer stands.
+ */
+export function changedInputs(nodeKey: string, events: LedgerEventRecord[], imported: Imported[]): DecisionState[] {
+  const consumed = consumedVersions(events).get(nodeKey);
+  if (!consumed) return [];
+  const out: DecisionState[] = [];
+  for (const imp of imported) {
+    for (const st of imp.states) {
+      const seen = consumed.get(st.record.ref.id);
+      if (seen !== undefined && versionOf(st.record.ref) > seen) out.push(st);
+    }
+  }
+  return out;
+}
+
+/** One line of rerun feedback for a handed-over decision that changed. */
+export function renderChanged(st: DecisionState): string {
+  const last = st.rulings.at(-1);
+  const text = st.record.options.find((o) => o.id === st.record.choice)?.text ?? st.record.choice;
+  return (
+    `decision ${st.record.ref.id} ("${st.record.question}") now says "${text}".` +
+    (last?.outcome === "overrule" ? ` A person ruled so${last.reason ? `. Reason: ${last.reason}` : ""}.` : "")
+  );
+}
+
+/** Own precedents and those of earlier engagements as one list: standing rules first, each id once. */
+export function mergePrecedents(own: Precedent[], imported: Precedent[]): Precedent[] {
+  const seen = new Set<string>();
+  const all = [...own, ...imported].filter((p) => (seen.has(p.ref.id) ? false : (seen.add(p.ref.id), true)));
+  return [...all.filter((p) => p.authority === "standing"), ...all.filter((p) => p.authority !== "standing")];
 }
 
 const REV_RANK: Record<string, number> = { irreversible: 0, costly: 1, cheap: 2 };

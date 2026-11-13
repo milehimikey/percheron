@@ -77,6 +77,27 @@ critic had verified replays as safe by reading one map and not the other.
 In the first benchmark, every findings loop was triggered by the critic. The reviewer read
 the same code and passed it every time. See the benchmark page for the details.
 
+## Roles for shaping an event model
+
+Three more contracts ship for the work that comes before implementation. Each is used by
+its own engagement, and each later engagement lists the earlier ones under `upstream`.
+
+| Role | Contract | What it does | Artifacts |
+|---|---|---|---|
+| modeler | `roles/modeler.md` | Extends the model from a person's direction and records the choices it made. | `report`, `decision` |
+| shaper | `roles/shaper.md` | Turns one slice's stub into a doc a developer could implement from, or revises a finished doc for a model change. Records its choices. | `report`, `decision` |
+| verifier | `roles/verifier.md` | Read-only. Checks one slice doc against the decisions a person has ruled on: the doc must say the choice that stands. | `findings`, `report` |
+
+`examples/em-shaping/` holds the check scripts these stages use:
+
+- `check-model.sh` compares the model in the workspace with its base.
+- `check-shape.sh` checks one shaped slice doc. Pass it `{node.base}` as the base.
+- `review-slices.sh` runs `em slice review` for a list of slices and commits the result.
+- `ratify-slices.sh` runs `em slice ratify` in the name given at a sign-off gate, and
+  commits. Call it with `{node.signedBy}` after a `sign-off` step.
+
+Recording a review or a ratification needs no agent. Both scripts run as check steps.
+
 ## Writing your own contract
 
 A contract is a Markdown file. The agent reads it before anything else, so write it as

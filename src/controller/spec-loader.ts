@@ -164,7 +164,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "roles", "adapters", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "upstream", "roles", "adapters", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -301,6 +301,32 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     }
   }
 
+  // --- upstream ---
+  let upstream: EngagementSpec["upstream"];
+  const ups = doc["upstream"];
+  if (ups !== undefined) {
+    if (!Array.isArray(ups) || ups.length === 0) {
+      ctx.error("upstream", "must be a non-empty list", "List the earlier engagements this one builds on, e.g. `upstream: [{ spec: model-2026-11.yaml }]`, or remove the key.");
+    } else {
+      upstream = [];
+      ups.forEach((raw, i) => {
+        const at = `upstream[${i}]`;
+        if (!ctx.only(at, raw, ["spec", "decisions", "wait"], ["spec"])) return;
+        if (raw["spec"] === undefined) return; // reported as a missing key
+        if (!isStr(raw["spec"])) return ctx.error(`${at}.spec`, "must be a path string", "Point `spec` at the earlier engagement's spec file.");
+        const decisions = raw["decisions"] ?? "same-node";
+        if (decisions !== "all" && decisions !== "same-node") {
+          return ctx.error(`${at}.decisions`, `unknown value ${JSON.stringify(decisions)}`, "Use `same-node` (a node is handed the decisions of the earlier node with its key) or `all` (every node is handed every decision).");
+        }
+        const wait = raw["wait"] ?? "settled";
+        if (wait !== "settled" && wait !== "ruled") {
+          return ctx.error(`${at}.wait`, `unknown value ${JSON.stringify(wait)}`, "Use `settled` (the earlier work is finished) or `ruled` (finished, and every decision handed on has a ruling).");
+        }
+        upstream!.push({ spec: ctx.resolvePath(raw["spec"]), decisions, wait });
+      });
+    }
+  }
+
   // --- scheduling ---
   let scheduling: EngagementSpec["scheduling"];
   const sch = doc["scheduling"];
@@ -434,8 +460,8 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
           }
         }
       });
-      const humans = steps.filter((s) => s.kind === "human");
-      if (humans.length > 1) ctx.warn("pipeline.steps", `${humans.length} human steps: provider adoption of "awaiting-merge" re-parks at the FIRST one`, "Keep one human gate per pipeline, or order the merge gate first.");
+      const humans = steps.filter((s) => s.kind === "human" && s.acceptance.observer !== "sign-off");
+      if (humans.length > 1) ctx.warn("pipeline.steps", `${humans.length} human steps that wait for an observed fact: provider adoption of "awaiting-merge" re-parks at the FIRST one`, "Keep one human gate per pipeline, or order the merge gate first.");
     }
     if (guards && isStr(pl["entry"])) pipeline = { entry: pl["entry"], guards, steps };
   }
@@ -456,6 +482,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(scheduling && Object.keys(scheduling).length ? { scheduling } : {}),
     ...(budgets ? { budgets } : {}),
     ...(decisions && Object.keys(decisions).length ? { decisions } : {}),
+    ...(upstream?.length ? { upstream } : {}),
   };
   return { ok: true, issues: ctx.issues, spec };
 }
@@ -541,6 +568,8 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
             let bad = false;
             const out = arg.replace(/\{([^{}]+)\}/g, (_m, inner: string) => {
               if (inner === "node.key" || inner === "key") return "{key}";
+              if (inner === "node.base") return "{base}";
+              if (inner === "node.signedBy") return "{signedBy}";
               if (inner.startsWith("config.")) {
                 const v = lookup(config, inner.slice("config.".length));
                 if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
@@ -548,7 +577,7 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
                 bad = true;
                 return _m;
               }
-              ctx.error(rp, `unknown placeholder {${inner}}`, "Only `{node.key}` (runtime) and `{config.<path>}` (load-time) are substituted; everything else must be literal.");
+              ctx.error(rp, `unknown placeholder {${inner}}`, "Only `{node.key}`, `{node.base}` and `{node.signedBy}` (runtime) and `{config.<path>}` (load-time) are substituted; everything else must be literal.");
               bad = true;
               return _m;
             });
@@ -602,7 +631,11 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
         if (g["evidenceRef"] !== undefined && !isStr(g["evidenceRef"])) ctx.error(`${path}.gate.evidenceRef`, "must be a path/URL string", "Point at the evidence bundle.");
       }
       let acceptance: HumanStepSpec["acceptance"] | null = null;
-      if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer", "candidate", "candidateRef", "verdicts"], ["observer", "verdicts"])) {
+      const signOff = isObj(raw["acceptance"]) && raw["acceptance"]["observer"] === "sign-off";
+      if (signOff) {
+        // A person's recorded sign-off: there is no candidate to observe and one verdict.
+        if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer"])) acceptance = { observer: "sign-off", candidateRef: "", verdicts: ["signed"] };
+      } else if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer", "candidate", "candidateRef", "verdicts"], ["observer", "verdicts"])) {
         const a = raw["acceptance"];
         let candidateRef: string | null = null;
         if (isStr(a["candidateRef"])) candidateRef = a["candidateRef"];

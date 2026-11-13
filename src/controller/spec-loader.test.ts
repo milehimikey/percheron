@@ -306,3 +306,31 @@ test("decisions.classes: a list of slugs loads; anything else is refused at its 
   ((produces["pipeline"] as { steps: Array<Record<string, unknown>> }).steps[0] as Record<string, unknown>)["produces"] = ["pr", "decision", "brief"];
   assert.deepEqual(errors(validateSpecDocument(produces, { baseDir: repoRoot })), []);
 });
+
+test("upstream: an earlier engagement's spec path is resolved, with defaults; a bad entry is refused at its path", () => {
+  const ok = validateSpecDocument({ ...base(), upstream: [{ spec: "model.yaml" }, { spec: "/abs/shape.yaml", decisions: "all", wait: "ruled" }] }, { baseDir: repoRoot });
+  assert.deepEqual(errors(ok), []);
+  assert.deepEqual(ok.spec?.upstream, [
+    { spec: join(repoRoot, "model.yaml"), decisions: "same-node", wait: "settled" },
+    { spec: "/abs/shape.yaml", decisions: "all", wait: "ruled" },
+  ]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), upstream: [] }, { baseDir: repoRoot })), ["upstream"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), upstream: [{ decisions: "all" }] }, { baseDir: repoRoot })), ["upstream[0].spec"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), upstream: [{ spec: "m.yaml", decisions: "some" }] }, { baseDir: repoRoot })), ["upstream[0].decisions"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), upstream: [{ spec: "m.yaml", wait: "merged" }] }, { baseDir: repoRoot })), ["upstream[0].wait"]);
+});
+
+test("a sign-off gate needs no candidate or verdicts, and {node.signedBy} is a runtime placeholder", () => {
+  const doc = base() as { pipeline: { steps: Array<Record<string, unknown>> } };
+  doc.pipeline.steps.push(
+    { id: "sign", kind: "human", gate: { summary: "ratify" }, acceptance: { observer: "sign-off" }, on: { done: "ratify" } },
+    { id: "ratify", kind: "check", run: [["em", "slice", "ratify", "{node.key}", "--by", "{node.signedBy}", "{node.base}"]], on: { done: "node-done", failed: "escalate" } },
+  );
+  const v = validateSpecDocument(doc, { baseDir: repoRoot });
+  assert.deepEqual(errors(v), []);
+  const steps = v.spec!.pipeline.steps;
+  const sign = steps.find((x) => x.id === "sign");
+  assert.deepEqual(sign?.kind === "human" && sign.acceptance, { observer: "sign-off", candidateRef: "", verdicts: ["signed"] });
+  const ratify = steps.find((x) => x.id === "ratify");
+  assert.deepEqual(ratify?.kind === "check" && ratify.run, [["em", "slice", "ratify", "{key}", "--by", "{signedBy}", "{base}"]]);
+});

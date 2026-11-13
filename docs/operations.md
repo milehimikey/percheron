@@ -130,9 +130,9 @@ will read it, then `reopen` with the decision as feedback.
 holds it, for example because an upstream slice lies outside this engagement. Fix the
 cause in the provider's world, or accept that this run will not build it.
 
-## Reopen and reject
+## Reopen, reject and accept
 
-Both are run with the controller stopped.
+All three are run with the controller stopped.
 
 `percheron reopen <spec> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback]`
 takes an escalated node back to the entry step in a new generation. Rounds and hops start
@@ -144,6 +144,13 @@ The reason is recorded in the event log.
 `percheron reject <spec> <node> --reason "<why>" [--feedback "<note>"]` refuses a parked
 gate. The gate's `failed` route runs, usually `escalate`. A note is recorded the same way,
 so a following `reopen` carries it to the implementer.
+
+`percheron accept <spec> <node>... --by "<name>" [--note "<note>"]` signs off nodes parked
+at a `sign-off` gate. `--all` takes every node waiting at one. `--by` is required: the name
+is recorded as the gate's evidence and handed to the steps after the gate. If any node named
+is not parked at a sign-off gate, nothing is changed. A gate that waits for a merge cannot
+be accepted this way; the merge has to happen. Then `percheron run <spec>` carries on from
+the gate.
 
 ## Decisions and rulings
 
@@ -254,6 +261,54 @@ a rule", outside the overrule rate. You can still rule on it by id. A decision w
 `applies` names no such rule goes to the queue as usual, and the `decided` event says so.
 Read the filed ones now and then: an agent can cite a rule for a choice the rule does not
 settle.
+
+### Work in stages
+
+A later engagement that lists an earlier one under `upstream` reads the earlier ledger at
+the start of every tick. You do not copy decisions or rulings between the two.
+
+`percheron run <later-spec>` holds each node until the earlier work it rests on is
+finished, and logs the reason once:
+
+```
+[percheron 10:02:11] place-hold: waiting on an earlier engagement: shape-2026-11/place-hold is still being worked on
+[percheron 10:14:40] place-hold: waiting on an earlier engagement: 2 decision(s) in shape-2026-11 have no ruling (first: shape-2026-11/place-hold/hold-expiry-unit)
+```
+
+The second line appears only with `wait: ruled`. Rule on those decisions in the earlier
+engagement and the node starts on the next tick. Finished means done or parked at a human
+gate, so a later stage can start while the earlier one waits for its merge.
+
+`percheron rule <later-spec> <decision-id>` and `percheron rule-batch <later-spec>
+review.yaml` accept a decision made in an earlier engagement. The ruling is recorded in the
+ledger of the engagement that made the decision, and the command says so:
+
+```
+recorded 3 ruling(s): confirm 2, exception 0, overrule 1; 0 left empty
+shape-2026-11: 1 ruling(s), reopened 0 node(s)
+model-2026-11: 2 ruling(s), reopened 1 node(s): consumed an overruled decision [maintenance-tracking]
+  model-2026-11 is an earlier engagement: run `percheron run engagements/model-2026-11.yaml` to redo that work; this engagement picks the change up when it is settled
+```
+
+Every ruling in the file is checked in every engagement before any is written. Stop the
+controllers of all the engagements named before you rule.
+
+After an overrule in an earlier engagement, do this in order:
+
+1. `percheron run <earlier-spec>` redoes the earlier work.
+2. `percheron run <later-spec>` sees that a decision its nodes were handed has a higher
+   version. It reopens those nodes and every started node downstream of them, and logs
+   `REOPENED (was handed a decision that has since changed in an earlier engagement)`.
+3. The reopened nodes wait until the earlier work is settled, then run again. Each is told
+   which decisions changed and what they now say. If the earlier branch moved, it is also
+   told to merge its base first.
+
+You can run step 2 before step 1 finishes. The later nodes are reopened at once, so no
+more is spent on work that rests on the old choice, and they stay held until step 1 is
+done.
+
+The ledger records this as an `inputs-changed` event per reopened node, naming each
+decision at its new version. A change is acted on once.
 
 A class with a high rate is one where agents are missing a rule. Write it as a standing
 rule and watch whether the rate falls on the next work. A falling rate only means something

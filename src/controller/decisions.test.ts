@@ -13,7 +13,7 @@ import { join } from "node:path";
 import type { Adapter, TaskRef, TaskRequest, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
 import type { WorkGraph } from "../contracts/core.js";
 import type { DecisionRecord } from "../contracts/decision.js";
-import type { Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";
+import type { Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState, UpstreamSource } from "../contracts/ledger.js";
 import type { Provider } from "../contracts/provider.js";
 import { Controller } from "./controller.js";
 import { admit, classRates, foldDecisions, foldPrecedents, normalizeDecisions, parseDecisionArtifact, staleNodes, type DecisionIndex } from "./decisions.js";
@@ -69,7 +69,7 @@ class DecidingAdapter implements Adapter {
   async cancel(ref: TaskRef) {
     this.cancelled.push(ref.id);
   }
-  async exec() {
+  async exec(_ws: WorkspaceRef, _command: string[]) {
     return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
   }
   for(nodeKey: string) {
@@ -136,10 +136,10 @@ const idFormat = (choice: string) =>
     },
   ]);
 
-async function setup(s: EngagementSpec = spec()) {
+async function setup(s: EngagementSpec = spec(), upstream?: UpstreamSource[]) {
   const adapter = new DecidingAdapter(await mkdtemp(join(tmpdir(), "percheron-decisions-")));
   const ledger = new MemLedger();
-  const controller = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  const controller = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {}, ...(upstream ? { upstream } : {}) });
   await controller.plan();
   const settle = async (ticks = 12) => {
     for (let i = 0; i < ticks; i++) await controller.tick();
@@ -493,4 +493,121 @@ test("a decision whose node has left the plan is marked orphaned", async () => {
   const smaller: Provider<unknown> = { ...provider, deriveGraph: async () => ({ ...graph, nodes: graph.nodes.filter((n) => n.key !== "c") }) };
   const later = new Controller(spec(), { provider: smaller, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
   assert.deepEqual((await later.decisions()).map((d) => [d.record.ref.id, d.orphaned]).sort(), [["t/a/id-format", false], ["t/c/c-format", true]]);
+});
+
+// ----- staging: an engagement that builds on an earlier one -----
+
+/** The earlier engagement `m` (same graph), and how a later one reads it. */
+async function earlier() {
+  const m = await setup({ ...spec(), name: "m" });
+  const live = ["a", "b", "c", "d"];
+  const source = (decisions: UpstreamSource["decisions"] = "same-node", wait: UpstreamSource["wait"] = "settled"): UpstreamSource => ({
+    engagement: "m",
+    decisions,
+    wait,
+    load: async () => ({ events: [...m.ledger.events], nodes: [...m.ledger.nodes.values()].map((n) => structuredClone(n)), liveNodes: live }),
+  });
+  return { m, source, live };
+}
+const MID = "m/a/id-format";
+const handedTo = (adapter: DecidingAdapter, node: string) =>
+  (JSON.parse(adapter.for(node).at(-1)!.context.facts["decisionsInForce"] ?? "[]") as Array<{ id: string; choice: string; status: string }>).map((h) => [h.id, h.choice, h.status]);
+
+test("staging: a later engagement is handed the earlier one's decisions and rulings from its ledger", async () => {
+  const { m, source } = await earlier();
+  m.adapter.decisionText.set("a", idFormat("uuid"));
+  await m.settle();
+  await m.controller.rule(MID, { outcome: "confirm", by: "mk" });
+
+  // same-node: the node with the same key, and nobody else.
+  const t = await setup(spec(), [source()]);
+  await t.settle();
+  assert.deepEqual(handedTo(t.adapter, "a"), [[MID, "uuid", "confirmed"]]);
+  assert.deepEqual(handedTo(t.adapter, "c"), []);
+  assert.deepEqual(t.ledger.of("dispatched").find((e) => e.nodeKey === "a")?.inputs?.decisions, [{ kind: "decision", id: MID, version: "1" }]);
+
+  // all: every node.
+  const all = await setup(spec(), [source("all")]);
+  await all.settle();
+  assert.deepEqual(handedTo(all.adapter, "c"), [[MID, "uuid", "confirmed"]]);
+
+  // A decision whose node has left the earlier plan is not handed on.
+  const gone = await earlier();
+  gone.m.adapter.decisionText.set("a", idFormat("uuid"));
+  await gone.m.settle();
+  gone.live.splice(0, 1);
+  const after = await setup(spec(), [gone.source("all")]);
+  await after.settle();
+  assert.deepEqual(handedTo(after.adapter, "c"), []);
+});
+
+test("staging: a node waits until the earlier work it rests on is finished, and with `wait: ruled` until it is ruled on", async () => {
+  const { m, source } = await earlier();
+  m.adapter.decisionText.set("a", idFormat("uuid"));
+  const t = await setup(spec(), [source("same-node", "ruled")]);
+  await t.settle(4);
+  assert.equal(t.adapter.requests.length, 0, "nothing in m has run");
+
+  await m.settle();
+  await t.settle(4);
+  assert.deepEqual(t.adapter.requests.map((r) => r.context.key), ["c"], "c rests on no decision; a waits for a ruling, and b and d wait for a");
+
+  await m.controller.rule(MID, { outcome: "confirm" });
+  const summary = await t.settle();
+  assert.deepEqual(summary.done.sort(), ["a", "b", "c", "d"]);
+});
+
+test("staging: a decision overruled in the earlier engagement sends back the work that was handed it, once, after the earlier work is redone", async () => {
+  const { m, source } = await earlier();
+  m.adapter.decisionText.set("a", idFormat("uuid"));
+  await m.settle();
+  const t = await setup(spec(), [source()]);
+  await t.settle();
+  const ranOnce = t.adapter.requests.length;
+
+  await m.controller.rule(MID, { outcome: "overrule", replacementChoice: "slug", reason: "ids appear in emails" });
+  await t.controller.tick();
+  for (const key of ["a", "b", "d"]) {
+    const s = t.ledger.nodes.get(key)!;
+    assert.deepEqual([s.terminal, s.stepId, s.generation], [undefined, null, 1], key);
+  }
+  assert.equal(t.ledger.nodes.get("c")?.terminal, "done", "c was never handed it");
+  assert.deepEqual(t.ledger.of("inputs-changed").map((e) => [e.nodeKey, e.decisions]), [["a", [{ kind: "decision", id: MID, version: "2" }]]]);
+  assert.match(t.ledger.nodes.get("a")!.refs["lastCheckFailure"]!, /m\/a\/id-format .* now says "Readable slugs"\. A person ruled so\. Reason: ids appear in emails/);
+
+  // m's node a was reopened by the ruling and has not rerun: t waits for it.
+  await t.settle(4);
+  assert.equal(t.adapter.requests.length, ranOnce, "nothing is redone on a moving base");
+  assert.equal(t.ledger.of("reopened").length, 3, "and the same change does not reopen anything twice");
+
+  // The earlier work moved its branch when it was redone: the rerun here is told to build on it.
+  t.adapter.exec = async (_ws: WorkspaceRef, command: string[]) => ({
+    exitCode: 0,
+    stdout: command[1] === "merge-base" ? "1111111111111111\n" : command[1] === "rev-parse" ? "2222222222222222\n" : "",
+    stderr: "",
+    durationMs: 0,
+  });
+  await m.settle();
+  const summary = await t.settle();
+  assert.deepEqual(summary.done.sort(), ["a", "b", "c", "d"]);
+  assert.match(t.adapter.for("a").at(-1)!.context.facts["lastValidateFailure"]!, /The base branch main has moved since this work started \(from 111111111111 to 222222222222\)\. Merge main into your branch first/);
+  assert.deepEqual(t.adapter.for("a").at(-1)!.inputs?.decisions, [{ kind: "decision", id: MID, version: "2" }]);
+  assert.equal(t.adapter.for("c").length, 1);
+  assert.equal(t.ledger.of("reopened").length, 3);
+});
+
+test("staging: precedent crosses with the decisions, and a ruling on an earlier decision is refused here with the place to make it", async () => {
+  const { m, source } = await earlier();
+  m.adapter.decisionText.set("a", idFormat("uuid"));
+  await m.controller.addStandingRule({ class: "naming", statement: "Names follow the glossary." });
+  await m.settle();
+  await m.controller.rule(MID, { outcome: "confirm", effect: "class-in-scope" });
+
+  const t = await setup(spec(), [source()]);
+  await t.controller.addStandingRule({ class: "naming", statement: "Events are named in the past tense." });
+  await t.settle();
+  const handed = JSON.parse(t.adapter.for("c")[0]!.context.facts["precedentsInForce"]!) as Array<{ id: string; authority: string }>;
+  assert.deepEqual(handed.map((p) => [p.id, p.authority]), [["t/naming/1", "standing"], ["m/naming/1", "standing"], [`${MID}#case`, "case"]]);
+
+  await assert.rejects(t.controller.rule(MID, { outcome: "confirm" }), /belongs to the earlier engagement m; rule on it there/);
 });

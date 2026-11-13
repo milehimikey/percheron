@@ -22,6 +22,7 @@ Relative paths resolve against the directory the spec file is in.
 | `policy` | no | See below |
 | `scheduling` | no | See below |
 | `decisions` | no | See below |
+| `upstream` | no | See below |
 | `roles` | yes | See below |
 | `adapters` | no | A mapping of adapter id to its config. When present, every adapter a role names must appear here. |
 | `pipeline` | yes | See below |
@@ -129,6 +130,36 @@ finished nodes should stay finished.
 Keep the list short and stable. Rates and precedent are counted per class, so a class that
 changes meaning makes its history useless.
 
+## upstream
+
+A list of earlier engagements this one builds on, for work done in stages: model, then
+shape, then ratify. Each entry is read from that engagement's own ledger. Nothing is
+written to it.
+
+| Key | Required | Rule |
+|---|---|---|
+| `spec` | yes | Path to the earlier engagement's spec file, relative to this spec. Its ledger is found the way `percheron run` finds it. |
+| `decisions` | no | `same-node` (default) or `all`. Which of the earlier engagement's decisions a node here is handed. `same-node`: those made by the earlier node with the same key, and any made engagement-wide. `all`: every decision, for every node. Use `all` when one earlier node feeds every node here, such as a model that every slice is shaped from. |
+| `wait` | no | `settled` (default) or `ruled`. What a node here waits for before it starts. `settled`: the earlier nodes it is handed decisions from are done or parked at a human gate. `ruled`: that, and every decision it would be handed has a ruling. |
+
+```yaml
+upstream:
+  - spec: maintenance-model-2026-11.yaml
+    decisions: all
+  - spec: maintenance-shape-2026-11.yaml
+    wait: ruled
+```
+
+What crosses, and what does not:
+
+- Decisions that stand cross, with their rulings. A superseded decision does not, and
+  neither does one made by a node that has left the earlier plan.
+- Precedents cross: standing rules and cases.
+- The chain is not followed. If the third stage needs the first stage's decisions, list
+  the first stage as well.
+- Only decisions and precedents are read. Briefs, branches and artifacts still reach this
+  engagement the way the work plan names them.
+
 ## roles
 
 A mapping of role name to binding. Every role an agent step names must be declared here.
@@ -175,7 +206,7 @@ is bounded by `maxRounds`.
 
 | Key | Required | Rule |
 |---|---|---|
-| `run` | yes | A non-empty list of commands. Each is an argv list, or a string split shell-style with no shell at run time. `{node.key}` is replaced at run time. `{config.<path>}` is replaced at load time from `work.config` and must resolve to a scalar. Any other brace placeholder is an error. |
+| `run` | yes | A non-empty list of commands. Each is an argv list, or a string split shell-style with no shell at run time. `{node.key}` is replaced at run time with the node's key, `{node.base}` with the commit the node's branch left its base at, and `{node.signedBy}` with the name given at the node's sign-off gate. `{config.<path>}` is replaced at load time from `work.config` and must resolve to a scalar. Any other brace placeholder is an error. |
 | `retryUnrelated` | no | A non-negative integer, default 0. When a command fails and every test it names as failing lies outside the node's diff, the command is run again, up to this many times, before the failure is routed. 1 is the usual value. |
 | `on` | yes | Exits `done` and `failed`. All commands exit 0 means `done`. |
 
@@ -184,6 +215,11 @@ Commands run in the node's worktree, so paths are relative to it.
 A failing test is outside the diff when neither its package directory nor its class name
 appears in any file the node changed against its base. A failure that names no test, or a
 lint failure, is always the node's own and is never re-run.
+
+Compare against `{node.base}`, not against a branch name. A branch moves when the work it
+points at is redone, and a check that diffs against it then reports changes the node never
+made. `{node.base}` stays where the node's branch started until the node merges its base
+in. The controller's own diff for `retryUnrelated` is taken the same way.
 
 ### kind: agent
 
@@ -202,13 +238,33 @@ lint failure, is always the node's own and is never re-run.
 |---|---|---|
 | `gate.summary` | yes | One line telling the person what they are accepting. Printed when the node parks. |
 | `gate.evidenceRef` | no | Path or URL to the evidence. |
-| `acceptance.observer` | yes | A registered observer id. Only `git-merged` exists: the candidate branch must become an ancestor of `main`. |
+| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of `main`. Or `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. With `sign-off`, leave out the candidate and the verdicts. |
 | `acceptance.candidateRef` | yes, or `candidate` | Which harvested node ref is the candidate: `branch` or `pr`. `candidate: "{branch}"` is accepted and means the same. |
 | `acceptance.verdicts` | yes | A non-empty list of verdicts that clear the gate, such as `[merged]`. |
 | `on` | yes | Exits `done` and `failed`. `failed` runs when a human rejects the gate. |
 
-A pipeline should have one human step. With more than one, a warning explains that
-provider adoption of an existing `awaiting-merge` state re-parks at the first.
+A pipeline should have one human step that waits for an observed fact. With more than one,
+a warning explains that provider adoption of an existing `awaiting-merge` state re-parks at
+the first. Sign-off gates do not count, and they make no business transition.
+
+Use `sign-off` for an act only a person can perform and no outside system records, such as
+ratifying a document. The person's name is kept on the ledger as the gate's evidence, and a
+check step after the gate can use it as `{node.signedBy}`:
+
+```yaml
+- id: sign-off
+  kind: human
+  gate: { summary: "Ratify this slice: it is ready to implement as written" }
+  acceptance: { observer: sign-off }
+  on: { done: ratify, failed: escalate }
+- id: ratify
+  kind: check
+  run:
+    - ["em", "slice", "ratify", "toolshed.em", "{node.key}", "--by", "{node.signedBy}", "--no-ref"]
+  on: { done: node-done, failed: escalate }
+```
+
+A check that names `{node.signedBy}` fails if no sign-off has been recorded for the node.
 
 ### kind: judge
 

@@ -57,7 +57,12 @@ export interface HumanStepSpec {
   kind: "human";
   gate: { summary: string; evidenceRef?: string };
   acceptance: {
-    /** Registered AcceptanceObserver id. */
+    /**
+     * Registered AcceptanceObserver id, or `sign-off`: the gate is cleared by
+     * a named person with `percheron accept`, recorded on the ledger, and by
+     * nothing else. For the acts only a person can perform and no outside
+     * system records, such as ratifying a document.
+     */
     observer: string;
     /** Which node ref is the candidate (e.g. "pr" or "branch"). */
     candidateRef: string;
@@ -167,6 +172,12 @@ export interface EngagementSpec {
      */
     handover?: "direct" | "upstream";
   };
+  /**
+   * Earlier engagements this one builds on, in the order given. `spec` is the
+   * absolute path of the earlier engagement's spec file. See `UpstreamSource`
+   * for `decisions` and `wait`.
+   */
+  upstream?: Array<{ spec: string; decisions: "all" | "same-node"; wait: "settled" | "ruled" }>;
   budgets?: {
     /**
      * Node-wide cap. Checked AT DISPATCH: a step is not dispatched when the

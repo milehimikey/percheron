@@ -94,7 +94,13 @@ export type LedgerEvent =
   /** A scout pinned the context a later step will read. */
   | { kind: "brief-pinned"; nodeKey: string; stepId: string; sources: SourcePin[] }
   /** A translator saw something happen in an outside system. */
-  | { kind: "fact-observed"; subject: Ref; fact: string; source: SourcePin };
+  | { kind: "fact-observed"; subject: Ref; fact: string; source: SourcePin }
+  /**
+   * Decisions this node was handed from an earlier engagement have since
+   * changed there, and the node was sent back. `decisions` names each one at
+   * the version now in force, so the same change is acted on once.
+   */
+  | { kind: "inputs-changed"; nodeKey: string; decisions: Ref[] };
 
 export interface LedgerEventRecord {
   at: string; // ISO timestamp
@@ -128,6 +134,36 @@ export interface Ledger {
   /** Single write path (em's `engagement set` discipline, kept). */
   setNodeState(state: NodePipelineState, condition?: AppendCondition): Promise<WriteResult>;
   append(event: LedgerEvent, condition?: AppendCondition): Promise<WriteResult>;
+}
+
+/**
+ * An earlier engagement this one builds on, read and never written. Its ledger
+ * is the source: the decisions made there, the rulings on them and the
+ * precedent they left reach this engagement's agents without anyone copying
+ * them across, and a change there sends the work that rested on it back here.
+ */
+export interface UpstreamSource {
+  /** The earlier engagement's name: the first segment of its decision ids. */
+  engagement: string;
+  /**
+   * Which of its decisions a node here is handed. `same-node`: those made by
+   * the node with the same key, and any made engagement-wide. `all`: every one.
+   */
+  decisions: "all" | "same-node";
+  /**
+   * What a node here waits for before it starts. `settled`: the earlier work
+   * it rests on is finished (done, or parked at a human gate). `ruled`: that,
+   * and every decision it would be handed has a ruling.
+   */
+  wait: "settled" | "ruled";
+  load(): Promise<UpstreamSnapshot>;
+}
+
+export interface UpstreamSnapshot {
+  events: LedgerEventRecord[];
+  nodes: NodePipelineState[];
+  /** The node keys in the earlier engagement's plan now. A decision from any other node is orphaned and not handed on. */
+  liveNodes: string[];
 }
 
 /**

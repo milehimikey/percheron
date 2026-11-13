@@ -7,6 +7,7 @@
  *   percheron status   <engagement.yaml> [--json]
  *   percheron reopen   <engagement.yaml> <node> --reason "<why>"
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
+ *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
  *   percheron decisions <engagement.yaml> [--all] [--json] [--template]
  *   percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]
  *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --overrule-with "<text>" | --except) [--reason "<why>"] [--class-wide] [--by <name>] [--dry-run]
@@ -37,7 +38,7 @@ import { join } from "node:path";
 import { formatIssues, validateSpecFile } from "./controller/spec-loader.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
 import { readPidFile, removePidFile, stopPid, writePidFile } from "./pidfile.js";
-import { buildRuntime } from "./run.js";
+import { buildRuntime, type Runtime } from "./run.js";
 import { parseReviewFile, reviewTemplate } from "./controller/review-file.js";
 
 const USAGE = [
@@ -47,6 +48,7 @@ const USAGE = [
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback]   (controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
+  "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
   "  percheron decisions <engagement.yaml> [--all] [--json] [--template]   (the review queue; --all includes ruled and superseded; --template prints a review file to fill in)",
   "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; controller stopped)",
   "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (controller stopped)",
@@ -159,8 +161,9 @@ async function status(file: string, args: string[]): Promise<number> {
   } catch {
     /* no ledger yet */
   }
+  const upstream = await rt.controller.upstreamStatus();
   if (args.includes("--json")) {
-    process.stdout.write(JSON.stringify({ summary, nodes }, null, 2) + "\n");
+    process.stdout.write(JSON.stringify({ summary, nodes, ...(upstream.length ? { upstream } : {}) }, null, 2) + "\n");
     return 0;
   }
   const spend = nodes.reduce((a, n) => a + (n.spend.usd ?? 0), 0);
@@ -170,6 +173,10 @@ async function status(file: string, args: string[]): Promise<number> {
     const where = n.terminal ? n.terminal.toUpperCase() : n.parked ? `parked@${n.parked.gateStepId}` : `${n.stepId ?? "-"}${n.activeTask || n.groupTasks ? " (running)" : ""}`;
     const edges = Object.entries(n.rounds ?? {}).map(([e, c]) => `${e}:${c}`).join(" ");
     process.stdout.write(`  ${n.nodeKey.padEnd(26)} ${where.padEnd(22)} round ${n.round}${edges ? ` [${edges}]` : ""} hops ${n.hops} $${(n.spend.usd ?? 0).toFixed(2)}\n`);
+  }
+  for (const u of upstream) {
+    process.stdout.write(`builds on ${u.engagement}: ${u.settled}/${u.nodes} node(s) finished · ${u.decisions} decision(s) standing, ${u.unruled} without a ruling\n`);
+    for (const w of u.waiting) process.stdout.write(`  ${w.nodeKey.padEnd(26)} waiting: ${w.why.join("; ")}\n`);
   }
   return 0;
 }
@@ -197,6 +204,26 @@ async function reject(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file);
   const feedback = flag(args, "--feedback");
   await rt.controller.rejectGate(node, reason, feedback === undefined ? {} : { feedback });
+  return 0;
+}
+
+async function accept(file: string, args: string[]): Promise<number> {
+  const by = flag(args, "--by");
+  const note = flag(args, "--note");
+  const named = args.filter((a, i) => !a.startsWith("--") && a !== file && !["--by", "--note"].includes(args[i - 1] ?? ""));
+  if (!by || (named.length === 0) === !args.includes("--all")) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  const rt = await buildRuntime(file);
+  const waiting = await rt.controller.awaitingSignOff();
+  const keys = args.includes("--all") ? waiting.map((w) => w.nodeKey) : named;
+  if (keys.length === 0) {
+    process.stdout.write(`${rt.spec.name}: nothing is waiting for a sign-off\n`);
+    return 0;
+  }
+  const done = await rt.controller.acceptGates(keys, by, note ? { note } : {});
+  process.stdout.write(`${rt.spec.name}: ${by} signed off ${done.length} node(s): ${done.join(", ")}\nresume with \`percheron run ${file}\`\n`);
   return 0;
 }
 
@@ -230,6 +257,42 @@ async function decisions(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
+type RuleInputs = Parameters<Runtime["controller"]["ruleMany"]>[0];
+type RuleResult = Awaited<ReturnType<Runtime["controller"]["ruleMany"]>>;
+
+/**
+ * Rule on decisions wherever they live. A decision made in an earlier
+ * engagement is ruled on in that engagement's ledger, so the person reviewing
+ * a later stage does not have to know which stage made it. Every ruling is
+ * checked in every engagement before any is written.
+ */
+async function ruleAcross(rt: Runtime, inputs: RuleInputs, dryRun: boolean): Promise<Array<{ engagement: string; specFile?: string; res: RuleResult }>> {
+  const groups = new Map<string, RuleInputs>();
+  for (const input of inputs) {
+    const owner = rt.upstream.find((u) => input.decision.startsWith(`${u.engagement}/`))?.engagement ?? rt.spec.name;
+    groups.set(owner, [...(groups.get(owner) ?? []), input]);
+  }
+  const targets: Array<{ engagement: string; specFile?: string; controller: Runtime["controller"]; dir: string; inputs: RuleInputs }> = [];
+  for (const [engagement, group] of groups) {
+    const up = rt.upstream.find((u) => u.engagement === engagement);
+    if (!up) targets.push({ engagement, controller: rt.controller, dir: rt.specDir, inputs: group });
+    else {
+      const urt = await buildRuntime(up.specFile);
+      targets.push({ engagement, specFile: up.specFile, controller: urt.controller, dir: urt.specDir, inputs: group });
+    }
+  }
+  const out: Array<{ engagement: string; specFile?: string; res: RuleResult }> = [];
+  for (const pass of dryRun ? [true] : [true, false]) {
+    for (const t of targets) {
+      process.chdir(t.dir); // each engagement's provider resolves paths from its own spec directory
+      const res = await t.controller.ruleMany(t.inputs, { dryRun: pass });
+      if (pass === dryRun) out.push({ engagement: t.engagement, ...(t.specFile ? { specFile: t.specFile } : {}), res });
+    }
+  }
+  process.chdir(rt.specDir);
+  return out;
+}
+
 async function ruleBatch(file: string, args: string[]): Promise<number> {
   const review = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
   if (!review) {
@@ -247,15 +310,25 @@ async function ruleBatch(file: string, args: string[]): Promise<number> {
   }
   const dryRun = args.includes("--dry-run");
   const rt = await buildRuntime(file);
-  const res = await rt.controller.ruleMany(inputs, { dryRun });
-  const count = (o: string) => res.rulings.filter((r) => r.outcome === o).length;
+  const results = await ruleAcross(rt, inputs, dryRun);
+  const all = results.flatMap((r) => r.res.rulings);
+  const count = (o: string) => all.filter((r) => r.outcome === o).length;
   process.stdout.write(
-    `${dryRun ? "would record" : "recorded"} ${res.rulings.length} ruling(s): confirm ${count("confirm")}, exception ${count("confirm-with-exception")}, overrule ${count("overrule")}; ${skipped} left empty\n` +
-      `${dryRun ? "would reopen" : "reopened"} ${res.reopened.length} node(s)` +
-      (res.reopened.length ? `: consumed an overruled decision [${res.direct.join(", ")}]${res.downstream.length ? `, downstream [${res.downstream.join(", ")}]` : ""}` : "") +
-      "\n",
+    `${dryRun ? "would record" : "recorded"} ${all.length} ruling(s): confirm ${count("confirm")}, exception ${count("confirm-with-exception")}, overrule ${count("overrule")}; ${skipped} left empty\n`,
   );
+  for (const { engagement, specFile, res } of results) reportReopened(engagement, specFile, res, dryRun);
   return 0;
+}
+
+function reportReopened(engagement: string, specFile: string | undefined, res: RuleResult, dryRun: boolean): void {
+  process.stdout.write(
+    `${engagement}: ${res.rulings.length} ruling(s), ${dryRun ? "would reopen" : "reopened"} ${res.reopened.length} node(s)` +
+      (res.reopened.length ? `: consumed an overruled decision [${res.direct.join(", ")}]${res.downstream.length ? `, downstream [${res.downstream.join(", ")}]` : ""}` : "") +
+      "\n" +
+      (specFile && res.reopened.length && !dryRun
+        ? `  ${engagement} is an earlier engagement: run \`percheron run ${specFile}\` to redo that work; this engagement picks the change up when it is settled\n`
+        : ""),
+  );
 }
 
 async function rule(file: string, args: string[]): Promise<number> {
@@ -272,26 +345,22 @@ async function rule(file: string, args: string[]): Promise<number> {
   const by = flag(args, "--by");
   const dryRun = args.includes("--dry-run");
   const rt = await buildRuntime(file);
-  const res = await rt.controller.rule(
-    id,
-    {
+  const [across] = await ruleAcross(
+    rt,
+    [{
+      decision: id,
       outcome: args.includes("--confirm") ? "confirm" : overruling ? "overrule" : "confirm-with-exception",
       ...(replacementChoice ? { replacementChoice } : {}),
       ...(replacementText ? { replacementText } : {}),
       ...(args.includes("--class-wide") ? { effect: "class-in-scope" as const } : {}),
       ...(reason ? { reason } : {}),
       ...(by ? { by } : {}),
-    },
-    { dryRun },
+    }],
+    dryRun,
   );
-  process.stdout.write(
-    `${dryRun ? "would record" : "recorded"} ${res.ruling.outcome} on ${id}\n` +
-      (res.ruling.outcome === "overrule"
-        ? `${dryRun ? "would reopen" : "reopened"} ${res.reopened.length} node(s)` +
-          (res.reopened.length ? `: consumed it [${res.direct.join(", ")}]${res.downstream.length ? `, downstream [${res.downstream.join(", ")}]` : ""}` : "") +
-          "\n"
-        : ""),
-  );
+  const { engagement, specFile, res } = across!;
+  process.stdout.write(`${dryRun ? "would record" : "recorded"} ${res.rulings[0]!.outcome} on ${id}\n`);
+  if (res.rulings[0]!.outcome === "overrule") reportReopened(engagement, specFile, res, dryRun);
   return 0;
 }
 
@@ -359,6 +428,8 @@ async function main(argv: string[]): Promise<number> {
       return reopen(file, rest);
     case "reject":
       return reject(file, rest);
+    case "accept":
+      return accept(file, rest);
     case "decisions":
       return decisions(file, rest);
     case "rule":

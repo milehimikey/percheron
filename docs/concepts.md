@@ -91,6 +91,12 @@ chat or waits for a reply. The node wakes when an **observer** sees an external 
 the `git-merged` observer, that fact is "this branch is now an ancestor of main". A gate can
 also be refused with `percheron reject`, which takes the gate's `failed` route.
 
+Some acts leave no fact to observe: ratifying a document is a person saying "this is ready
+as written". A gate for that names `sign-off` instead of an observer. It is cleared only by
+`percheron accept --by <name>`, which records the name on the ledger. The split is on
+purpose. Where a system can show that the thing happened, percheron waits for the system.
+Where only a person's word exists, the word is taken once, by name, and kept.
+
 **Roles and adapters.** A role such as `implementer` is bound to an adapter and a model. The
 adapter is the executor. Independence between roles is data: the critic may declare that it
 must not share the implementer's model and must not see the reviewer's output, and the
@@ -107,10 +113,11 @@ was checked, a continuation note for whoever resumes, or the findings of a revie
 checks leave their full output. All of it lands under the adapter's state directory, per
 node, where a human at a gate can read it.
 
-**Operator actions.** Three commands exist for the human who runs the controller. `reopen`
+**Operator actions.** Four commands exist for the human who runs the controller. `reopen`
 un-escalates a node and sends it back through the pipeline in a new generation, carrying
-the failure or a note from the human as feedback. `reject` says no at a parked gate. `rule`
-confirms or overrules a decision an agent recorded.
+the failure or a note from the human as feedback. `reject` says no at a parked gate.
+`accept` says yes at a gate that asks for a person's sign-off, and records who gave it.
+`rule` confirms or overrules a decision an agent recorded.
 
 **Decisions and rulings.** An agent step that declares a `decision` artifact may settle a
 choice the spec leaves open and carry on, as long as it leaves a record: the question, the
@@ -145,6 +152,16 @@ dispatch after they exist:
 
 The measure of whether this is working is the overrule rate per decision class: of the
 decisions in a class that a person has ruled on, the share that were overruled.
+
+**Stages.** Work is often done as a chain of engagements: a model is changed, the slices
+it touches are shaped, the shaped slices are ratified. A later engagement names the earlier
+ones under `upstream`. Its agents are then handed the earlier decisions, rulings and
+precedents straight from the earlier ledger. Its nodes wait until the earlier work they
+rest on is finished. If a decision they were handed changes later, because a person
+overruled it or the earlier work was redone and chose differently, the nodes that were
+handed the old version go back through the pipeline, once, after the earlier work has
+settled again. Nobody copies anything between stages, and nothing is recorded in a
+person's name that the person did not do.
 
 The third ruling exists so that a narrow exception does not have to be recorded as an
 overrule. That keeps the overrule rate, counted per decision class, an honest measure of

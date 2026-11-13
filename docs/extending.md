@@ -93,6 +93,12 @@ it stopped. The file ledger serialises writes inside one process and replaces th
 rename, but it does not lock the file between processes. A shared deployment needs a store
 whose conditional append is atomic.
 
+An earlier engagement is read through `UpstreamSource`: its name, the two settings from the
+spec's `upstream` entry, and a `load()` that returns its events, its node states and the
+node keys in its plan now. The shipped host builds one from the earlier spec's file ledger
+and provider. A host with a shared store can supply its own; the controller only calls
+`load()`, once per tick, and never writes through it.
+
 Two things changed on the adapter contract alongside this, both optional:
 
 - `TaskRequest.inputs` carries the decisions handed to the task, by id and version. An
