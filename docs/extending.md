@@ -79,10 +79,17 @@ reads too, so `percheron validate` can refuse a spec without building anything:
 |---|---|---|---|---|---|---|
 | `local-subagent` | harness¹ | harness | harness | harness | yes | sweep² |
 | `sandbox` | harness¹ | harness | harness | harness | yes | harness |
+| `t3` | sweep | none | none | sweep³ | no | sweep² |
 
 1. `none` when the spec's `readOnlyTools` adds a write-capable tool.
 2. Deny rules prevent most stray writes, but not a script or a build tool, so the guarantee
-   rests on the sweep. `none` with `confine: false`.
+   rests on the sweep. `none` with `confine: false`. (`t3` has the sweep and no deny rules.)
+3. The controller's sweep: the `t3` CLI cannot stop a thread.
+
+What the `t3` CLI would need for each to reach `harness`: a runtime mode or tool allowlist
+on `thread start` (read-only), budget and turn caps on `thread start` and spend in
+`thread show --json` (budgetUsd, maxTurns), and a `thread stop` (cancel, deadline). The
+server already has an interrupt; the CLI does not expose it.
 
 How a spec is held to these is in the spec reference, under
 [Guarantees](spec-reference.md#guarantees).

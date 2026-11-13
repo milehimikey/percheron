@@ -69,7 +69,8 @@ reviewer or critic. Details in
 
 ## Not yet
 
-- Cloud adapters. Only `local-subagent` exists.
+- Cloud adapters. `local-subagent`, `sandbox` (Docker) and `t3` (T3 Code threads) run on
+  this machine.
 - A judge step in a live run. Judge steps exist and are tested; no benchmark has used one.
 - More providers, and a plugin registry; today the registry is a `switch` in `src/run.ts`.
 - A stable spec format. `specVersion: "0.2"` is validated strictly, but it will change.

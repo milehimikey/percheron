@@ -145,3 +145,26 @@ test("validate's table: one line per role, dependencies starred, the controller'
   const weak = formatRoleGuarantees({ reviewer: { adapter: "weak", effective: { ...WEAK }, needs: ["readOnly", "deadline"], accept: { readOnly: "sweep" }, controllerDeadline: true } });
   assert.match(weak, /readOnly\* sweep \[accepted: sweep\].*deadline\* sweep \(controller\).*cancel no/);
 });
+
+test("loader: a t3 reviewer warns on read-only by sweep, errors on an unaccepted budget, and is clean once both are accepted", () => {
+  const doc = (accept?: Record<string, string>) => ({
+    specVersion: "0.2",
+    engagement: { name: "t" },
+    work: { provider: "em", config: {} },
+    adapters: { t3: {} },
+    policy: { budgets: { perTask: { usd: 2, wallClock: "20m" } } },
+    roles: { reviewer: { adapter: "t3", model: "codex/gpt-6.1-sol", ...(accept ? { accept } : {}) } },
+    pipeline: {
+      entry: "review",
+      guards: { maxRounds: 2, maxHops: 10 },
+      steps: [{ id: "review", kind: "agent", role: "reviewer", contract: "roles/reviewer.md", produces: ["findings"], readOnly: true, on: { done: "node-done" } }],
+    },
+  });
+  const bare = validateSpecDocument(doc(), { baseDir: repoRoot });
+  assert.equal(bare.ok, false);
+  assert.deepEqual(bare.issues.map((i) => `${i.severity}:${i.message.match(/needs (\w+)/)?.[1]}`).sort(), ["error:budgetUsd", "warning:deadline", "warning:readOnly"]);
+  const accepted = validateSpecDocument(doc({ readOnly: "sweep", budgetUsd: "none", deadline: "sweep" }), { baseDir: repoRoot });
+  assert.ok(accepted.ok, JSON.stringify(accepted.issues));
+  assert.deepEqual(accepted.issues, []);
+  assert.match(formatRoleGuarantees(accepted.guarantees!), /reviewer → t3: readOnly\* sweep \[accepted: sweep\], budgetUsd\* none \[accepted: none\], maxTurns none, deadline\* sweep \(controller\) \[accepted: sweep\], cancel no, confinement sweep/);
+});

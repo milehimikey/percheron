@@ -209,7 +209,7 @@ A mapping of role name to binding. Every role an agent step names must be declar
 
 | Key | Required | Rule |
 |---|---|---|
-| `adapter` | yes | A registered adapter id (`local-subagent`, `sandbox`), and declared under `adapters` when that block exists. |
+| `adapter` | yes | A registered adapter id (`local-subagent`, `sandbox`, `t3`), and declared under `adapters` when that block exists. |
 | `model` | no | A model name the adapter understands, such as `sonnet` or `opus`. Unbound means the adapter's default. |
 | `independence.freshContext` | no | Boolean. Documents that each task is a fresh session, which is true for every adapter so far. |
 | `independence.modelNot` | no | A list of role names. This role must not bind the same model as any of them. Checked statically; a warning if either model is unbound. |
@@ -249,7 +249,7 @@ the effective guarantees, with a `*` on each the spec depends on:
 ```
 guarantees per role (* = the spec depends on it):
   implementer → local-subagent: readOnly harness, budgetUsd* harness, maxTurns* harness, deadline* harness, cancel yes, confinement sweep
-  reviewer → local-subagent: readOnly* harness, budgetUsd* harness, maxTurns* harness, deadline* harness, cancel yes, confinement sweep
+  reviewer → t3: readOnly* sweep [accepted: sweep], budgetUsd* none [accepted: none], maxTurns none, deadline* sweep (controller) [accepted: sweep], cancel no, confinement sweep
 ```
 
 `percheron run` checks again against the adapters as built, and refuses before any
@@ -257,7 +257,7 @@ dispatch.
 
 ## adapters
 
-A mapping of adapter id to its config. Two adapters ship.
+A mapping of adapter id to its config. Three adapters ship.
 
 `local-subagent` runs each node in a git worktree on this machine:
 
@@ -305,6 +305,50 @@ Three things work differently from the local adapter:
 - **Files named by a path on this machine are carried in.** A role contract, a goal-spec or
   the decisions in force are copied into the sandbox when a task is started. Paths relative
   to the repository are left alone.
+
+`t3` runs each agent step as a [T3 Code](https://t3.codes) thread, through the `t3` CLI
+against the running T3 server, so the work can be watched and messaged where you work and
+can use any provider T3 has. Worktrees are cut exactly as `local-subagent` cuts them; each
+is registered as a T3 project titled `<engagement> · <node>`, and each task is a thread on
+it titled `<engagement> · <node> · <step> <round> · <task id>`. Check steps run on this
+machine, in the worktree.
+
+| Key | Rule |
+|---|---|
+| `repoRoot`, `stateDir`, `maxConcurrentTasks`, `confine` | As for `local-subagent`. `confine` turns the main-checkout sweep on or off; there are no deny rules in front of it. |
+| `t3Bin` | The `t3` CLI. Default `t3`. |
+| `baseDir` | A T3 data directory other than the default, passed as `--base-dir`. |
+| `defaultModel` | Model for roles that bind none. Unset: the T3 project's default. |
+| `models` | A mapping of alias to `<providerInstanceId>/<model>`, over the defaults `haiku`, `sonnet`, `opus`, `fable` → `claudeAgent/claude-…`. |
+| `releaseThreads` | `keep` (default) or `delete`. When a workspace is released, T3 refuses to remove a project that still has threads; `keep` leaves the project and its threads, `delete` removes them. |
+| `launchGraceMs` | How long a task may have no thread before its launch is called lost. Default 120000. |
+
+A role's `model` is either `<providerInstanceId>/<model>`, such as `codex/gpt-6.1-sol`, or
+an alias from `models`. Any other bare name is taken as a `claudeAgent` model slug.
+
+The T3 CLI can neither restrict a thread's tools, cap its spend or turns, nor stop it, so
+this adapter keeps fewer guarantees, and a spec that binds it says so with `accept`:
+
+- **Read-only is a sweep.** The worktree's HEAD, status and dirty files are recorded when a
+  read-only task starts. Anything it changed is moved to `<stateDir>/quarantine/<task>/`
+  (commits as `commits.patch`), the worktree is put back, and the task fails with
+  `read-only-write`. Needs `accept: { readOnly: sweep }`.
+- **No dollar or turn cap.** T3 reports no spend, so a task's `usd` is unknown and node
+  budgets cannot see it. A spec with `budgets.perTask.usd`, `perNode.usd` or
+  `perTask.maxTurns` needs `accept: { budgetUsd: none }` / `{ maxTurns: none }` on each
+  `t3` role.
+- **The deadline is the controller's.** An overdue thread is failed with `timeout` and
+  abandoned: it keeps running, in the node's worktree, until it ends on its own or you stop
+  it in T3. Its result is recorded and ignored. Needs `accept: { deadline: sweep }`.
+- **A thread waiting for an answer is `blocked`**, with the thread's link as the transcript.
+
+```yaml
+adapters:
+  t3: {}
+roles:
+  implementer: { adapter: t3, model: sonnet, accept: { budgetUsd: none, deadline: sweep } }
+  reviewer:    { adapter: t3, model: codex/gpt-6.1-sol, accept: { readOnly: sweep, budgetUsd: none, deadline: sweep } }
+```
 
 ## pipeline
 

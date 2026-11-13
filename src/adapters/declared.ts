@@ -45,6 +45,26 @@ export function sandboxGuarantees(cfg: { readOnlyTools?: unknown } = {}): Adapte
   return { ...localSubagentGuarantees({ readOnlyTools: cfg.readOnlyTools }), workspaceConfinement: "harness" };
 }
 
+/**
+ * t3: a T3 Code thread per task, started through the `t3` CLI, which takes
+ * no runtime mode, tool list, budget or turn flag and has no stop command.
+ * Read-only and confinement are kept by sweeps after the thread ends; the
+ * deadline is the controller's sweep; budget and turns are not kept at all,
+ * and spend is not reported. See src/adapters/t3.ts.
+ */
+export const T3_GUARANTEES: AdapterGuarantees = {
+  readOnly: "sweep",
+  budgetUsd: "none",
+  maxTurns: "none",
+  deadline: "sweep",
+  cancel: false,
+  workspaceConfinement: "sweep",
+};
+
+export function t3Guarantees(cfg: { confine?: unknown } = {}): AdapterGuarantees {
+  return { ...T3_GUARANTEES, workspaceConfinement: cfg.confine === false ? "none" : "sweep" };
+}
+
 /** The guarantees of a registered adapter id under this config, or null for an id this build does not know. */
 export function declaredGuarantees(id: string, cfg: Record<string, unknown> = {}): AdapterGuarantees | null {
   switch (id) {
@@ -52,6 +72,8 @@ export function declaredGuarantees(id: string, cfg: Record<string, unknown> = {}
       return localSubagentGuarantees(cfg);
     case "sandbox":
       return sandboxGuarantees(cfg);
+    case "t3":
+      return t3Guarantees(cfg);
     default:
       return null;
   }

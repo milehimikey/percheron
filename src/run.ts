@@ -3,7 +3,7 @@
  *
  * Providers, adapters and observers are CODE registered by id; the spec only
  * names and configures them (spec-format principle). v0.2 registry:
- *   providers: em · adapters: local-subagent · observers: git-merged
+ *   providers: em, workplan · adapters: local-subagent, sandbox, t3 · observers: git-merged
  *
  * Paths: relative paths in the spec were resolved against the spec's directory
  * by the loader; the provider's `work.config` is opaque, so `run` chdirs to the
@@ -19,6 +19,7 @@ import { LocalSubagentAdapter } from "./adapters/local-subagent.js";
 import type { LocalSubagentConfig } from "./adapters/local-subagent.js";
 import { SandboxAdapter } from "./adapters/sandbox.js";
 import { DockerDriver } from "./adapters/sandbox-docker.js";
+import { T3Adapter } from "./adapters/t3.js";
 import type { Adapter } from "./contracts/adapter.js";
 import type { AcceptanceObserver, UpstreamSource } from "./contracts/ledger.js";
 import type { Provider } from "./contracts/provider.js";
@@ -180,6 +181,38 @@ function sandboxAdapter(cfg: Record<string, unknown>, spec: EngagementSpec, spec
   return { adapter, repoRoot, stateDir };
 }
 
+const T3_KEYS = ["repoRoot", "stateDir", "t3Bin", "baseDir", "defaultModel", "models", "maxConcurrentTasks", "confine", "releaseThreads", "launchGraceMs"] as const;
+
+/** The t3 adapter from its spec block: worktrees as local-subagent cuts them, each agent step a T3 thread. */
+function t3Adapter(cfg: Record<string, unknown>, spec: EngagementSpec, specDir: string): { adapter: Adapter; repoRoot: string; stateDir: string } {
+  for (const k of Object.keys(cfg)) {
+    if (!(T3_KEYS as readonly string[]).includes(k)) throw new Error(`run: adapters.t3.${k} is not a t3 option (known: ${T3_KEYS.join(", ")})`);
+  }
+  const rel = (p: unknown) => (typeof p === "string" ? (isAbsolute(p) ? p : resolve(specDir, p)) : undefined);
+  const repoRoot = rel(cfg["repoRoot"]) ?? gitToplevel(specDir);
+  const stateDir = rel(cfg["stateDir"]) ?? join(repoRoot, ".percheron");
+  const models = cfg["models"];
+  if (models !== undefined && !(typeof models === "object" && models !== null && Object.values(models).every((v) => typeof v === "string"))) {
+    throw new Error("run: adapters.t3.models maps an alias to `<providerInstanceId>/<model>`, e.g. `{ sonnet: claudeAgent/claude-sonnet-5-5 }`");
+  }
+  const releaseThreads = cfg["releaseThreads"];
+  if (releaseThreads !== undefined && releaseThreads !== "keep" && releaseThreads !== "delete") throw new Error("run: adapters.t3.releaseThreads is `keep` or `delete`");
+  const adapter = new T3Adapter({
+    repoRoot,
+    stateDir,
+    engagement: spec.name,
+    ...(typeof cfg["t3Bin"] === "string" ? { t3Bin: cfg["t3Bin"] } : {}),
+    ...(typeof cfg["baseDir"] === "string" ? { baseDir: rel(cfg["baseDir"])! } : {}),
+    ...(typeof cfg["defaultModel"] === "string" ? { defaultModel: cfg["defaultModel"] } : {}),
+    ...(models ? { models: models as Record<string, string> } : {}),
+    ...(typeof cfg["maxConcurrentTasks"] === "number" ? { maxConcurrentTasks: cfg["maxConcurrentTasks"] } : {}),
+    ...(typeof cfg["confine"] === "boolean" ? { confine: cfg["confine"] } : {}),
+    ...(releaseThreads ? { releaseThreads } : {}),
+    ...(typeof cfg["launchGraceMs"] === "number" ? { launchGraceMs: cfg["launchGraceMs"] } : {}),
+  });
+  return { adapter, repoRoot, stateDir };
+}
+
 export async function buildRuntime(
   specFile: string,
   opts: { log?: (line: string) => void } = {},
@@ -201,14 +234,14 @@ export async function buildRuntime(
   let stateDir: string | undefined;
   for (const id of new Set(Object.values(spec.roles).map((r) => r.adapter))) {
     const cfg = (spec.adapters?.[id] ?? {}) as Record<string, unknown>;
-    if (id === "sandbox") {
-      const built = sandboxAdapter(cfg, spec, specDir);
+    if (id === "sandbox" || id === "t3") {
+      const built = id === "sandbox" ? sandboxAdapter(cfg, spec, specDir) : t3Adapter(cfg, spec, specDir);
       adapters[id] = built.adapter;
       repoRoot = built.repoRoot;
       stateDir = built.stateDir;
       continue;
     }
-    if (id !== "local-subagent") throw new Error(`run: no adapter registered for "${id}" (known: local-subagent, sandbox)`);
+    if (id !== "local-subagent") throw new Error(`run: no adapter registered for "${id}" (known: local-subagent, sandbox, t3)`);
     for (const k of Object.keys(cfg)) {
       if (!(LOCAL_ADAPTER_KEYS as readonly string[]).includes(k)) {
         throw new Error(`run: adapters.${id}.${k} is not a local-subagent option (known: ${LOCAL_ADAPTER_KEYS.join(", ")})`);
