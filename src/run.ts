@@ -26,6 +26,7 @@ import { loadSpecFile } from "./controller/spec-loader.js";
 import { WorkplanProvider } from "./providers/workplan.js";
 import type { SpecIssue } from "./controller/spec-loader.js";
 import type { EngagementSpec } from "./controller/spec.js";
+import { isBuiltInGate } from "./controller/spec.js";
 import { GitMergedObserver } from "./observers/git-merged.js";
 import { EmProvider } from "./providers/em.js";
 
@@ -153,7 +154,7 @@ export async function buildRuntime(
   for (const step of spec.pipeline.steps) {
     if (step.kind !== "human") continue;
     const id = step.acceptance.observer;
-    if (observers[id] || id === "sign-off") continue; // a sign-off is an operator action, not an observer
+    if (observers[id] || isBuiltInGate(id)) continue; // answered by the controller, not by an observer
     if (id !== "git-merged") throw new Error(`run: no observer registered for "${id}" (known: git-merged)`);
     observers[id] = new GitMergedObserver(repoRoot, "main");
   }

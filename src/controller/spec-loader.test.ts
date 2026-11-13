@@ -334,3 +334,21 @@ test("a sign-off gate needs no candidate or verdicts, and {node.signedBy} is a r
   const ratify = steps.find((x) => x.id === "ratify");
   assert.deepEqual(ratify?.kind === "check" && ratify.run, [["em", "slice", "ratify", "{key}", "--by", "{signedBy}", "{base}"]]);
 });
+
+test("an irreversible step is entered only from a gate that waits for an observed fact, escalates on failure and is never retried", () => {
+  const make = (gate: Record<string, unknown>, apply: Record<string, unknown> = {}) => {
+    const doc = base() as { pipeline: { entry: string; steps: Array<Record<string, unknown>> } };
+    const first = doc.pipeline.steps[0]!;
+    doc.pipeline.steps = [
+      { ...first, on: { ...(first["on"] as object), done: "gate" } },
+      { id: "gate", kind: "human", gate: { summary: "approve the plan" }, ...gate, on: { done: "apply", failed: "escalate" } },
+      { id: "apply", kind: "check", irreversible: true, run: [["sh", "apply.sh", "{node.key}"]], on: { done: "node-done", failed: "escalate" }, ...apply },
+    ];
+    return validateSpecDocument(doc, { baseDir: repoRoot });
+  };
+  const merged = { acceptance: { observer: "git-merged", candidateRef: "branch", verdicts: ["merged"] } };
+  assert.deepEqual(errors(make(merged)), []);
+  assert.deepEqual(paths(make({ acceptance: { observer: "decisions-ruled" } })), ["pipeline.steps[2].irreversible"]);
+  assert.deepEqual(paths(make(merged, { on: { done: "node-done", failed: "gate" } })), ["pipeline.steps[2].on.failed"]);
+  assert.deepEqual(paths(make(merged, { retryUnrelated: 1 })), ["pipeline.steps[2].retryUnrelated"]);
+});

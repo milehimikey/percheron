@@ -49,6 +49,7 @@ import type {
   RouteTarget,
   StepSpec,
 } from "./spec.js";
+import { isBuiltInGate } from "./spec.js";
 
 export const SUPPORTED_SPEC_MAJORS = ["0"] as const;
 const RESERVED_TARGETS = ["node-done", "escalate"] as const;
@@ -460,7 +461,20 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
           }
         }
       });
-      const humans = steps.filter((s) => s.kind === "human" && s.acceptance.observer !== "sign-off");
+      const humans = steps.filter((s) => s.kind === "human" && !isBuiltInGate(s.acceptance.observer));
+      // An irreversible step is entered only from a gate that waits for an observed fact.
+      steps.forEach((s, i) => {
+        if (s.kind !== "check" || !s.irreversible) return;
+        const at = `pipeline.steps[${i}]`;
+        if (pl["entry"] === s.id) ctx.error(`${at}.irreversible`, `"${s.id}" is the entry step`, "Put a human gate before it.");
+        const into = steps.filter((x) => Object.values(x.on as Record<string, unknown>).includes(s.id));
+        if (into.length === 0 && pl["entry"] !== s.id) ctx.error(`${at}.irreversible`, `no step routes to "${s.id}"`, "Route a human gate's `done` to it.");
+        for (const x of into) {
+          if (x.kind !== "human" || isBuiltInGate(x.acceptance.observer)) {
+            ctx.error(`${at}.irreversible`, `"${s.id}" is reached from "${x.id}", which is not a human gate that waits for an observed fact`, "Only a gate such as `git-merged` may route to an irreversible step, so a person accepts the exact change before it runs.");
+          }
+        }
+      });
       if (humans.length > 1) ctx.warn("pipeline.steps", `${humans.length} human steps that wait for an observed fact: provider adoption of "awaiting-merge" re-parks at the FIRST one`, "Keep one human gate per pipeline, or order the merge gate first.");
     }
     if (guards && isStr(pl["entry"])) pipeline = { entry: pl["entry"], guards, steps };
@@ -552,7 +566,7 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
       return step;
     }
     case "check": {
-      if (!ctx.only(path, raw, ["id", "kind", "run", "retryUnrelated", "on"], ["run"])) return null;
+      if (!ctx.only(path, raw, ["id", "kind", "run", "retryUnrelated", "irreversible", "on"], ["run"])) return null;
       const run: string[][] = [];
       if (!Array.isArray(raw["run"]) || raw["run"].length === 0) {
         if (raw["run"] !== undefined) ctx.error(`${path}.run`, "must be a non-empty list of commands", "Each row is a command string (split shell-style, no shell) or an argv list.");
@@ -594,6 +608,14 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
         if (typeof retry === "number" && Number.isInteger(retry) && retry >= 0) step.retryUnrelated = retry;
         else ctx.error(`${path}.retryUnrelated`, `must be a non-negative integer, got ${describe(retry)}`, "How many times a command is re-run when every failing test it names is outside the node's diff; 1 is the usual value.");
       }
+      if (raw["irreversible"] !== undefined) {
+        if (typeof raw["irreversible"] !== "boolean") ctx.error(`${path}.irreversible`, `must be true or false, got ${describe(raw["irreversible"])}`, "Mark a step that cannot be taken back with `irreversible: true`.");
+        else if (raw["irreversible"]) {
+          step.irreversible = true;
+          if (step.retryUnrelated) ctx.error(`${path}.retryUnrelated`, "an irreversible step is never re-run", "Remove `retryUnrelated` from this step.");
+          if (on["failed"] !== "escalate") ctx.error(`${path}.on.failed`, "an irreversible step that fails must escalate", "Set `failed: escalate`: a person decides what happens after a half-finished change.");
+        }
+      }
       return step;
     }
     case "judge": {
@@ -631,10 +653,10 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
         if (g["evidenceRef"] !== undefined && !isStr(g["evidenceRef"])) ctx.error(`${path}.gate.evidenceRef`, "must be a path/URL string", "Point at the evidence bundle.");
       }
       let acceptance: HumanStepSpec["acceptance"] | null = null;
-      const signOff = isObj(raw["acceptance"]) && raw["acceptance"]["observer"] === "sign-off";
-      if (signOff) {
-        // A person's recorded sign-off: there is no candidate to observe and one verdict.
-        if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer"])) acceptance = { observer: "sign-off", candidateRef: "", verdicts: ["signed"] };
+      const builtIn = isObj(raw["acceptance"]) && isStr(raw["acceptance"]["observer"]) && isBuiltInGate(raw["acceptance"]["observer"]) ? raw["acceptance"]["observer"] : null;
+      if (builtIn) {
+        // Answered by the controller: there is no candidate to observe and one verdict.
+        if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer"])) acceptance = { observer: builtIn, candidateRef: "", verdicts: [builtIn === "sign-off" ? "signed" : "ruled"] };
       } else if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer", "candidate", "candidateRef", "verdicts"], ["observer", "verdicts"])) {
         const a = raw["acceptance"];
         let candidateRef: string | null = null;

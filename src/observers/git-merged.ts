@@ -26,11 +26,12 @@ export class GitMergedObserver implements AcceptanceObserver {
     acceptance: AcceptanceSpec,
   ): Promise<{ satisfied: boolean; evidence: Artifact[] }> {
     try {
-      await execFileAsync(
-        "git",
-        ["merge-base", "--is-ancestor", acceptance.candidate, this.base],
-        { cwd: this.repoRoot },
-      );
+      // A merge on the forge reaches this checkout only by a fetch. The local
+      // base is tried first; if it has not been pulled, the fetched one counts.
+      await execFileAsync("git", ["merge-base", "--is-ancestor", acceptance.candidate, this.base], { cwd: this.repoRoot }).catch(async () => {
+        await execFileAsync("git", ["fetch", "--quiet", "origin", this.base], { cwd: this.repoRoot, timeout: 30_000 });
+        await execFileAsync("git", ["merge-base", "--is-ancestor", acceptance.candidate, `origin/${this.base}`], { cwd: this.repoRoot });
+      });
       const { stdout } = await execFileAsync(
         "git",
         ["rev-parse", acceptance.candidate],

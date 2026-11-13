@@ -49,6 +49,15 @@ export interface CheckStepSpec {
    * names a test the diff touches, is routed as `failed` at once.
    */
   retryUnrelated?: number;
+  /**
+   * The step changes something that cannot be taken back: it applies a plan,
+   * runs a migration, publishes a release. The loader then requires that the
+   * only way into it is a human gate that waits for an observed fact, that a
+   * failure escalates, and that nothing is retried. The step's own commands
+   * should act on an artifact made before that gate (a saved plan and its
+   * hash), so what runs is what the person accepted.
+   */
+  irreversible?: boolean;
   on: Partial<Record<"done" | "failed", RouteTarget>>;
 }
 
@@ -61,7 +70,10 @@ export interface HumanStepSpec {
      * Registered AcceptanceObserver id, or `sign-off`: the gate is cleared by
      * a named person with `percheron accept`, recorded on the ledger, and by
      * nothing else. For the acts only a person can perform and no outside
-     * system records, such as ratifying a document.
+     * system records, such as ratifying a document. Or `decisions-ruled`:
+     * the gate clears when every decision the node made has a ruling, read
+     * from the ledger. Put it before a step that must not run on choices no
+     * person has looked at.
      */
     observer: string;
     /** Which node ref is the candidate (e.g. "pr" or "branch"). */
@@ -91,6 +103,10 @@ export interface JudgeStepSpec {
   rubricRefs: string[];
   on: Partial<Record<"done", RouteTarget>>;
 }
+
+/** Acceptances the controller answers itself, with no registered observer and no candidate. */
+export const BUILT_IN_GATES = ["sign-off", "decisions-ruled"] as const;
+export const isBuiltInGate = (observer: string): boolean => (BUILT_IN_GATES as readonly string[]).includes(observer);
 
 export type StepSpec =
   | AgentStepSpec

@@ -98,6 +98,31 @@ its own engagement, and each later engagement lists the earlier ones under `upst
 
 Recording a review or a ratification needs no agent. Both scripts run as check steps.
 
+## Role for infrastructure
+
+`roles/stack-writer.md` writes one Terraform stack and a smoke test for it, and records the
+choices it made: sizes, address ranges, what can reach what, what a role may do. It is
+given no shell. Bind its adapter with `writeTools: [Read, Write, Edit, Grep, Glob]`, so the
+agent cannot run Terraform or the cloud CLI and never holds a cloud credential.
+
+`examples/infra-terraform/` holds the scripts the pipeline runs around it, in order:
+
+| Script | Runs as | What it does |
+|---|---|---|
+| `static.sh` | no credentials | Format, validate, lint, check the stack touches only its own directory, commit. |
+| `plan.sh` | read-only role | Plan, keep the binary plan on the machine, write its text and hash for the pull request. |
+| `scan.py` | none | Fail if the plan destroys or replaces anything. |
+| `policy.py` | none | A short list of readable rules over the plan: open ports, public buckets, unencrypted disks, IAM users. |
+| `cost.py` | read-only role | Fixed monthly cost of the stack, added to the stacks already merged, against a ceiling. An unknown resource type fails. |
+| `publish.sh` | git and `gh` | Commit the plan record, push, open the pull request. |
+| `apply.sh` | write role | Apply the saved plan, only if its hash is the one merged to `origin/main`. |
+| `smoke.sh` | read-only role | Run the stack's own `smoke.sh`. |
+
+The scripts assume two roles, `percheron-plan` and `percheron-apply`, and a state bucket.
+A `bootstrap` stack creates all three and is the one stack that runs as the operator the
+first time. `policy.py` is not a scanner; add Checkov or Trivy as another command if you
+want one.
+
 ## Writing your own contract
 
 A contract is a Markdown file. The agent reads it before anything else, so write it as

@@ -208,6 +208,7 @@ is bounded by `maxRounds`.
 |---|---|---|
 | `run` | yes | A non-empty list of commands. Each is an argv list, or a string split shell-style with no shell at run time. `{node.key}` is replaced at run time with the node's key, `{node.base}` with the commit the node's branch left its base at, and `{node.signedBy}` with the name given at the node's sign-off gate. `{config.<path>}` is replaced at load time from `work.config` and must resolve to a scalar. Any other brace placeholder is an error. |
 | `retryUnrelated` | no | A non-negative integer, default 0. When a command fails and every test it names as failing lies outside the node's diff, the command is run again, up to this many times, before the failure is routed. 1 is the usual value. |
+| `irreversible` | no | Boolean. Mark a step whose commands cannot be taken back: applying a plan, running a migration, publishing a release. See the rules below. |
 | `on` | yes | Exits `done` and `failed`. All commands exit 0 means `done`. |
 
 Commands run in the node's worktree, so paths are relative to it.
@@ -215,6 +216,20 @@ Commands run in the node's worktree, so paths are relative to it.
 A failing test is outside the diff when neither its package directory nor its class name
 appears in any file the node changed against its base. A failure that names no test, or a
 lint failure, is always the node's own and is never re-run.
+
+An `irreversible` step is held to four rules, checked when the spec loads:
+
+- The only steps that route to it are human gates that wait for an observed fact, such as
+  `git-merged`. A `sign-off` or `decisions-ruled` gate is not enough by itself, and neither
+  is another check.
+- It is not the entry step.
+- Its `failed` route is `escalate`. A person decides what happens after a change that
+  stopped halfway.
+- It has no `retryUnrelated`.
+
+The loader cannot check the last rule, so the step's own commands must: act on something
+made before the gate, and refuse anything else. The Terraform example saves a plan, puts
+its hash in the pull request, and applies only a saved plan whose hash was merged.
 
 Compare against `{node.base}`, not against a branch name. A branch moves when the work it
 points at is redone, and a check that diffs against it then reports changes the node never
@@ -238,7 +253,7 @@ in. The controller's own diff for `retryUnrelated` is taken the same way.
 |---|---|---|
 | `gate.summary` | yes | One line telling the person what they are accepting. Printed when the node parks. |
 | `gate.evidenceRef` | no | Path or URL to the evidence. |
-| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of `main`. Or `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. With `sign-off`, leave out the candidate and the verdicts. |
+| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of `main`, locally or on `origin` after a fetch. `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. `decisions-ruled`: the gate clears when every decision the node made has a ruling. With the last two, leave out the candidate and the verdicts. |
 | `acceptance.candidateRef` | yes, or `candidate` | Which harvested node ref is the candidate: `branch` or `pr`. `candidate: "{branch}"` is accepted and means the same. |
 | `acceptance.verdicts` | yes | A non-empty list of verdicts that clear the gate, such as `[merged]`. |
 | `on` | yes | Exits `done` and `failed`. `failed` runs when a human rejects the gate. |
@@ -265,6 +280,12 @@ check step after the gate can use it as `{node.signedBy}`:
 ```
 
 A check that names `{node.signedBy}` fails if no sign-off has been recorded for the node.
+
+Use `decisions-ruled` before a step that must not run on choices no person has looked at.
+Rule on the node's decisions as usual. A confirm or an exception lets the gate clear on the
+next tick. An overrule sends the node back to the start, as it always does, so the work is
+redone before it reaches the gate again. A node that made no decisions passes straight
+through.
 
 ### kind: judge
 

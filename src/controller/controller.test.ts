@@ -662,3 +662,35 @@ test("a sign-off gate is cleared only by a named person, and the name reaches th
   assert.deepEqual(seen.at(-1), ["em", "slice", "ratify", "m.em", "n1", "--by", "Mike Key"]);
   await assert.rejects(c.acceptGates(["n1"], "Mike Key"), /not parked at a gate/);
 });
+
+test("a decisions-ruled gate stays parked until every decision the node made has a ruling", async () => {
+  const adapter = new ExecAdapter([done(0.1)], {});
+  const s = spec({ perNodeUsd: 50 });
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "roles/implementer.md", produces: ["report"], on: { done: "rulings", failed: "escalate", blocked: "escalate" } },
+    { id: "rulings", kind: "human", gate: { summary: "rule on this node's decisions" }, acceptance: { observer: "decisions-ruled", candidateRef: "", verdicts: ["ruled"] }, on: { done: "node-done", failed: "escalate" } },
+  ];
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 4; i++) await c.tick();
+  // The node made one decision (put on the ledger directly: the scripted adapter writes no artifact).
+  await ledger.append({
+    kind: "decided",
+    nodeKey: "n1",
+    stepId: "implement",
+    decisions: [{
+      ref: { kind: "decision", id: "t/n1/size", version: "1" }, class: "sizing", scope: { level: "node", ref: { kind: "node", id: "t/n1" } },
+      question: "How big?", options: [{ id: "s", text: "small" }, { id: "l", text: "large" }], choice: "s", basis: [{ cite: "ask.md:3" }],
+      confidence: "medium", reversibility: "cheap", claimedDependents: [], madeBy: { role: "implementer", run: { kind: "run", id: "r" } }, decidedAt: "2026-11-12T00:00:00Z",
+    }],
+  });
+  ledger.nodes.get("n1")!.parked = { gateStepId: "rulings", since: "2026-11-12T00:00:00Z" };
+  ledger.nodes.get("n1")!.stepId = "rulings";
+  delete ledger.nodes.get("n1")!.terminal;
+  for (let i = 0; i < 4; i++) await c.tick();
+  assert.deepEqual((await c.summary()).parked, ["n1"], "an unruled decision keeps the gate shut");
+  await c.rule("t/n1/size", { outcome: "confirm" });
+  for (let i = 0; i < 3; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+});

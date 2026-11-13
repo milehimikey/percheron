@@ -97,6 +97,17 @@ as written". A gate for that names `sign-off` instead of an observer. It is clea
 purpose. Where a system can show that the thing happened, percheron waits for the system.
 Where only a person's word exists, the word is taken once, by name, and kept.
 
+A third kind of gate, `decisions-ruled`, waits for a fact on percheron's own ledger: every
+decision the node made has a ruling. It goes in front of work that must not rest on choices
+nobody has read.
+
+**Irreversible steps.** A check step can be marked `irreversible`: it applies a plan, runs
+a migration, publishes something. The spec loader then refuses the pipeline unless the only
+way into that step is a human gate that waits for an observed fact, and unless a failure
+there escalates instead of looping. The step itself acts on an artifact made before the
+gate, such as a saved plan identified by its hash, so what runs is exactly what the person
+accepted.
+
 **Roles and adapters.** A role such as `implementer` is bound to an adapter and a model. The
 adapter is the executor. Independence between roles is data: the critic may declare that it
 must not share the implementer's model and must not see the reviewer's output, and the

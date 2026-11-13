@@ -72,10 +72,14 @@ import type {
   HumanStepSpec,
   RouteTarget,
   StepSpec,
- JudgeStepSpec } from "./spec.js";
+  JudgeStepSpec,
+} from "./spec.js";
+import { isBuiltInGate } from "./spec.js";
 
 /** The acceptance a person gives by name with `percheron accept`; see `HumanStepSpec`. */
 const SIGN_OFF = "sign-off";
+/** The acceptance the ledger gives: every decision the node made has a ruling. */
+const DECISIONS_RULED = "decisions-ruled";
 
 /** Opens the rerun feedback for a change in an earlier engagement; also how an older note of that kind is found and replaced. */
 const UPSTREAM_CHANGED = "Decisions this work was handed from an earlier engagement have changed:";
@@ -1002,7 +1006,7 @@ export class Controller {
         return;
       }
       if (biz === "awaiting-merge") {
-        const gateStep = this.spec.pipeline.steps.find((s) => s.kind === "human" && s.acceptance.observer !== SIGN_OFF);
+        const gateStep = this.spec.pipeline.steps.find((s) => s.kind === "human" && !isBuiltInGate(s.acceptance.observer));
         if (gateStep) {
           if (node.meta["branch"]) state.refs["branch"] = node.meta["branch"] as string;
           state.stepId = gateStep.id;
@@ -1573,15 +1577,32 @@ export class Controller {
     step: HumanStepSpec,
   ): Promise<void> {
     const signOff = step.acceptance.observer === SIGN_OFF;
+    const builtIn = isBuiltInGate(step.acceptance.observer);
     if (!state.parked) {
       state.parked = { gateStepId: step.id, since: new Date().toISOString() };
       await this.deps.ledger.append({ kind: "gate-parked", nodeKey: node.key, stepId: step.id });
       // The business transitions describe the delivery gate (em: awaiting-merge); a sign-off is not that.
-      if (!signOff) await this.transitionBusiness(node, state, this.spec.work.transitions?.onGateParked);
-      this.log(`${node.key}: parked at ${step.id}: ${step.gate.summary}${signOff ? " (clear it with `percheron accept`)" : ""}`);
+      if (!builtIn) await this.transitionBusiness(node, state, this.spec.work.transitions?.onGateParked);
+      this.log(`${node.key}: parked at ${step.id}: ${step.gate.summary}${signOff ? " (clear it with `percheron accept`)" : step.acceptance.observer === DECISIONS_RULED ? " (clears when every decision this node made has a ruling)" : ""}`);
       return;
     }
     if (signOff) return; // only `acceptGates` clears it
+    if (step.acceptance.observer === DECISIONS_RULED) {
+      // The fact is on the ledger: every decision this node made that still stands has a ruling.
+      const mine = [...foldDecisions((await this.deps.ledger.load()).events).values()].filter((st) => st.originNode === node.key && st.status !== "superseded");
+      const unruled = mine.filter((st) => st.rulings.length === 0);
+      if (unruled.length) return; // stay parked; `percheron decisions` lists them
+      delete state.parked;
+      await this.deps.ledger.append({
+        kind: "gate-cleared",
+        nodeKey: node.key,
+        stepId: step.id,
+        evidence: [{ kind: "report", ref: `ledger:${this.spec.name}/${node.key}`, summary: `${mine.length} decision(s), all ruled` }],
+      });
+      this.log(`${node.key}: gate ${step.id} cleared: ${mine.length} decision(s), all ruled`);
+      await this.route(node, state, step.id, step.on["done"] ?? "node-done");
+      return;
+    }
     const observer = this.deps.observers[step.acceptance.observer];
     if (!observer) throw new Error(`spec: observer "${step.acceptance.observer}" not registered`);
     const candidate = state.refs[step.acceptance.candidateRef];
