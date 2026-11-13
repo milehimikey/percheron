@@ -28,7 +28,9 @@ The full plan is in \`plans/$key/plan.txt\`. Merging this pull request approves 
 
 Rule on the decisions this node made first (\`percheron decisions\`); the apply waits for them.
 TXT
-if url=$(gh pr view "$branch" --json url -q .url 2>/dev/null); then
+# Only an open pull request is reused: a branch that was merged and then changed again needs a new approval.
+url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url' 2>/dev/null)
+if [ -n "$url" ]; then
   gh pr edit "$branch" --body-file "$body" >/dev/null || { say "could not update the pull request"; exit 1; }
 else
   url=$(gh pr create --head "$branch" --base main --title "$key: plan to apply" --body-file "$body") || { say "could not open the pull request"; exit 1; }

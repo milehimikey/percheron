@@ -15,8 +15,33 @@ args = sys.argv[1:]
 plan = json.load(open(args[0]))
 opt = dict(zip(args[1::2], args[2::2]))
 stack, ceiling, out = opt["--stack"], float(opt["--ceiling"]), opt["--out"]
-region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
 HOURS = 730
+
+
+def sh(cmd, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+
+region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or sh(["aws", "configure", "get", "region"]).stdout.strip()
+if not region:
+    print("FAILED no AWS region: set AWS_REGION")
+    sys.exit(1)
+
+
+def plan_role_env():
+    """Price lookups run as the read-only role when it exists, like every step but apply."""
+    env = dict(os.environ)
+    account = sh(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"]).stdout.strip()
+    got = sh(["aws", "sts", "assume-role", "--role-arn", f"arn:aws:iam::{account}:role/percheron-plan", "--role-session-name", f"percheron-cost-{stack}",
+              "--query", "Credentials.[AccessKeyId,SecretAccessKey,SessionToken]", "--output", "text"])
+    parts = got.stdout.split()
+    if got.returncode == 0 and len(parts) == 3:
+        env.update(AWS_ACCESS_KEY_ID=parts[0], AWS_SECRET_ACCESS_KEY=parts[1], AWS_SESSION_TOKEN=parts[2])
+        env.pop("AWS_PROFILE", None)
+    return env
+
+
+ENV = plan_role_env()
 
 FREE = {
     "aws_vpc", "aws_subnet", "aws_internet_gateway", "aws_route_table", "aws_route", "aws_route_table_association",
@@ -48,7 +73,10 @@ def ec2_hourly(itype):
     cmd = ["aws", "pricing", "get-products", "--region", "us-east-1", "--service-code", "AmazonEC2", "--output", "json",
            "--filters"] + [f"Type=TERM_MATCH,Field={k},Value={v}" for k, v in f]
     try:
-        lst = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)["PriceList"]
+        got = sh(cmd, ENV)
+        if got.returncode != 0:
+            raise RuntimeError(got.stderr.strip().splitlines()[-1] if got.stderr.strip() else f"exit {got.returncode}")
+        lst = json.loads(got.stdout)["PriceList"]
         for item in lst:
             item = json.loads(item) if isinstance(item, str) else item
             for term in item["terms"]["OnDemand"].values():
@@ -56,6 +84,7 @@ def ec2_hourly(itype):
                     usd = float(dim["pricePerUnit"]["USD"])
                     if usd > 0:
                         return usd
+        print(f"FAILED the price list has no on-demand Linux price for {itype} in {region}")
     except Exception as e:  # noqa: BLE001
         print(f"FAILED could not look up the price of {itype} in {region}: {e}")
     return None

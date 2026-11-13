@@ -112,7 +112,8 @@ agent cannot run Terraform or the cloud CLI and never holds a cloud credential.
 | `static.sh` | no credentials | Format, validate, lint, check the stack touches only its own directory, commit. |
 | `plan.sh` | read-only role | Plan, keep the binary plan on the machine, write its text and hash for the pull request. |
 | `scan.py` | none | Fail if the plan destroys or replaces anything. |
-| `policy.py` | none | A short list of readable rules over the plan: open ports, public buckets, unencrypted disks, IAM users. |
+| `policy.py` | none | The project's own rules, the ones no scanner knows: nothing open to the internet but the web ports, no IAM users or long-lived keys, no `force_destroy` buckets, the project tag on everything. |
+| `checkov.sh` | none | Checkov over the plan. A `.checkov.yaml` at the repository root lists the checks the project skips, each with its reason. A person edits that file, not the agent. |
 | `cost.py` | read-only role | Fixed monthly cost of the stack, added to the stacks already merged, against a ceiling. An unknown resource type fails. |
 | `publish.sh` | git and `gh` | Commit the plan record, push, open the pull request. |
 | `apply.sh` | write role | Apply the saved plan, only if its hash is the one merged to `origin/main`. |
@@ -120,8 +121,12 @@ agent cannot run Terraform or the cloud CLI and never holds a cloud credential.
 
 The scripts assume two roles, `percheron-plan` and `percheron-apply`, and a state bucket.
 A `bootstrap` stack creates all three and is the one stack that runs as the operator the
-first time. `policy.py` is not a scanner; add Checkov or Trivy as another command if you
-want one.
+first time. Checkov must be installed on the machine that runs the controller
+(`uv tool install checkov`); the step fails if it is missing.
+
+`scan.py` fails any plan that removes something. To let one through, the person starting
+the controller names the stack for that run: `PERCHERON_ALLOW_DESTROY=vm percheron run ...`.
+The removal still goes to a pull request.
 
 ## Writing your own contract
 
