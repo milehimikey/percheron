@@ -100,7 +100,15 @@ export type LedgerEvent =
    * changed there, and the node was sent back. `decisions` names each one at
    * the version now in force, so the same change is acted on once.
    */
-  | { kind: "inputs-changed"; nodeKey: string; decisions: Ref[] };
+  | { kind: "inputs-changed"; nodeKey: string; decisions: Ref[] }
+  /**
+   * A controller took the node for itself until `until`. Written with an
+   * append condition, so of two controllers that reach for a node at once,
+   * the store lets one through. Another controller leaves the node alone
+   * while the claim is live; a claim that is not renewed lapses, which is how
+   * a dead controller's work is picked up.
+   */
+  | { kind: "claimed"; nodeKey: string; by: string; until: string };
 
 export interface LedgerEventRecord {
   at: string; // ISO timestamp

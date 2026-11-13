@@ -329,6 +329,39 @@ Three things to know when reading the ledger:
   merged neighbour's code. That dependency is not on the ledger and an overrule will not
   find it. Check the neighbours of an overruled decision by eye.
 
+## More than one controller
+
+With `ledger.remote` set, several controllers can run the same engagement at once: on one
+machine for a test, or on several.
+
+Before a controller acts on a node it claims it: it appends a `claimed` event naming
+itself and a time one minute ahead, on condition that nothing was written about the node
+since it last read the ledger. If two controllers reach for a node together, the store lets
+one append through and refuses the other. The log shows both sides:
+
+```
+[percheron 05:02:49] a: claimed by controller-5zfkb5nv
+[percheron 05:02:49] b: left to another controller, which wrote first
+[percheron 05:02:50] b: left to controller-gsfnrewr
+```
+
+- A controller renews its claim while it is working on the node.
+- A controller that stops renewing loses the claim when its minute is up. Another
+  controller then takes the node and carries on from the state on the ledger. Work the
+  first one dispatched is not dispatched again, because the task's idempotency key is the
+  same.
+- A node waiting on its dependencies, or parked at a gate that would not clear, is not
+  claimed. Claims are written only where there is something to do.
+
+Three limits to know:
+
+- Each controller needs the node's workspace. Two controllers on different machines do
+  not share a filesystem, so a node started on one machine and taken over on another
+  needs an adapter whose workspaces live somewhere both can reach.
+- The holder of a claim writes without further conditions. A controller that stalls for
+  longer than its claim while still mid-write can overlap with its successor.
+- `reopen`, `reject`, `accept` and `rule` are still run with the controllers stopped.
+
 ## Workspace confinement
 
 Every agent task runs in the node's worktree. Two layers keep it there, and neither is a

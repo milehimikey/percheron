@@ -22,6 +22,8 @@ import type { AcceptanceObserver, UpstreamSource } from "./contracts/ledger.js";
 import type { Provider } from "./contracts/provider.js";
 import { Controller } from "./controller/controller.js";
 import { FileLedger } from "./controller/file-ledger.js";
+import { RemoteLedger } from "./controller/remote-ledger.js";
+import type { Ledger } from "./contracts/ledger.js";
 import { loadSpecFile } from "./controller/spec-loader.js";
 import { WorkplanProvider } from "./providers/workplan.js";
 import type { SpecIssue } from "./controller/spec-loader.js";
@@ -36,6 +38,8 @@ export interface Runtime {
   warnings: SpecIssue[];
   controller: Controller;
   ledgerPath: string;
+  /** The ledger itself, file or remote. Read it through this, not through `ledgerPath`. */
+  ledger: Ledger;
   repoRoot: string;
   stateDir: string;
   /** The earlier engagements this one builds on: name and spec file. */
@@ -71,6 +75,11 @@ function stateDirOf(spec: EngagementSpec, specDir: string): string {
   return stateDir;
 }
 
+/** An engagement's ledger: the service its spec names, or the file in its state directory. */
+function ledgerOf(spec: EngagementSpec, stateDir: string): Ledger {
+  return spec.ledger ? new RemoteLedger(spec.ledger.remote, spec.name) : new FileLedger(join(stateDir, `ledger-${spec.name}.json`));
+}
+
 /**
  * An earlier engagement, read through its own spec: its ledger file, and its
  * plan for which nodes still exist. Nothing is written. The plan is derived
@@ -80,7 +89,7 @@ async function upstreamSource(entry: NonNullable<EngagementSpec["upstream"]>[num
   const { spec } = await loadSpecFile(entry.spec);
   if (spec.name === downstream) throw new Error(`run: upstream ${entry.spec} is this engagement (${downstream})`);
   const specDir = dirname(entry.spec);
-  const ledger = new FileLedger(join(stateDirOf(spec, specDir), `ledger-${spec.name}.json`));
+  const ledger = ledgerOf(spec, stateDirOf(spec, specDir));
   const provider = providerFor(spec);
   let plan: { position: string; at: number; keys: string[] } | undefined;
   return {
@@ -159,8 +168,8 @@ export async function buildRuntime(
     observers[id] = new GitMergedObserver(repoRoot, "main");
   }
 
-  const ledgerPath = join(stateDir, `ledger-${spec.name}.json`);
-  const ledger = new FileLedger(ledgerPath);
-  const controller = new Controller(spec, { provider, adapters, observers, ledger, log, ...(upstream.length ? { upstream } : {}) });
-  return { spec, specDir, warnings, controller, ledgerPath, repoRoot, stateDir, upstream: upstream.map((u) => ({ engagement: u.engagement, specFile: u.specFile })) };
+  const ledgerPath = spec.ledger ? `${spec.ledger.remote} (engagement ${spec.name})` : join(stateDir, `ledger-${spec.name}.json`);
+  const ledger = ledgerOf(spec, stateDir);
+  const controller = new Controller(spec, { provider, adapters, observers, ledger, log, ...(upstream.length ? { upstream } : {}), ...(spec.ledger ? { claims: {} } : {}) });
+  return { spec, specDir, warnings, controller, ledgerPath, ledger, repoRoot, stateDir, upstream: upstream.map((u) => ({ engagement: u.engagement, specFile: u.specFile })) };
 }

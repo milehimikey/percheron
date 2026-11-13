@@ -352,3 +352,9 @@ test("an irreversible step is entered only from a gate that waits for an observe
   assert.deepEqual(paths(make(merged, { on: { done: "node-done", failed: "gate" } })), ["pipeline.steps[2].on.failed"]);
   assert.deepEqual(paths(make(merged, { retryUnrelated: 1 })), ["pipeline.steps[2].retryUnrelated"]);
 });
+
+test("ledger.remote takes an http URL and nothing else", () => {
+  assert.deepEqual(validateSpecDocument({ ...base(), ledger: { remote: "http://localhost:8090" } }, { baseDir: repoRoot }).spec?.ledger, { remote: "http://localhost:8090" });
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), ledger: { remote: "localhost:8090" } }, { baseDir: repoRoot })), ["ledger.remote"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), ledger: { file: "x.json" } }, { baseDir: repoRoot })), ["ledger.file", "ledger.remote"]);
+});

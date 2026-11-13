@@ -59,6 +59,7 @@ import {
 import type {
   AcceptanceObserver,
   Ledger,
+  LedgerEvent,
   NodePipelineState,
   UpstreamSource,
   JudgeVerdict,
@@ -107,6 +108,13 @@ export interface ControllerDeps {
   ledger: Ledger;
   /** Earlier engagements this one builds on; read at the start of every tick. */
   upstream?: UpstreamSource[];
+  /**
+   * Share the engagement with other controllers: before acting on a node,
+   * claim it on the ledger. Needs a ledger whose conditional append is
+   * atomic across processes. `id` names this controller (default: random);
+   * `ttlMs` is how long a claim lasts unrenewed (default 60 s).
+   */
+  claims?: { id?: string; ttlMs?: number };
   /** Progress lines for a human tail; default console.error. */
   log?: (line: string) => void;
 }
@@ -300,6 +308,11 @@ export class Controller {
   private upstream: Imported[] = [];
   /** Why each waiting node was last said to be waiting, so the reason is logged once. */
   private readonly waitingOn = new Map<string, string>();
+  /** This controller's name on its claims, and when each of its claims lapses. */
+  private readonly claimId: string;
+  private readonly claimTtlMs: number;
+  private readonly held = new Map<string, number>();
+  private readonly yielded = new Map<string, string>();
 
   constructor(spec: EngagementSpec, deps: ControllerDeps) {
     this.spec = spec;
@@ -307,6 +320,8 @@ export class Controller {
     this.steps = new Map(spec.pipeline.steps.map((s) => [s.id, s]));
     this.stepOrder = spec.pipeline.steps.map((s) => s.id);
     this.log = deps.log ?? ((l) => console.error(`[percheron] ${l}`));
+    this.claimId = deps.claims?.id ?? `controller-${Math.random().toString(36).slice(2, 10)}`;
+    this.claimTtlMs = deps.claims?.ttlMs ?? 60_000;
     if (!this.steps.has(spec.pipeline.entry)) {
       throw new Error(`spec: entry step "${spec.pipeline.entry}" not defined`);
     }
@@ -372,8 +387,21 @@ export class Controller {
     }
 
     for (const node of this.graph.nodes) {
-      const state = states.get(node.key) ?? this.freshState(node.key);
+      let state = states.get(node.key) ?? this.freshState(node.key);
       if (state.terminal) continue;
+      if (this.deps.claims) {
+        // Claim only a node there is something to do on: a gate that would clear, a node that would start, a step in progress.
+        if (state.parked && !(await this.gateReady(node, state))) continue;
+        if (state.stepId === null && !["merged", "gap", "awaiting-merge"].includes(String(node.meta["state"])) && !(await this.dispatchable(node, states))) continue;
+        const claim = await this.claim(node.key);
+        if (!claim.ok) continue;
+        // A fresh claim comes with the node as the ledger has it now: the tick's copy may predate another controller's last write.
+        if (claim.state !== undefined) {
+          state = claim.state ?? this.freshState(node.key);
+          states.set(node.key, state);
+          if (state.terminal) continue;
+        }
+      }
       const before = JSON.stringify(state);
       await this.advance(node, state, states);
       if (JSON.stringify(state) !== before) {
@@ -547,6 +575,50 @@ export class Controller {
     state.generation = (state.generation ?? 0) + 1;
     state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
     state.hops = 0;
+  }
+
+  /**
+   * Take the node for this controller, or learn that another has it. A claim
+   * this controller holds with more than half its life left is not rewritten.
+   * Otherwise the ledger is read, a live claim by someone else means no, and
+   * the claim is appended on condition that nothing was written about the
+   * node since that read. `state` is the node as that read saw it, returned
+   * whenever the claim was (re)written.
+   */
+  private async claim(nodeKey: string): Promise<{ ok: boolean; state?: NodePipelineState | null }> {
+    const now = Date.now();
+    if ((this.held.get(nodeKey) ?? 0) - now > this.claimTtlMs / 2) return { ok: true };
+    const { events, nodes, position } = await this.deps.ledger.load();
+    let last: Extract<LedgerEvent, { kind: "claimed" }> | undefined;
+    for (const { event } of events) if (event.kind === "claimed" && event.nodeKey === nodeKey) last = event;
+    const yieldTo = (who: string) => {
+      if (this.yielded.get(nodeKey) !== who) this.log(`${nodeKey}: left to ${who}`);
+      this.yielded.set(nodeKey, who);
+      this.held.delete(nodeKey);
+      return { ok: false };
+    };
+    if (last && last.by !== this.claimId && Date.parse(last.until) > now) return yieldTo(last.by);
+    const until = new Date(now + this.claimTtlMs).toISOString();
+    const res = await this.deps.ledger.append({ kind: "claimed", nodeKey, by: this.claimId, until }, { nodeKey, after: position });
+    if (!res.ok) return yieldTo("another controller, which wrote first");
+    if (!this.held.has(nodeKey)) this.log(`${nodeKey}: claimed by ${this.claimId}`);
+    this.held.set(nodeKey, now + this.claimTtlMs);
+    this.yielded.delete(nodeKey);
+    return { ok: true, state: nodes.find((n) => n.nodeKey === nodeKey) ?? null };
+  }
+
+  /** Would the gate this node is parked at clear now? Reads only; `advanceHuman` does the clearing. */
+  private async gateReady(node: WorkNode, state: NodePipelineState): Promise<boolean> {
+    const step = state.parked ? this.steps.get(state.parked.gateStepId) : undefined;
+    if (!step || step.kind !== "human") return true; // not a gate we understand: let `advance` say so
+    if (step.acceptance.observer === SIGN_OFF) return false;
+    if (step.acceptance.observer === DECISIONS_RULED) {
+      return ![...foldDecisions((await this.deps.ledger.load()).events).values()].some((st) => st.originNode === node.key && st.status !== "superseded" && st.rulings.length === 0);
+    }
+    const candidate = state.refs[step.acceptance.candidateRef];
+    const observer = this.deps.observers[step.acceptance.observer];
+    if (!candidate || !observer) return !!candidate;
+    return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "" })).satisfied;
   }
 
   private async readUpstream(): Promise<void> {

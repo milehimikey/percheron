@@ -1,0 +1,7 @@
+server:
+  port: 8090
+
+axon:
+  axonserver:
+    servers: localhost:8124
+    context: default

@@ -93,6 +93,13 @@ it stopped. The file ledger serialises writes inside one process and replaces th
 rename, but it does not lock the file between processes. A shared deployment needs a store
 whose conditional append is atomic.
 
+Two ledgers ship. `FileLedger` is the JSON file. `RemoteLedger` speaks HTTP to the service
+in `server/`, which keeps the same contract on a DCB event store: every event is tagged
+with its engagement and node, and a condition becomes the store's append condition on the
+node's tag. To back the ledger with another store, implement the three methods; if its
+conditional append is atomic across processes, pass `claims` to the controller and several
+controllers can share an engagement.
+
 An earlier engagement is read through `UpstreamSource`: its name, the two settings from the
 spec's `upstream` entry, and a `load()` that returns its events, its node states and the
 node keys in its plan now. The shipped host builds one from the earlier spec's file ledger

@@ -611,3 +611,70 @@ test("staging: precedent crosses with the decisions, and a ruling on an earlier 
 
   await assert.rejects(t.controller.rule(MID, { outcome: "confirm" }), /belongs to the earlier engagement m; rule on it there/);
 });
+
+// ----- two controllers on one engagement -----
+
+/** A ledger that refuses a conditional write when the node has been written about since, as a DCB store does. */
+class SharedLedger extends MemLedger {
+  private n = 0;
+  private readonly lastFor = new Map<string, number>();
+  override async load() {
+    return { nodes: [...this.nodes.values()].map((x) => structuredClone(x)), events: [...this.events], position: String(this.n) };
+  }
+  private guard(nodeKey: string | undefined, condition?: { nodeKey: string; after: string }) {
+    if (condition && (this.lastFor.get(condition.nodeKey) ?? 0) > Number(condition.after)) return { ok: false as const, conflict: true as const, position: String(this.n) };
+    this.n += 1;
+    if (nodeKey) this.lastFor.set(nodeKey, this.n);
+    return null;
+  }
+  override async setNodeState(state: NodePipelineState, condition?: { nodeKey: string; after: string }) {
+    const refused = this.guard(state.nodeKey, condition);
+    if (refused) return refused as never;
+    this.nodes.set(state.nodeKey, structuredClone(state));
+    return { ok: true as const, position: String(this.n) };
+  }
+  override async append(event: LedgerEvent, condition?: { nodeKey: string; after: string }) {
+    const refused = this.guard("nodeKey" in event ? event.nodeKey : undefined, condition);
+    if (refused) return refused as never;
+    this.events.push({ at: new Date().toISOString(), event });
+    return { ok: true as const, position: String(this.n) };
+  }
+}
+
+test("claims: two controllers share an engagement and every node is worked exactly once", async () => {
+  const adapter = new DecidingAdapter(await mkdtemp(join(tmpdir(), "percheron-claims-")));
+  const ledger = new SharedLedger();
+  const make = (id: string) => new Controller(spec(), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {}, claims: { id, ttlMs: 60_000 } });
+  const one = make("one");
+  const two = make("two");
+  await one.plan();
+  await two.plan();
+  // Interleaved, and within a round both go for the same nodes at the same moment.
+  for (let i = 0; i < 14; i++) await Promise.all([one.tick(), two.tick()]);
+  assert.deepEqual((await one.summary()).done.sort(), ["a", "b", "c", "d"]);
+  for (const key of ["a", "b", "c", "d"]) {
+    assert.equal(ledger.of("dispatched").filter((e) => e.nodeKey === key).length, 1, `${key} dispatched once`);
+    assert.equal(adapter.for(key).length, 1, `${key} ran once`);
+    const holders = new Set(ledger.of("claimed").filter((e) => e.nodeKey === key).map((e) => e.by));
+    assert.equal(holders.size, 1, `${key} was held by one controller throughout`);
+  }
+  assert.ok(new Set(ledger.of("claimed").map((e) => e.by)).size >= 1);
+});
+
+test("claims: a claim that lapses is taken over, and the newcomer starts from the ledger's state", async () => {
+  const adapter = new DecidingAdapter(await mkdtemp(join(tmpdir(), "percheron-claims-")));
+  const ledger = new SharedLedger();
+  const make = (id: string, ttlMs: number) => new Controller(spec(), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {}, claims: { id, ttlMs } });
+  const first = make("first", 30);
+  await first.plan();
+  await first.tick(); // claims a and c, enters their first step, then "dies"
+  assert.deepEqual([...new Set(ledger.of("claimed").map((e) => e.by))], ["first"]);
+  const second = make("second", 60_000);
+  await second.plan();
+  await second.tick();
+  assert.equal(ledger.of("claimed").filter((e) => e.by === "second").length, 0, "the first controller's claims are still live");
+  await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 14; i++) await second.tick();
+  assert.deepEqual((await second.summary()).done.sort(), ["a", "b", "c", "d"]);
+  assert.equal(adapter.for("a").length, 1, "the work the first controller started was continued, not started again");
+});

@@ -165,7 +165,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "upstream", "roles", "adapters", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "upstream", "ledger", "roles", "adapters", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -326,6 +326,14 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
         upstream!.push({ spec: ctx.resolvePath(raw["spec"]), decisions, wait });
       });
     }
+  }
+
+  // --- ledger ---
+  let ledger: EngagementSpec["ledger"];
+  const led = doc["ledger"];
+  if (led !== undefined && ctx.only("ledger", led, ["remote"], ["remote"])) {
+    if (isStr(led["remote"]) && /^https?:\/\/\S+$/.test(led["remote"])) ledger = { remote: led["remote"] };
+    else if (led["remote"] !== undefined) ctx.error("ledger.remote", "must be an http or https URL", "Point it at the ledger service, e.g. `remote: http://localhost:8090`, or remove `ledger` to use the file ledger.");
   }
 
   // --- scheduling ---
@@ -497,6 +505,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(budgets ? { budgets } : {}),
     ...(decisions && Object.keys(decisions).length ? { decisions } : {}),
     ...(upstream?.length ? { upstream } : {}),
+    ...(ledger ? { ledger } : {}),
   };
   return { ok: true, issues: ctx.issues, spec };
 }

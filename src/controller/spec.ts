@@ -194,6 +194,13 @@ export interface EngagementSpec {
    * for `decisions` and `wait`.
    */
   upstream?: Array<{ spec: string; decisions: "all" | "same-node"; wait: "settled" | "ruled" }>;
+  /**
+   * Where pipeline state and the event log are kept. Absent: one JSON file in
+   * the adapter's state directory, for one writer on one machine. `remote`:
+   * the URL of a ledger service (see `server/`), for writers that share an
+   * engagement; node claims are then switched on.
+   */
+  ledger?: { remote: string };
   budgets?: {
     /**
      * Node-wide cap. Checked AT DISPATCH: a step is not dispatched when the

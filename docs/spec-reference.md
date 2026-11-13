@@ -23,6 +23,7 @@ Relative paths resolve against the directory the spec file is in.
 | `scheduling` | no | See below |
 | `decisions` | no | See below |
 | `upstream` | no | See below |
+| `ledger` | no | See below |
 | `roles` | yes | See below |
 | `adapters` | no | A mapping of adapter id to its config. When present, every adapter a role names must appear here. |
 | `pipeline` | yes | See below |
@@ -129,6 +130,23 @@ finished nodes should stay finished.
 
 Keep the list short and stable. Rates and precedent are counted per class, so a class that
 changes meaning makes its history useless.
+
+## ledger
+
+| Key | Required | Rule |
+|---|---|---|
+| `remote` | yes | The `http` or `https` URL of a ledger service, for example `http://localhost:8090`. |
+
+Leave `ledger` out to keep pipeline state and the event log in one JSON file in the
+adapter's state directory. That is right for one controller on one machine.
+
+Set `remote` to keep them in a shared store through the service in `server/`. Two things
+change. Conditional writes are refused by the store, atomically, so writers in different
+processes or on different machines can share the engagement. And the controller claims a
+node on the ledger before it acts on it; see "More than one controller" in operations.
+
+The service and the store behind it carry a commercial licence beyond development. Read
+`server/README.md` before you depend on it.
 
 ## upstream
 

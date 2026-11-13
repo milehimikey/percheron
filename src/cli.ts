@@ -154,13 +154,7 @@ async function status(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
   const summary = await rt.controller.summary();
-  let nodes: NodePipelineState[] = [];
-  try {
-    const doc = JSON.parse(await readFile(rt.ledgerPath, "utf8")) as { nodes: Record<string, NodePipelineState> };
-    nodes = Object.values(doc.nodes);
-  } catch {
-    /* no ledger yet */
-  }
+  const nodes: NodePipelineState[] = (await rt.ledger.load()).nodes;
   const upstream = await rt.controller.upstreamStatus();
   if (args.includes("--json")) {
     process.stdout.write(JSON.stringify({ summary, nodes, ...(upstream.length ? { upstream } : {}) }, null, 2) + "\n");
