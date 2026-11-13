@@ -21,10 +21,20 @@
  *  - A READ-ONLY step (review, critique, judge) is a child of the slice
  *    thread. The CLI cannot create a child, so the slice agent is sent one
  *    relay instruction: call `delegate_task` with exactly this task, title and
- *    model, asynchronously, and reply with the child's id. T3 gives the child
- *    only its task, no parent history: a fresh context. The brief itself is a
- *    file the controller wrote; the task text only points at it. The
- *    controller then follows the child directly.
+ *    model, wait for it, settle the child, and reply with the child's id. T3
+ *    gives the child only its task, no parent history: a fresh context. The
+ *    brief itself is a file the controller wrote; the task text only points
+ *    at it. The controller then follows the child directly.
+ *
+ *    The relay WAITS (`mode: "wait"`) rather than firing and forgetting. An
+ *    async child's completion wakes the slice agent for an unprompted turn
+ *    of its own, full-access, in the worktree under review, that no step
+ *    owns; and the child stays unacknowledged in T3, shown as live work of
+ *    the slice. Waiting folds the result into the relay turn: T3 marks it
+ *    acknowledged, the agent settles the child, and no turn runs that the
+ *    controller did not send. The cost: the slice thread runs one turn at a
+ *    time, so parallel members' children run one after another, each one's
+ *    clock running from its dispatch.
  *
  * Delegation is relayed by an agent, so a faithful relay is a request; this
  * adapter makes it a guarantee by sweep. Before the child's result counts, it
@@ -127,6 +137,9 @@ interface SliceRecord {
 }
 
 /** What a read-only step's child must turn out to be. */
+/** How long a relay waits for its child when the step has no deadline. */
+const RELAY_WAIT_MS = 3_600_000;
+
 interface Delegation {
   task: string;
   title: string;
@@ -184,6 +197,8 @@ export interface ShownThread {
   status: string;
   latestRunId?: string | null;
   runCount?: number;
+  /** Set by T3 once the thread is settled (done, out of the active list). */
+  settled?: boolean;
   pendingRequestCount?: number;
   providerInstanceId?: string;
   model?: string;
@@ -251,6 +266,32 @@ export function delegationProblems(
     problems.push(`it runs ${t.providerInstanceId}/${t.model}, not ${expected.provider}/${expected.model}`);
   }
   return problems;
+}
+
+/**
+ * What the slice agent is asked to do for a read-only step: delegate it,
+ * unchanged, wait for it, settle it, and report the child. The wait is
+ * bounded by the step's deadline (an hour without one); past it the relay
+ * ends, the child runs on, and the controller follows the child itself.
+ */
+export function relayInstruction(d: Pick<Delegation, "task" | "title" | "provider" | "model">, step: string, timeoutMs?: number): string {
+  const args = {
+    task: d.task,
+    title: d.title,
+    role: "review",
+    mode: "wait",
+    timeoutMs: timeoutMs ?? RELAY_WAIT_MS,
+    isolation: "shared",
+    ...(d.provider && d.model ? { target: { providerInstanceId: d.provider, model: d.model } } : {}),
+  };
+  return [
+    `percheron: step "${step}" verifies this slice. Do not do it yourself, do not act on its result, and do not change any file.`,
+    "Call the delegate_task tool once, with exactly these arguments (the task text verbatim):",
+    JSON.stringify(args, null, 2),
+    'When it returns, call the t3_thread_organize tool with {"action": "settle", "threadId": "<the child\'s thread id>"}.',
+    "Then reply with only this JSON, filled in from what delegate_task returned:",
+    '{"childThreadId":"<childThreadId>"}',
+  ].join("\n");
 }
 
 /** The last JSON object in `text` carrying a string `childThreadId`. */
@@ -506,27 +547,8 @@ export class T3Adapter implements Adapter {
       ...(model ? { provider: model.provider, model: model.model } : {}),
     };
     await this.writeRecord(record);
-    await this.send(record, slice.threadId, this.relayInstruction(record.delegation, step ?? request.role));
+    await this.send(record, slice.threadId, relayInstruction(record.delegation, step ?? request.role, request.limits?.timeoutMs));
     return ref;
-  }
-
-  /** What the slice agent is asked to do for a read-only step: delegate it, unchanged, and report the child. */
-  private relayInstruction(d: Delegation, step: string): string {
-    const args = {
-      task: d.task,
-      title: d.title,
-      role: "review",
-      mode: "async",
-      isolation: "shared",
-      ...(d.provider && d.model ? { target: { providerInstanceId: d.provider, model: d.model } } : {}),
-    };
-    return [
-      `percheron: step "${step}" verifies this slice. Do not do it yourself, and do not change any file.`,
-      "Call the delegate_task tool once, with exactly these arguments (the task text verbatim):",
-      JSON.stringify(args, null, 2),
-      "Do not wait for the child. Reply with only this JSON, filled in from what delegate_task returned:",
-      '{"childThreadId":"<childThreadId>"}',
-    ].join("\n");
   }
 
   private async send(record: TaskRecord, threadId: string, message: string): Promise<void> {
@@ -547,8 +569,11 @@ export class T3Adapter implements Adapter {
     const latest = !runId || t.latestRunId === runId;
     const reply = [...doc.messages].reverse().find((m) => m.role === "assistant" && (!runId || m.runId === runId));
     if (latest) {
-      if ((t.pendingRequestCount ?? 0) > 0 || t.status === "waiting") return { state: "blocked" };
-      if (["preparing", "queued", "starting", "running"].includes(t.status)) return { state: "pending" };
+      // Blocked means a question or approval is open. A "waiting" thread with
+      // none open has been seen in passing between turns, so it is not taken
+      // for one; a thread that stays there is the controller's deadline to catch.
+      if ((t.pendingRequestCount ?? 0) > 0) return { state: "blocked" };
+      if (["preparing", "queued", "starting", "running", "waiting"].includes(t.status)) return { state: "pending" };
       if (t.status === "idle" && !(t.runCount ?? 0)) return { state: "pending" };
       return { state: "ended", status: t.status === "idle" ? "completed" : t.status, ...(reply ? { reply: reply.text } : {}) };
     }

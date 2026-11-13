@@ -318,9 +318,13 @@ project you already have for it). Each node is one thread in it, titled
   reopen) is a message to the same thread, so the implementer keeps its context.
 - **Verification as subagents.** A read-only step (a reviewer, a critic, a judge) is a
   subagent of the slice thread, the way T3 delegates: the slice agent is asked to
-  `delegate_task` exactly the task percheron wrote, on the role's model, and to report the
-  child. T3 gives the child its task and no history, so it starts fresh. Parallel members
-  are concurrent subagents.
+  `delegate_task` exactly the task percheron wrote, on the role's model, wait for it,
+  settle it, and report the child. T3 gives the child its task and no history, so it
+  starts fresh. Because the relay waits, T3 records the result as taken, the finished
+  child is settled rather than left showing as live work, and no unprompted turn wakes
+  the slice agent in the worktree under review when the child ends. The slice thread runs
+  one turn at a time, so a parallel group's subagents run one after another, each one's
+  deadline counted from its dispatch.
 - **The delegation is checked.** Before a child's result counts, percheron confirms from T3
   that it is a subagent of this slice thread, created after the step was dispatched, given
   the task word for word, on the role's provider and model, and that the brief file it
@@ -364,7 +368,7 @@ says so with `accept`:
   abandoned: the thread keeps running until it ends or you stop it in T3. A retry is a
   message to the slice thread, which T3 queues behind the running turn, so the two never
   work the worktree at once. Needs `accept: { deadline: sweep }`.
-- **A thread waiting for an answer is `blocked`**, with the thread's link as the transcript.
+- **A thread with a question or approval open is `blocked`**, with the thread's link as the transcript.
 
 Releasing a node removes its worktree. The slice thread and its subagents stay in the
 project.
