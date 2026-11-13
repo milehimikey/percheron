@@ -56,6 +56,24 @@ record survives the controller; a fresh adapter can recover a result from disk. 
 that died without a parseable result is reported as failed and indeterminate, never
 silently retried.
 
+### A sandbox provider
+
+The `sandbox` adapter does not know what a sandbox is. It talks to a `SandboxDriver`:
+
+| Method | What it must do |
+|---|---|
+| `ensure(name, {image})` | Make sure a sandbox with this name exists and is running. Calling it twice changes nothing. |
+| `exec(name, argv, {cwd, env, stdin, timeoutMs})` | Run a command in the sandbox and return exit code, stdout and stderr. `env` applies to this command only. |
+| `remove(name)` | Destroy the sandbox. |
+
+Cloning, starting the agent detached, reading its result, copying evidence out, killing it
+at the deadline and pushing the branch are all built from `exec`. A driver for a hosted
+provider is those three methods over the provider's API. `DockerDriver` is the reference.
+
+A driver should give each sandbox an init process, or collect its own orphans: the adapter
+kills an agent that passes its deadline, and a killed process nobody collects stays in the
+process table.
+
 ## Observer
 
 An observer turns an external fact into a gate verdict. It is the reason human gates cost

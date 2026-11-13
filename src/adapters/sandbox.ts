@@ -1,0 +1,346 @@
+/**
+ * SandboxAdapter: one sandbox per node. The repository is cloned inside it,
+ * the agent runs inside it, and check commands run inside it, so the files a
+ * check sees are the files the agent wrote. Nothing of the node lives on the
+ * controller's machine except the evidence copied out.
+ *
+ * What the sandbox is (a container here, a hosted microVM elsewhere) is the
+ * driver's business. A driver is three methods; everything else is built from
+ * `exec`, which is why adding a provider is small.
+ *
+ * Guarantees, and where each is enforced:
+ *  - Idempotent createTask: the task's record lives in the sandbox, keyed by
+ *    the hash of the idempotency key. Any controller that can reach the
+ *    sandbox finds it; none starts the task twice.
+ *  - Limits: the dollar and turn caps are the headless flags, checked by a
+ *    process inside the sandbox. The wall clock is checked from outside, by
+ *    this adapter, which kills the process at the deadline.
+ *  - Credentials: the token that can push is used only by this adapter's own
+ *    git commands. It is not in the agent's environment and not in the
+ *    repository's config. The agent commits; the adapter pushes.
+ *  - Confinement: the sandbox itself. The agent has no path to the
+ *    controller's machine.
+ */
+
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, isAbsolute, join } from "node:path";
+
+import type { Adapter, AdapterInfo, ExecResult, TaskRef, TaskRequest, TaskResult, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
+import type { Artifact, ArtifactKind, ExitKind } from "../contracts/core.js";
+import { agentPrompt, headlessArgs, parseHeadlessResult } from "./headless.js";
+
+export interface SandboxExecOptions {
+  cwd?: string;
+  /** Set for this one command only. */
+  env?: Record<string, string>;
+  stdin?: string;
+  timeoutMs?: number;
+}
+
+export interface SandboxDriver {
+  readonly id: string;
+  /** Make sure a sandbox with this name exists and is running. Idempotent. */
+  ensure(name: string, opts: { image: string }): Promise<void>;
+  exec(name: string, argv: string[], opts?: SandboxExecOptions): Promise<ExecResult>;
+  /** Destroy the sandbox and everything in it. */
+  remove(name: string): Promise<void>;
+  /** End commands this process is waiting on. Sandboxes and the agents in them are left alone. */
+  shutdown?(): Promise<void>;
+}
+
+export interface SandboxAdapterConfig {
+  driver: SandboxDriver;
+  /** The image a sandbox starts from: git, the agent CLI, and the project's toolchain. */
+  image: string;
+  /** Clone URL, as seen from inside a sandbox. */
+  repo: string;
+  /** Sandbox names are `<namePrefix>-<nodeKey>`. Use the engagement name. */
+  namePrefix: string;
+  /** Where evidence copied out of sandboxes is kept, on the controller's machine. */
+  stateDir: string;
+  /** A token that can clone and push the repository. Used by the adapter's git commands only. */
+  gitToken?: string;
+  /** The agent CLI inside the sandbox. Default `["claude"]`. */
+  agentCommand?: string[];
+  /** Given to the agent process and nothing else: its model credential. */
+  agentEnv?: Record<string, string>;
+  /** Given to check commands and nothing else. */
+  execEnv?: Record<string, string>;
+  defaultModel?: string;
+  readOnlyTools?: string[];
+  writeTools?: string[];
+  maxConcurrentTasks?: number;
+  /** Leave a node's sandbox running after the node is done. Default false: it is destroyed. */
+  keepWhenDone?: boolean;
+}
+
+/** Fixed places inside every sandbox. */
+const WORK = "/workspace/repo";
+const HOME = "/percheron";
+
+interface TaskRecord {
+  id: string;
+  idempotencyKey: string;
+  nodeKey: string;
+  role: string;
+  readOnly: boolean;
+  produces: ArtifactKind[];
+  /** In the sandbox. */
+  artifactsDir: string;
+  startedAt: string;
+  limits?: TaskRequest["limits"];
+  deadlineAt?: string;
+  killedFor?: "timeout";
+  result?: TaskResult;
+}
+
+const sha = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+const slug = (s: string): string => s.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-");
+
+/** Answers git's credential prompt from an environment variable, so the token is never written anywhere. */
+const CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$PERCHERON_GIT_TOKEN"; }; f';
+
+export class SandboxAdapter implements Adapter {
+  constructor(private readonly cfg: SandboxAdapterConfig) {}
+
+  info(): AdapterInfo {
+    return {
+      id: "sandbox",
+      version: "0.1.0",
+      observation: ["poll"],
+      workspaceKinds: ["container"],
+      maxConcurrentTasks: this.cfg.maxConcurrentTasks ?? 4,
+      releaseWhenDone: !this.cfg.keepWhenDone,
+    };
+  }
+
+  private name(nodeKey: string): string {
+    return slug(`${this.cfg.namePrefix}-${nodeKey}`);
+  }
+
+  private async sh(nodeKey: string, script: string, opts: SandboxExecOptions = {}): Promise<ExecResult> {
+    return this.cfg.driver.exec(this.name(nodeKey), ["sh", "-c", script], opts);
+  }
+
+  /** A git command that may talk to the remote. The token rides in this command's environment only. */
+  private async git(nodeKey: string, args: string[], cwd?: string): Promise<ExecResult> {
+    const token = this.cfg.gitToken;
+    return this.cfg.driver.exec(
+      this.name(nodeKey),
+      ["git", ...(token ? ["-c", "credential.helper=", "-c", `credential.helper=${CREDENTIAL_HELPER}`] : []), ...args],
+      { ...(cwd ? { cwd } : {}), ...(token ? { env: { PERCHERON_GIT_TOKEN: token } } : {}), timeoutMs: 300_000 },
+    );
+  }
+
+  async provisionWorkspace(nodeKey: string, opts?: { branch?: string; base?: string }): Promise<WorkspaceRef> {
+    await this.cfg.driver.ensure(this.name(nodeKey), { image: this.cfg.image });
+    const ws: WorkspaceRef = { id: nodeKey, kind: "container", location: WORK };
+    if ((await this.sh(nodeKey, `test -d ${WORK}/.git`)).exitCode === 0) return ws;
+
+    await this.sh(nodeKey, `mkdir -p ${HOME}/tasks ${HOME}/briefs ${HOME}/evidence /workspace`);
+    const cloned = await this.git(nodeKey, ["clone", "--quiet", this.cfg.repo, WORK]);
+    if (cloned.exitCode !== 0) throw new Error(`sandbox: could not clone ${this.cfg.repo} for ${nodeKey}: ${cloned.stderr.trim().slice(0, 400)}`);
+    const branch = opts?.branch ?? `impl/${nodeKey}`;
+    const base = opts?.base ?? "main";
+    // A branch someone already pushed for this node is continued; otherwise it is cut from the base.
+    const remoteBase = base.startsWith("origin/") ? base : `origin/${base}`;
+    const cut = await this.sh(
+      nodeKey,
+      `git config user.name percheron && git config user.email percheron@localhost && ` +
+        `if git rev-parse -q --verify "origin/$B" >/dev/null; then git checkout -q -b "$B" "origin/$B"; ` +
+        `elif git rev-parse -q --verify "$R" >/dev/null; then git checkout -q -b "$B" "$R"; else git checkout -q -b "$B" "$BASE"; fi`,
+      { cwd: WORK, env: { B: branch, R: remoteBase, BASE: base } },
+    );
+    if (cut.exitCode !== 0) throw new Error(`sandbox: could not create branch ${branch} from ${base} for ${nodeKey}: ${cut.stderr.trim().slice(0, 400)}`);
+    return ws;
+  }
+
+  async releaseWorkspace(ws: WorkspaceRef): Promise<void> {
+    await this.cfg.driver.remove(this.name(ws.id));
+  }
+
+  /** A task id names its node, so any controller can find the sandbox from the id alone. */
+  private taskId(request: TaskRequest): string {
+    return `${request.context.key}:${sha(request.idempotencyKey).slice(0, 16)}`;
+  }
+
+  private parts(taskId: string): { nodeKey: string; dir: string } {
+    const at = taskId.lastIndexOf(":");
+    if (at < 0) throw new Error(`sandbox: malformed task id ${taskId}`);
+    return { nodeKey: taskId.slice(0, at), dir: `${HOME}/tasks/${taskId.slice(at + 1)}` };
+  }
+
+  private async readRecord(taskId: string): Promise<TaskRecord | null> {
+    const { nodeKey, dir } = this.parts(taskId);
+    const res = await this.sh(nodeKey, `cat ${dir}/record.json 2>/dev/null`);
+    if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+    try {
+      return JSON.parse(res.stdout) as TaskRecord;
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeRecord(record: TaskRecord): Promise<void> {
+    const { nodeKey, dir } = this.parts(record.id);
+    const res = await this.sh(nodeKey, `mkdir -p ${dir} && cat > ${dir}/record.json.tmp && mv ${dir}/record.json.tmp ${dir}/record.json`, { stdin: JSON.stringify(record, null, 2) });
+    if (res.exitCode !== 0) throw new Error(`sandbox: could not write the record of task ${record.id}: ${res.stderr.trim()}`);
+  }
+
+  /**
+   * A file the controller points the agent at by an absolute path on the
+   * controller's machine (a role contract, a goal-spec, decisions in force)
+   * is copied into the sandbox and the path rewritten. A relative path is a
+   * file in the repository and is left as it is.
+   */
+  private async carry(nodeKey: string, ref: string): Promise<string> {
+    if (!isAbsolute(ref)) return ref;
+    let content: Buffer;
+    try {
+      content = await readFile(ref);
+    } catch {
+      return ref; // not on this machine: perhaps already a path inside the sandbox
+    }
+    const dest = `${HOME}/briefs/${sha(content).slice(0, 8)}-${basename(ref).replace(/[^\w.-]/g, "_")}`;
+    const res = await this.sh(nodeKey, `mkdir -p ${HOME}/briefs && cat > ${dest}`, { stdin: content.toString("utf8") });
+    if (res.exitCode !== 0) throw new Error(`sandbox: could not copy ${ref} into the sandbox of ${nodeKey}: ${res.stderr.trim()}`);
+    return dest;
+  }
+
+  async createTask(request: TaskRequest): Promise<TaskRef> {
+    const id = this.taskId(request);
+    const ref: TaskRef = { adapterId: "sandbox", id };
+    if (await this.readRecord(id)) return ref;
+
+    const nodeKey = request.context.key;
+    const { dir } = this.parts(id);
+    const artifactsDir = `${HOME}/evidence/${slug(request.role)}-${sha(request.idempotencyKey).slice(0, 8)}`;
+    const carried: TaskRequest = {
+      ...request,
+      contractRef: await this.carry(nodeKey, request.contractRef),
+      context: { ...request.context, briefRefs: await Promise.all(request.context.briefRefs.map((r) => this.carry(nodeKey, r))) },
+    };
+    const tools = request.readOnly ? (this.cfg.readOnlyTools ?? ["Read", "Grep", "Glob"]) : (this.cfg.writeTools ?? ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
+    const model = request.model ?? this.cfg.defaultModel;
+    const args = headlessArgs(carried, { prompt: agentPrompt(carried, artifactsDir), tools, artifactsDir, ...(model ? { model } : {}) });
+
+    const startedAt = new Date();
+    const record: TaskRecord = {
+      id,
+      idempotencyKey: request.idempotencyKey,
+      nodeKey,
+      role: request.role,
+      readOnly: !!request.readOnly,
+      produces: request.produces,
+      artifactsDir,
+      startedAt: startedAt.toISOString(),
+      ...(request.limits ? { limits: request.limits } : {}),
+      ...(request.limits?.timeoutMs !== undefined ? { deadlineAt: new Date(startedAt.getTime() + request.limits.timeoutMs).toISOString() } : {}),
+    };
+    // The record goes first: a controller that dies after this line and before the launch finds
+    // a task with no process and reports it failed, which is true, instead of launching it twice.
+    await this.writeRecord(record);
+    const launch = await this.cfg.driver.exec(
+      this.name(nodeKey),
+      ["sh", "-c", `mkdir -p "$A" && cd ${WORK} && (setsid nohup "$@" > "$D/stdout.json" 2> "$D/stderr.log" < /dev/null & echo $! > "$D/pid")`, "agent", ...(this.cfg.agentCommand ?? ["claude"]), ...args],
+      { env: { ...(this.cfg.agentEnv ?? {}), A: artifactsDir, D: dir } },
+    );
+    if (launch.exitCode !== 0) throw new Error(`sandbox: could not start the agent for ${nodeKey}: ${launch.stderr.trim().slice(0, 400)}`);
+    return ref;
+  }
+
+  async status(ref: TaskRef): Promise<TaskStatus> {
+    const record = await this.readRecord(ref.id);
+    if (!record) throw new Error(`sandbox: unknown task ${ref.id}`);
+    if (record.result) return { state: "exited", result: record.result };
+    const { nodeKey, dir } = this.parts(ref.id);
+    // Alive means a process that is not a zombie: a killed agent whose parent never collects it still answers `kill -0`.
+    const running = (await this.sh(nodeKey, `p="$(cat ${dir}/pid 2>/dev/null)"; [ -n "$p" ] && [ -r "/proc/$p/stat" ] && ! grep -Eq '^[0-9]+ \\(.*\\) Z' "/proc/$p/stat"`)).exitCode === 0;
+
+    // The wall clock is enforced from here, outside the sandbox.
+    if (running && record.deadlineAt && !record.killedFor && Date.now() > Date.parse(record.deadlineAt)) {
+      await this.kill(nodeKey, dir);
+      record.killedFor = "timeout";
+      await this.writeRecord(record);
+      return { state: "running" };
+    }
+
+    const raw = (await this.sh(nodeKey, `cat ${dir}/stdout.json 2>/dev/null`)).stdout;
+    const parsed = parseHeadlessResult(raw, record.limits);
+    if (!parsed && running) return { state: "running" };
+
+    const local = join(this.cfg.stateDir, "evidence", nodeKey, basename(record.artifactsDir));
+    await mkdir(local, { recursive: true });
+    const transcriptRef = join(local, "stdout.json");
+    await writeFile(transcriptRef, raw);
+    let result: TaskResult;
+    if (!parsed) {
+      // No process and no readable result: indeterminate, said plainly, or a deadline kill, which is a named limit.
+      result = {
+        exit: "failed",
+        artifacts: [],
+        spend: {},
+        transcriptRef,
+        ...(record.killedFor === "timeout" ? { violations: [`timeout: killed after exceeding ${record.limits?.timeoutMs}ms`] } : {}),
+      };
+    } else {
+      const artifacts: Artifact[] = [];
+      for (const kind of record.produces) {
+        const got = await this.sh(nodeKey, `cat "${record.artifactsDir}/${kind}.md"`);
+        if (got.exitCode !== 0) continue; // missing: the controller compares against `produces` and refuses
+        const file = join(local, `${kind}.md`);
+        await writeFile(file, got.stdout);
+        artifacts.push({ kind, ref: file, sha256: sha(got.stdout) });
+      }
+      result = { exit: parsed.exit, artifacts, spend: parsed.spend, transcriptRef, ...(parsed.violations?.length ? { violations: parsed.violations } : {}) };
+    }
+
+    // Delivery is the adapter's: what the agent committed is pushed with a credential the agent never held.
+    const violations = [...(result.violations ?? [])];
+    if (!record.readOnly) {
+      const pushed = await this.git(nodeKey, ["push", "--quiet", "origin", "HEAD"], WORK);
+      if (pushed.exitCode !== 0) violations.push(`push-failed: the node's branch could not be pushed: ${pushed.stderr.trim().slice(0, 300)}`);
+    }
+    const final: TaskResult = { ...result, ...(violations.length ? { exit: "failed" as ExitKind, violations } : {}) };
+    record.result = final;
+    await this.writeRecord(record);
+    return { state: "exited", result: final };
+  }
+
+  async cancel(ref: TaskRef): Promise<void> {
+    const { nodeKey, dir } = this.parts(ref.id);
+    await this.kill(nodeKey, dir);
+  }
+
+  /**
+   * End the agent and everything it started. It was launched as the leader of
+   * its own session, so the whole group goes: a shell that is waiting on a
+   * child does not act on a signal until the child returns.
+   */
+  private async kill(nodeKey: string, dir: string): Promise<void> {
+    await this.sh(nodeKey, `p="$(cat ${dir}/pid 2>/dev/null)"; [ -n "$p" ] || exit 0; kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; sleep 1; kill -KILL -- "-$p" 2>/dev/null; true`);
+  }
+
+  async exec(ws: WorkspaceRef, command: string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
+    if (!command[0]) throw new Error("sandbox: exec needs a command");
+    return this.cfg.driver.exec(this.name(ws.id), command, {
+      cwd: ws.location,
+      ...(this.cfg.execEnv ? { env: this.cfg.execEnv } : {}),
+      ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
+  }
+
+  /** Controller artefacts are kept on the controller's machine; `carry` takes one into a sandbox when a task is pointed at it. */
+  async recordEvidence(nodeKey: string, name: string, content: string): Promise<string> {
+    const dir = join(this.cfg.stateDir, "evidence", nodeKey, "checks");
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, name.replace(/[^\w.-]/g, "_"));
+    await writeFile(file, content);
+    return file;
+  }
+
+  async shutdown(): Promise<void> {
+    await this.cfg.driver.shutdown?.();
+  }
+}

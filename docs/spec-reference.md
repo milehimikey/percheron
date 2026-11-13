@@ -192,7 +192,9 @@ A mapping of role name to binding. Every role an agent step names must be declar
 
 ## adapters
 
-A mapping of adapter id to its config. The only adapter is `local-subagent`:
+A mapping of adapter id to its config. Two adapters ship.
+
+`local-subagent` runs each node in a git worktree on this machine:
 
 | Key | Rule |
 |---|---|
@@ -204,6 +206,40 @@ A mapping of adapter id to its config. The only adapter is `local-subagent`:
 | `confine` | Boolean. Workspace confinement on or off. Default on. |
 | `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. |
 | `writeTools` | Tool list for writing tasks. Default `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. |
+
+`sandbox` gives each node its own sandbox. The repository is cloned inside it, the agent
+runs inside it, and check commands run inside it:
+
+| Key | Rule |
+|---|---|
+| `driver` | What a sandbox is. Only `docker` exists: a container on this machine. Default `docker`. |
+| `image` | Required. The image a sandbox starts from. It needs git, a shell, the agent CLI and your project's toolchain. `examples/sandbox/Dockerfile` is a base. |
+| `repo` | Required. The clone URL as seen from inside a sandbox. |
+| `gitTokenEnv` | The name of an environment variable holding a token that can clone and push `repo`. Used only by the adapter's own git commands. |
+| `agentEnv` | A list of environment variable names passed to the agent process and nothing else. This is where the agent's model credential goes. |
+| `execEnv` | A list of environment variable names passed to check commands and nothing else. |
+| `agentCommand` | The agent CLI inside the sandbox, as a list. Default `[claude]`. |
+| `mounts` | Docker only. A list of `host:container[:ro]` bind mounts. A relative host path is relative to the spec. |
+| `runArgs` | Docker only. Extra arguments for `docker run`, such as `["--memory", "4g"]`. |
+| `keepWhenDone` | Boolean. Leave a node's sandbox running after the node is done. Default false: it is destroyed. An escalated node always keeps its sandbox. |
+| `repoRoot` | The local checkout where merges are observed. Default: the repository containing the spec. No work happens there. |
+| `stateDir` | Where evidence copied out of sandboxes is kept. Default `<repoRoot>/.percheron`. |
+| `defaultModel`, `maxConcurrentTasks`, `readOnlyTools`, `writeTools` | As for `local-subagent`. |
+
+No secret is written in a spec. The three `...Env` keys name variables of the process
+running the controller; `percheron run` refuses to start if one is not set.
+
+Three things work differently from the local adapter:
+
+- **The agent commits and the adapter pushes.** After a writing task ends, the adapter
+  pushes the node's branch with the token. The token is never in the agent's environment
+  or in the repository's config.
+- **The wall clock is enforced from outside.** The dollar and turn caps are flags on the
+  agent CLI, checked by a process inside the sandbox. The timeout is checked by the adapter,
+  which kills the agent and everything it started.
+- **Files named by a path on this machine are carried in.** A role contract, a goal-spec or
+  the decisions in force are copied into the sandbox when a task is started. Paths relative
+  to the repository are left alone.
 
 ## pipeline
 

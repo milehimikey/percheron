@@ -17,6 +17,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { LocalSubagentAdapter } from "./adapters/local-subagent.js";
 import type { LocalSubagentConfig } from "./adapters/local-subagent.js";
+import { SandboxAdapter } from "./adapters/sandbox.js";
+import { DockerDriver } from "./adapters/sandbox-docker.js";
 import type { Adapter } from "./contracts/adapter.js";
 import type { AcceptanceObserver, UpstreamSource } from "./contracts/ledger.js";
 import type { Provider } from "./contracts/provider.js";
@@ -114,6 +116,69 @@ async function upstreamSource(entry: NonNullable<EngagementSpec["upstream"]>[num
   };
 }
 
+const SANDBOX_KEYS = [
+  "driver", "image", "repo", "repoRoot", "stateDir", "gitTokenEnv", "agentCommand", "agentEnv", "execEnv", "mounts", "runArgs",
+  "defaultModel", "readOnlyTools", "writeTools", "maxConcurrentTasks", "keepWhenDone",
+] as const;
+
+/**
+ * The sandbox adapter from its spec block. Secrets are never written in a
+ * spec: `gitTokenEnv`, `agentEnv` and `execEnv` name environment variables of
+ * the process running the controller, and the values are read from there.
+ */
+function sandboxAdapter(cfg: Record<string, unknown>, spec: EngagementSpec, specDir: string): { adapter: Adapter; repoRoot: string; stateDir: string } {
+  for (const k of Object.keys(cfg)) {
+    if (!(SANDBOX_KEYS as readonly string[]).includes(k)) throw new Error(`run: adapters.sandbox.${k} is not a sandbox option (known: ${SANDBOX_KEYS.join(", ")})`);
+  }
+  const str = (k: string): string | undefined => (typeof cfg[k] === "string" ? (cfg[k] as string) : undefined);
+  const list = (k: string): string[] | undefined => (Array.isArray(cfg[k]) && (cfg[k] as unknown[]).every((x) => typeof x === "string") ? (cfg[k] as string[]) : undefined);
+  const rel = (p: string | undefined) => (p === undefined ? undefined : isAbsolute(p) ? p : resolve(specDir, p));
+  const driver = str("driver") ?? "docker";
+  if (driver !== "docker") throw new Error(`run: adapters.sandbox.driver "${driver}" is not registered (known: docker)`);
+  const image = str("image");
+  const repo = str("repo");
+  if (!image || !repo) throw new Error("run: adapters.sandbox needs `image` (what a sandbox starts from) and `repo` (the clone URL as a sandbox sees it)");
+  // The local checkout is only where merges are observed; the work happens in the sandboxes.
+  const repoRoot = rel(str("repoRoot")) ?? gitToplevel(specDir);
+  const stateDir = rel(str("stateDir")) ?? join(repoRoot, ".percheron");
+  const fromEnv = (k: string): Record<string, string> | undefined => {
+    const names = list(k);
+    if (!names) return undefined;
+    const out: Record<string, string> = {};
+    for (const name of names) {
+      const value = process.env[name];
+      if (value === undefined) throw new Error(`run: adapters.sandbox.${k} names ${name}, which is not set in this environment`);
+      out[name] = value;
+    }
+    return out;
+  };
+  const tokenName = str("gitTokenEnv");
+  if (tokenName && process.env[tokenName] === undefined) throw new Error(`run: adapters.sandbox.gitTokenEnv names ${tokenName}, which is not set in this environment`);
+  const agentEnv = fromEnv("agentEnv");
+  const execEnv = fromEnv("execEnv");
+  const mounts = list("mounts")?.map((m) => {
+    const [host, ...rest] = m.split(":");
+    return [rel(host) ?? host, ...rest].join(":");
+  });
+  const adapter = new SandboxAdapter({
+    driver: new DockerDriver({ ...(mounts ? { mounts } : {}), ...(list("runArgs") ? { runArgs: list("runArgs")! } : {}) }),
+    image,
+    repo,
+    namePrefix: `percheron-${spec.name}`,
+    stateDir,
+    ...(tokenName ? { gitToken: process.env[tokenName]! } : {}),
+    ...(list("agentCommand") ? { agentCommand: list("agentCommand")! } : {}),
+    ...(agentEnv ? { agentEnv } : {}),
+    ...(execEnv ? { execEnv } : {}),
+    ...(str("defaultModel") ? { defaultModel: str("defaultModel")! } : {}),
+    ...(list("readOnlyTools") ? { readOnlyTools: list("readOnlyTools")! } : {}),
+    ...(list("writeTools") ? { writeTools: list("writeTools")! } : {}),
+    ...(typeof cfg["maxConcurrentTasks"] === "number" ? { maxConcurrentTasks: cfg["maxConcurrentTasks"] } : {}),
+    ...(cfg["keepWhenDone"] === true ? { keepWhenDone: true } : {}),
+  });
+  return { adapter, repoRoot, stateDir };
+}
+
 export async function buildRuntime(
   specFile: string,
   opts: { log?: (line: string) => void } = {},
@@ -135,7 +200,14 @@ export async function buildRuntime(
   let stateDir: string | undefined;
   for (const id of new Set(Object.values(spec.roles).map((r) => r.adapter))) {
     const cfg = (spec.adapters?.[id] ?? {}) as Record<string, unknown>;
-    if (id !== "local-subagent") throw new Error(`run: no adapter registered for "${id}" (known: local-subagent)`);
+    if (id === "sandbox") {
+      const built = sandboxAdapter(cfg, spec, specDir);
+      adapters[id] = built.adapter;
+      repoRoot = built.repoRoot;
+      stateDir = built.stateDir;
+      continue;
+    }
+    if (id !== "local-subagent") throw new Error(`run: no adapter registered for "${id}" (known: local-subagent, sandbox)`);
     for (const k of Object.keys(cfg)) {
       if (!(LOCAL_ADAPTER_KEYS as readonly string[]).includes(k)) {
         throw new Error(`run: adapters.${id}.${k} is not a local-subagent option (known: ${LOCAL_ADAPTER_KEYS.join(", ")})`);

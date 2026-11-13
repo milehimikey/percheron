@@ -37,6 +37,13 @@ export interface AdapterInfo {
   workspaceKinds: Array<"worktree" | "branch" | "vm" | "container">;
   /** Honest ceilings (sessions, fires/hr). Undeclared = controller assumes 1. */
   maxConcurrentTasks?: number;
+  /**
+   * A workspace costs something while it exists (a hosted sandbox, a VM): the
+   * controller releases it when its node is done. The node's work is already
+   * on its branch and its evidence in the archive. A node that escalated
+   * keeps its workspace, for whoever looks into it.
+   */
+  releaseWhenDone?: boolean;
 }
 
 /**

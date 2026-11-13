@@ -621,6 +621,18 @@ export class Controller {
     return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "" })).satisfied;
   }
 
+  /** A done node's workspace is given back where keeping it costs something. Best effort: a failure is logged, never the node's. */
+  private async releaseWorkspaces(node: WorkNode): Promise<void> {
+    for (const adapter of new Set(Object.values(this.deps.adapters))) {
+      if (!adapter.info().releaseWhenDone) continue;
+      const kind = adapter.info().workspaceKinds[0] ?? "container";
+      await adapter
+        .releaseWorkspace({ id: node.key, kind, location: "" })
+        .then(() => this.log(`${node.key}: workspace released`))
+        .catch((err: unknown) => this.log(`${node.key}: could not release the workspace: ${(err as Error).message}`));
+    }
+  }
+
   private async readUpstream(): Promise<void> {
     this.upstream = [];
     for (const source of this.deps.upstream ?? []) this.upstream.push(foldUpstream(source, await source.load()));
@@ -1709,6 +1721,7 @@ export class Controller {
       state.terminal = "done";
       state.stepId = null;
       this.log(`${node.key}: DONE`);
+      await this.releaseWorkspaces(node);
       return;
     }
     if (target === "escalate") {
