@@ -30,9 +30,56 @@ import type { InputManifest } from "./decision.js";
 import type { Ref } from "./core.js";
 import type { NodeContext } from "./provider.js";
 
+/**
+ * How an adapter keeps one guarantee:
+ *  - "harness": the executor PREVENTS the breach (a denied tool, a budget
+ *    flag the agent process stops at, a kill at the deadline);
+ *  - "sweep":   the breach is DETECTED after the fact, undone where it can be,
+ *    and reported as a named violation, so the task exits `failed`;
+ *  - "none":    nothing enforces it.
+ */
+export type Enforcement = "harness" | "sweep" | "none";
+
+/** Strongest first: a declared level satisfies any level at or after it. */
+export const ENFORCEMENT_ORDER: readonly Enforcement[] = ["harness", "sweep", "none"];
+
+/**
+ * What an adapter actually guarantees, declared once and checked before
+ * anything is dispatched. A spec that depends on a guarantee the adapter
+ * keeps only by sweep must accept that explicitly; one it does not keep at
+ * all is refused. An adapter declares what it DOES, never what it would like
+ * to: a declaration stronger than the implementation is a lie the controller
+ * cannot catch.
+ */
+export interface AdapterGuarantees {
+  /** `TaskRequest.readOnly`: the task cannot change its workspace. */
+  readOnly: Enforcement;
+  /** `limits.usd`. "sweep" means spend is REPORTED and checked at collect. */
+  budgetUsd: Enforcement;
+  /** `limits.maxTurns`. */
+  maxTurns: Enforcement;
+  /**
+   * `limits.timeoutMs`. "harness" means the adapter stops the task at the
+   * deadline. Below that the controller supplies the sweep itself: an
+   * overdue task is routed `failed` with a `timeout` violation and whatever
+   * it produces later is ignored. So the effective level is never "none".
+   */
+  deadline: Enforcement;
+  /** `cancel()` really stops the task. False: the controller abandons it instead and says so. */
+  cancel: boolean;
+  /** Writes outside the task's workspace (the main checkout) are prevented or swept. */
+  workspaceConfinement: Enforcement;
+}
+
+/** The guarantees a spec can depend on, and so can accept at a weaker level. */
+export const ACCEPTABLE_GUARANTEES = ["readOnly", "budgetUsd", "maxTurns", "deadline"] as const;
+export type AcceptableGuarantee = (typeof ACCEPTABLE_GUARANTEES)[number];
+
 export interface AdapterInfo {
   id: string; // "local-subagent" | "claude-cloud" | ...
   version: string;
+  /** Declared enforcement of every guarantee the contract names. Required: silence is not a declaration. */
+  guarantees: AdapterGuarantees;
   /** How completion is learned. Controllers prefer "events", fall back to "poll". */
   observation: Array<"events" | "poll">;
   workspaceKinds: Array<"worktree" | "branch" | "vm" | "container">;
@@ -102,7 +149,9 @@ export interface TaskRequest {
   inputs?: InputManifest;
   workspace: WorkspaceRef;
   /** Reviewer/critic run read-only; adapters must enforce it (a guarantee,
-   * not a request — the harness denies writes, the prompt doesn't ask). */
+   * not a request — the harness denies writes, the prompt doesn't ask), at
+   * the level `AdapterInfo.guarantees.readOnly` declares. A "sweep" adapter
+   * restores the workspace and reports `read-only-write`. */
   readOnly?: boolean;
   /**
    * Blindness (L4) is enforced by WITHHOLDING: the controller simply never
@@ -119,7 +168,9 @@ export interface TaskRequest {
    * node budget, spec per-task caps) and enforced by the adapter as
    * guarantees (headless `--max-budget-usd`, `--max-turns`, a kill at the
    * deadline). A task that hits one exits `failed` with the limit named in
-   * `TaskResult.violations` — never a silent overrun judged after the fact.
+   * `TaskResult.violations`. Each limit is enforced at the level the
+   * adapter's `guarantees` declare; the controller refuses a spec whose
+   * limits an adapter cannot keep unless the role accepts it explicitly.
    */
   limits?: BudgetSpend & { timeoutMs?: number; maxTurns?: number };
 }
@@ -198,6 +249,11 @@ export interface Adapter {
   /** Push observation, where the harness supports it (webhooks, hooks). */
   events?(ref: TaskRef): AsyncIterable<TaskEvent>;
 
+  /**
+   * Stop a task. An adapter whose `guarantees.cancel` is false may make this
+   * a no-op; the controller never calls it expecting an effect then, and
+   * marks the task abandoned instead.
+   */
   cancel(ref: TaskRef): Promise<void>;
 
   /**

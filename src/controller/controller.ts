@@ -28,7 +28,9 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import type { Adapter, ExecResult, TaskRequest, TaskRef, WorkspaceRef } from "../contracts/adapter.js";
+import type { Adapter, ExecResult, TaskRequest, TaskRef, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
+import type { AbandonReason } from "../contracts/ledger.js";
+import { checkGuarantees } from "./guarantees.js";
 import type { Artifact, ExitKind, Ref } from "../contracts/core.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, RulingOutcome } from "../contracts/decision.js";
 import {
@@ -430,6 +432,19 @@ export class Controller {
         }
       }
     }
+    // Guarantees, against the adapters as built: the authoritative check (the
+    // loader's ran on static declarations). Refused here means nothing was
+    // dispatched. A role whose adapter is not registered fails at its first
+    // dispatch, as before.
+    const issues = checkGuarantees(spec, (id) => deps.adapters[id]?.info().guarantees ?? null);
+    for (const w of issues.filter((i) => i.severity === "warning")) this.log(`guarantee warning ${w.path}: ${w.message}`);
+    const errors = issues.filter((i) => i.severity === "error");
+    if (errors.length) {
+      throw new Error(
+        `spec: refused before any dispatch, ${errors.length} guarantee(s) the bound adapters do not keep:\n` +
+          errors.map((e) => `  ${e.path}: ${e.message}\n    fix: ${e.fix}`).join("\n"),
+      );
+    }
   }
 
   /** All member steps of the group containing stepId (sorted by declaration order). */
@@ -482,7 +497,16 @@ export class Controller {
 
     for (const node of this.graph.nodes) {
       let state = states.get(node.key) ?? this.freshState(node.key);
-      if (state.terminal) continue;
+      if (state.terminal) {
+        // Shared engagements: an abandoned task on a finished node is left to
+        // whichever single controller next owns it; its result is ignored either way.
+        if (state.abandoned?.length && !this.deps.claims && (await this.collectAbandoned(state))) {
+          await this.deps.ledger.setNodeState(state);
+          states.set(node.key, state);
+          progressed = true;
+        }
+        continue;
+      }
       if (this.deps.claims) {
         // Claim only a node there is something to do on: a gate that would clear, a node that would start, a step in progress.
         if (state.parked && !(await this.gateReady(node, state))) continue;
@@ -502,6 +526,7 @@ export class Controller {
         if (this.activeNodes(states) >= (this.spec.scheduling?.maxConcurrent ?? 4)) continue;
         delete state.waiting;
       }
+      if (state.abandoned?.length) await this.collectAbandoned(state);
       await this.advance(node, state, states);
       if (JSON.stringify(state) !== before) {
         await this.deps.ledger.setNodeState(state);
@@ -1186,16 +1211,108 @@ export class Controller {
     this.log(`${ruleId}: retired: ${reason.trim()}`);
   }
 
-  /** Best effort: stop whatever a node has running before it is sent back. */
+  /**
+   * Stop whatever a node has running before it is sent back. Where the
+   * adapter cannot stop a task (`guarantees.cancel` false) or the cancel
+   * fails, the controller does not pretend: it says so, and marks the task
+   * abandoned, so its eventual result is collected and ignored.
+   */
   private async cancelLive(state: NodePipelineState): Promise<void> {
-    const refs: TaskRef[] = [
-      ...(state.activeTask ? [state.activeTask] : []),
-      ...Object.values(state.groupTasks ?? {}).filter((g) => !g.exit).map((g) => g.ref),
+    const live: Array<{ ref: TaskRef; stepId: string }> = [
+      ...(state.activeTask ? [{ ref: state.activeTask, stepId: state.stepId ?? "?" }] : []),
+      ...Object.entries(state.groupTasks ?? {}).filter(([, g]) => !g.exit).map(([stepId, g]) => ({ ref: g.ref, stepId })),
     ];
-    for (const ref of refs) {
-      const adapter = Object.values(this.deps.adapters).find((a) => a.info().id === ref.adapterId) ?? this.anyAdapter();
-      await adapter.cancel(ref).catch((err: unknown) => this.log(`${state.nodeKey}: could not cancel task ${ref.id}: ${(err as Error).message}`));
+    for (const { ref, stepId } of live) await this.stopOrAbandon(state, stepId, ref, "not-cancellable");
+  }
+
+  private adapterFor(ref: TaskRef): Adapter {
+    return Object.values(this.deps.adapters).find((a) => a.info().id === ref.adapterId) ?? this.anyAdapter();
+  }
+
+  /** Cancel a task where the adapter can; otherwise (or on a failed cancel) abandon it, said plainly. */
+  private async stopOrAbandon(state: NodePipelineState, stepId: string, ref: TaskRef, reason: AbandonReason): Promise<void> {
+    if (state.taskDeadlines) {
+      delete state.taskDeadlines[ref.id];
+      if (!Object.keys(state.taskDeadlines).length) delete state.taskDeadlines;
     }
+    const adapter = this.adapterFor(ref);
+    const info = adapter.info();
+    let detail: string;
+    if (info.guarantees.cancel) {
+      try {
+        await adapter.cancel(ref);
+        return;
+      } catch (err) {
+        detail = `cancel failed (${(err as Error).message})`;
+      }
+    } else {
+      detail = `${info.id} cannot stop a task`;
+    }
+    detail += "; it may still be running and writing in the node's workspace. Its result will be collected and ignored";
+    this.log(`${state.nodeKey}: could not stop task ${ref.id} (${stepId}): ${detail}`);
+    (state.abandoned ??= []).push({ ref, stepId, reason, since: new Date().toISOString() });
+    await this.deps.ledger.append({ kind: "abandoned", nodeKey: state.nodeKey, stepId, task: ref, reason, detail });
+  }
+
+  /** Poll abandoned tasks; record each that has exited, route none. True when any was collected. */
+  private async collectAbandoned(state: NodePipelineState): Promise<boolean> {
+    const still: NonNullable<NodePipelineState["abandoned"]> = [];
+    let collected = false;
+    for (const a of state.abandoned ?? []) {
+      const status = await this.adapterFor(a.ref).status(a.ref).catch(() => null);
+      if (status?.state !== "exited") { still.push(a); continue; }
+      const { exit, artifacts, violations } = status.result;
+      await this.deps.ledger.append({
+        kind: "abandoned-exited", nodeKey: state.nodeKey, stepId: a.stepId, task: a.ref, exit, artifacts,
+        ...(violations?.length ? { violations } : {}),
+      });
+      // What it spent was spent: the node's budget stays honest.
+      for (const k of ["usd", "tokens", "wallClockMs"] as const) {
+        const v = status.result.spend[k];
+        if (v) state.spend[k] = (state.spend[k] ?? 0) + v;
+      }
+      this.log(`${state.nodeKey}: abandoned task ${a.ref.id} (${a.stepId}) exited ${exit}; result ignored`);
+      collected = true;
+    }
+    if (still.length) state.abandoned = still;
+    else delete state.abandoned;
+    return collected;
+  }
+
+  /**
+   * Note the controller's own deadline for a task whose adapter cannot stop
+   * one. An adapter that kills at the deadline needs nothing from here.
+   */
+  private watchDeadline(state: NodePipelineState, adapter: Adapter, ref: TaskRef, limits: TaskRequest["limits"]): void {
+    const ms = limits?.timeoutMs;
+    if (ms === undefined || adapter.info().guarantees.deadline === "harness") return;
+    (state.taskDeadlines ??= {})[ref.id] = { at: new Date(Date.now() + ms).toISOString(), ms };
+  }
+
+  /**
+   * `status()`, with the controller's deadline sweep. A task past a deadline
+   * the controller keeps is stopped if the adapter can, abandoned if not, and
+   * reported as a `failed` exit with a `timeout` violation; whatever it
+   * produces later is not this step's result. A task found finished is taken
+   * as finished, even if it is polled late: the controller cannot tell when
+   * it ended, and its result is real.
+   */
+  private async pollTask(state: NodePipelineState, stepId: string, adapter: Adapter, ref: TaskRef): Promise<TaskStatus> {
+    const status = await adapter.status(ref);
+    const due = state.taskDeadlines?.[ref.id];
+    if (status.state === "exited" || !due || Date.now() <= Date.parse(due.at)) {
+      if (status.state === "exited" && due && state.taskDeadlines) {
+        delete state.taskDeadlines[ref.id];
+        if (!Object.keys(state.taskDeadlines).length) delete state.taskDeadlines;
+      }
+      return status;
+    }
+    const how = adapter.info().guarantees.cancel ? "cancelled by the controller" : "abandoned by the controller, which cannot stop it; later output is ignored";
+    await this.stopOrAbandon(state, stepId, ref, "timeout");
+    return {
+      state: "exited",
+      result: { exit: "failed", artifacts: [], spend: {}, violations: [`timeout: still running after ${due.ms}ms; ${how}`] },
+    };
   }
 
   /**
@@ -1444,12 +1561,13 @@ export class Controller {
         produces: ["verdict"],
         ...(Object.keys(limits).length ? { limits } : {}),
       });
+      this.watchDeadline(state, adapter, state.activeTask, limits);
       await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: step.id, task: state.activeTask, ...this.runFacts(node, state, step.id, step.role, true) });
       this.log(`${node.key}: dispatched ${step.id} (${step.role}, rubrics ${step.rubrics.join(", ")}) round ${state.round}`);
       return;
     }
 
-    const status = await adapter.status(state.activeTask);
+    const status = await this.pollTask(state, step.id, adapter, state.activeTask);
     if (status.state !== "exited") return;
     const result = status.result;
     const judgeTask = state.activeTask;
@@ -1538,6 +1656,7 @@ export class Controller {
         ...(Object.keys(limits).length ? { limits } : {}),
       };
       state.activeTask = await adapter.createTask(request);
+      this.watchDeadline(state, adapter, state.activeTask, limits);
       await this.deps.ledger.append({
         kind: "dispatched",
         nodeKey: node.key,
@@ -1550,7 +1669,7 @@ export class Controller {
       return;
     }
 
-    const status = await adapter.status(state.activeTask);
+    const status = await this.pollTask(state, step.id, adapter, state.activeTask);
     if (status.state !== "exited") return;
 
     const result = status.result;
@@ -1669,6 +1788,7 @@ export class Controller {
         ...(limits && Object.keys(limits).length ? { limits } : {}),
       });
       state.groupTasks[m.id] = { ref };
+      this.watchDeadline(state, adapter, ref, limits);
       await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref, ...(inputs ? { inputs } : {}), ...this.runFacts(node, state, m.id, m.role, !!m.readOnly) });
       this.log(`${node.key}: dispatched ${m.id} (${m.role}) ‖ group of ${members.length}`);
     }
@@ -1683,7 +1803,7 @@ export class Controller {
       if (entry.exit) continue;
       const role = this.spec.roles[m.role];
       if (!role) throw new Error(`spec: role "${m.role}" has no binding`);
-      const status = await this.adapter(role.adapter).status(entry.ref);
+      const status = await this.pollTask(state, m.id, this.adapter(role.adapter), entry.ref);
       if (status.state !== "exited") { allExited = false; continue; }
       const result = status.result;
       for (const k of ["usd", "tokens", "wallClockMs"] as const) {

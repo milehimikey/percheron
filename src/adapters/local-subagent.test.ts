@@ -16,6 +16,7 @@ import { join } from "node:path";
 
 import { LocalSubagentAdapter, parseExitDeclaration } from "./local-subagent.js";
 import type { TaskRequest, TaskStatus } from "../contracts/adapter.js";
+import { READ_ONLY_TOOLS } from "./headless.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -248,6 +249,23 @@ test(
     await a.releaseWorkspace(ws);
   }),
 );
+
+test("read-only: the looking tools plus one write rule scoped to the task's own artifacts dir, and no edit mode", async () => {
+  const a = adapter();
+  const ws = await a.provisionWorkspace("ro");
+  const ref = await a.createTask(request("ro", { workspace: ws, readOnly: true, role: "reviewer", produces: ["report"] }));
+  const s = await settle(a, ref);
+  assert.ok(s.state === "exited");
+  const report = s.result.artifacts.find((x) => x.kind === "report");
+  assert.ok(report, "the reviewer's deliverable is collected");
+  const artifactsDir = join(report.ref, "..");
+  const argv = (await readFile(join(artifactsDir, "argv.txt"), "utf8")).split("\n");
+  const tools = (argv[argv.indexOf("--allowedTools") + 1] ?? "").split(",");
+  assert.deepEqual(tools, [...READ_ONLY_TOOLS, `Edit(//${artifactsDir.slice(1)}/**)`]);
+  assert.equal(argv.includes("--permission-mode"), false, "no acceptEdits for a read-only task");
+  assert.deepEqual(a.info().guarantees, { readOnly: "harness", budgetUsd: "harness", maxTurns: "harness", deadline: "harness", cancel: true, workspaceConfinement: "sweep" });
+  await a.releaseWorkspace(ws);
+});
 
 test("parseExitDeclaration: a real parse, so braces inside the summary do not hide the exit", () => {
   // The rerun benchmark's my-account round 0: an honest `done` whose summary
