@@ -153,6 +153,8 @@ export interface EngagementSpec {
   tools?: Record<string, unknown>;
   /** Adapter configs by id — adapters are code; the host instantiates them from this. */
   adapters?: Record<string, unknown>;
+  /** Observer configs by id, the same way. An observer with no entry runs on its defaults. */
+  observers?: Record<string, unknown>;
   /** S3 authority knobs. Only the implemented values validate. */
   policy?: {
     ratifiers?: string[];

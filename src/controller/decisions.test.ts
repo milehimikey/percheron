@@ -678,3 +678,18 @@ test("claims: a claim that lapses is taken over, and the newcomer starts from th
   assert.deepEqual((await second.summary()).done.sort(), ["a", "b", "c", "d"]);
   assert.equal(adapter.for("a").length, 1, "the work the first controller started was continued, not started again");
 });
+
+test("claims: a controller that stops on purpose gives its nodes back at once", async () => {
+  const adapter = new DecidingAdapter(await mkdtemp(join(tmpdir(), "percheron-claims-")));
+  const ledger = new SharedLedger();
+  const make = (id: string) => new Controller(spec(), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {}, claims: { id, ttlMs: 60_000 } });
+  const first = make("first");
+  await first.plan();
+  await first.tick(); // claims a and c for a minute
+  await first.shutdown();
+  const second = make("second");
+  await second.plan();
+  for (let i = 0; i < 14; i++) await second.tick();
+  assert.deepEqual((await second.summary()).done.sort(), ["a", "b", "c", "d"], "no waiting out a minute-long claim");
+  assert.equal(adapter.for("a").length, 1, "the work the first controller started was continued, not started again");
+});

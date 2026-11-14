@@ -22,6 +22,8 @@ import java.util.concurrent.ExecutionException
 object Tags {
     const val ENGAGEMENT = "engagement"
     const val NODE = "node"
+    const val SUBJECT = "subject"
+    const val DELIVERY = "delivery"
 }
 
 /** The one event that is not part of percheron's log: a node's pipeline state, latest wins. */
@@ -114,25 +116,10 @@ class LedgerStore(
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun commit(tx: EventStorageEngine.AppendTransaction<*>): ConsistencyMarker {
-        val typed = tx as EventStorageEngine.AppendTransaction<Any>
-        return typed.afterCommit(typed.commit().get()).get()
-    }
-
-    private fun rejected(e: Throwable): Boolean = generateSequence(e) { it.cause }.any { it is AppendEventsTransactionRejectedException }
-
     /** A node event names its node in `nodeKey`; a ruling names it through the decision id `<engagement>/<node>/<key>`. */
     private fun nodeOf(event: JsonNode): String? =
         event["nodeKey"]?.asText()
             ?: event["ruling"]?.get("decision")?.get("id")?.asText()?.split("/")?.getOrNull(1)
-
-    private fun payloadOf(message: EventMessage): ByteArray =
-        when (val p = message.payload()) {
-            is ByteArray -> p
-            is String -> p.toByteArray()
-            else -> message.payloadAs(ByteArray::class.java) ?: ByteArray(0)
-        }
 
     private fun positionOf(marker: ConsistencyMarker): String =
         if (marker == ConsistencyMarker.ORIGIN) "origin" else GlobalIndexConsistencyMarker.position(marker).toString()
@@ -140,3 +127,18 @@ class LedgerStore(
     private fun markerOf(position: String): ConsistencyMarker =
         if (position == "origin" || position.isBlank()) ConsistencyMarker.ORIGIN else GlobalIndexConsistencyMarker(position.toLong())
 }
+
+@Suppress("UNCHECKED_CAST")
+internal fun commit(tx: EventStorageEngine.AppendTransaction<*>): ConsistencyMarker {
+    val typed = tx as EventStorageEngine.AppendTransaction<Any>
+    return typed.afterCommit(typed.commit().get()).get()
+}
+
+internal fun rejected(e: Throwable): Boolean = generateSequence(e) { it.cause }.any { it is AppendEventsTransactionRejectedException }
+
+internal fun payloadOf(message: EventMessage): ByteArray =
+    when (val p = message.payload()) {
+        is ByteArray -> p
+        is String -> p.toByteArray()
+        else -> message.payloadAs(ByteArray::class.java) ?: ByteArray(0)
+    }

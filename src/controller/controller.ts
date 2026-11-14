@@ -425,17 +425,37 @@ export class Controller {
   }): Promise<SettleSummary> {
     const pollMs = opts?.pollMs ?? 2000;
     const maxTicks = opts?.maxTicks ?? 1000;
-    for (let i = 0; i < maxTicks; i++) {
-      const progressed = await this.tick();
-      const summary = await this.summary();
-      if (summary.pending.length === 0 && summary.parked.length === 0) return summary;
-      if (!progressed && !(await this.anyRunning())) {
-        if (summary.pending.length === 0) return summary; // only parked left
-        // pending but nothing running and no progress: wait one poll then retry
+    try {
+      for (let i = 0; i < maxTicks; i++) {
+        const progressed = await this.tick();
+        const summary = await this.summary();
+        if (summary.pending.length === 0 && summary.parked.length === 0) return summary;
+        if (!progressed && !(await this.anyRunning())) {
+          if (summary.pending.length === 0) return summary; // only parked left
+          // pending but nothing running and no progress: wait one poll then retry
+        }
+        await new Promise((r) => setTimeout(r, pollMs));
       }
-      await new Promise((r) => setTimeout(r, pollMs));
+      return await this.summary();
+    } finally {
+      await this.releaseClaims();
     }
-    return this.summary();
+  }
+
+  /**
+   * Give back every node this controller holds, so the next controller does
+   * not wait out the claims of one that stopped on purpose. A controller that
+   * dies writes nothing, and its claims lapse on their own.
+   */
+  private async releaseClaims(): Promise<void> {
+    const now = Date.now();
+    for (const [nodeKey, until] of this.held) {
+      if (until <= now) continue;
+      await this.deps.ledger
+        .append({ kind: "claimed", nodeKey, by: this.claimId, until: new Date(now).toISOString() })
+        .catch((err: unknown) => this.log(`${nodeKey}: could not release its claim: ${(err as Error).message}`));
+    }
+    this.held.clear();
   }
 
   /**
@@ -445,6 +465,7 @@ export class Controller {
    * state change was written through when it happened.
    */
   async shutdown(): Promise<void> {
+    await this.releaseClaims();
     for (const adapter of new Set(Object.values(this.deps.adapters))) {
       await adapter.shutdown?.().catch((err: unknown) => this.log(`shutdown: ${(err as Error).message}`));
     }
@@ -618,7 +639,7 @@ export class Controller {
     const candidate = state.refs[step.acceptance.candidateRef];
     const observer = this.deps.observers[step.acceptance.observer];
     if (!candidate || !observer) return !!candidate;
-    return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "" })).satisfied;
+    return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "", ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}) })).satisfied;
   }
 
   /** A done node's workspace is given back where keeping it costs something. Best effort: a failure is logged, never the node's. */
@@ -1103,6 +1124,7 @@ export class Controller {
       if (!(await this.dispatchable(node, states))) return;
       if (node.meta["branch"]) state.refs["branch"] = node.meta["branch"] as string;
       if (node.meta["base"]) state.refs["base"] = node.meta["base"] as string;
+      state.refs["startedAt"] = new Date().toISOString(); // a reopened node starts again here: its gate wants a merge newer than this
       await this.transitionBusiness(node, state, this.spec.work.transitions?.onDispatch);
       await this.enterStep(node, state, this.spec.pipeline.entry);
       return;
@@ -1695,6 +1717,7 @@ export class Controller {
       candidate,
       verdicts: step.acceptance.verdicts,
       evidenceRef: step.gate.evidenceRef ?? "",
+      ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}),
     });
     if (!check.satisfied) return; // stay parked — zero cost
     delete state.parked;

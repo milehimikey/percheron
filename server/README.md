@@ -37,12 +37,40 @@ one.
 | `PUT /v1/engagements/{name}/nodes/{key}` | `percheron.node-state`, the node's pipeline state | `engagement`, `node` |
 | `GET /v1/engagements/{name}` | reads every event tagged with the engagement | |
 
+| `POST /v1/webhooks/{system}` | `percheron.fact`, a `fact-observed` event, if the delivery holds one | `subject`, once per id the fact can be asked for by, and `delivery` |
+| `GET /v1/facts?subject={id}` | reads every fact tagged with the subject | |
+
 A read returns the events in order, the latest state of each node, and a `position`.
 
 A write may carry a condition, `{ "nodeKey": "...", "after": "<position>" }`. It becomes the
 store's own append condition: the write is refused, with HTTP 409 and the current position,
 if anything tagged with that node was appended after that position. A write about another
 node is not in the way.
+
+## Deliveries from outside systems
+
+`POST /v1/webhooks/github` takes GitHub webhook deliveries. A delivery is checked in this
+order, and read only if all three pass:
+
+1. `PERCHERON_GITHUB_WEBHOOK_SECRET` is set. If not, the answer is 503.
+2. `X-Hub-Signature-256` is the HMAC-SHA256 of the raw body under that secret. If not, 401.
+3. `X-GitHub-Delivery` has not been recorded before. The write carries the condition
+   "nothing tagged with this delivery exists", so the store refuses a second copy even
+   when two arrive together.
+
+Today one kind of delivery becomes a fact: a pull request closed, as `merged` or `closed`.
+Everything else is answered with `{"recorded":0}`. The fact carries the repository, the
+number, the branch and the commits. It does not carry the title or the description.
+
+A fact is found by `github/<owner>/<repo>/pull/<n>` and by
+`github/<owner>/<repo>/branch/<branch>`.
+
+## Access
+
+Set `PERCHERON_LEDGER_TOKEN` and every call except a webhook delivery must carry
+`Authorization: Bearer <token>`. Give the same variable to each `percheron` process. A
+webhook delivery proves itself with its signature instead. With no token set, every caller
+is let in.
 
 ## Check it
 
@@ -53,7 +81,11 @@ PERCHERON_LEDGER_URL=http://localhost:8090 npm test
 ```
 
 runs the ledger contract tests in the TypeScript suite against this service. Without the
-variable those tests are skipped.
+variable those tests are skipped. Add `PERCHERON_GITHUB_WEBHOOK_SECRET`, with the value
+the service was started with, to also send signed deliveries and read the facts back. Add
+`PERCHERON_LEDGER_TOKEN` if the service was started with one.
+
+`./gradlew test` runs the service's own tests, which need no Axon Server.
 
 ## Limits
 
@@ -61,4 +93,6 @@ variable those tests are skipped.
   thousand events; a long one wants a projection or a cached read.
 - The service uses the storage engine directly. There are no commands, entities or event
   processors yet.
-- No authentication. Bind it to localhost or put it behind something that has some.
+- One shared token, and no notion of who a caller is. Enough to keep strangers out; not
+  an identity system. The service speaks plain HTTP: put TLS in front of it.
+- A delivery that never arrives is never noticed. Nothing asks the forge what was missed.

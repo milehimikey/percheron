@@ -88,8 +88,10 @@ knows what to fix.
 
 **Human gates and observers.** A `human` step parks the node at zero cost. Nothing polls a
 chat or waits for a reply. The node wakes when an **observer** sees an external fact: with
-the `git-merged` observer, that fact is "this branch is now an ancestor of main". A gate can
-also be refused with `percheron reject`, which takes the gate's `failed` route.
+the `git-merged` observer, that fact is "this branch is now an ancestor of main". With the
+`pr-merged` observer the fact comes from the forge itself: GitHub sends a signed delivery
+when the pull request is merged, the ledger service records it, and the gate reads it. A
+gate can also be refused with `percheron reject`, which takes the gate's `failed` route.
 
 Some acts leave no fact to observe: ratifying a document is a person saying "this is ready
 as written". A gate for that names `sign-off` instead of an observer. It is cleared only by

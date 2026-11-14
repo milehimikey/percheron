@@ -24,14 +24,15 @@ import type { AcceptanceObserver, UpstreamSource } from "./contracts/ledger.js";
 import type { Provider } from "./contracts/provider.js";
 import { Controller } from "./controller/controller.js";
 import { FileLedger } from "./controller/file-ledger.js";
-import { RemoteLedger } from "./controller/remote-ledger.js";
+import { RemoteFacts, RemoteLedger } from "./controller/remote-ledger.js";
 import type { Ledger } from "./contracts/ledger.js";
 import { loadSpecFile } from "./controller/spec-loader.js";
 import { WorkplanProvider } from "./providers/workplan.js";
 import type { SpecIssue } from "./controller/spec-loader.js";
 import type { EngagementSpec } from "./controller/spec.js";
-import { isBuiltInGate } from "./controller/spec.js";
+import { BUILT_IN_GATES, isBuiltInGate } from "./controller/spec.js";
 import { GitMergedObserver } from "./observers/git-merged.js";
+import { PrMergedObserver } from "./observers/pr-merged.js";
 import { EmProvider } from "./providers/em.js";
 
 export interface Runtime {
@@ -236,7 +237,18 @@ export async function buildRuntime(
     if (step.kind !== "human") continue;
     const id = step.acceptance.observer;
     if (observers[id] || isBuiltInGate(id)) continue; // answered by the controller, not by an observer
-    if (id !== "git-merged") throw new Error(`run: no observer registered for "${id}" (known: git-merged)`);
+    const cfg = (spec.observers?.[id] ?? {}) as Record<string, unknown>;
+    const known = id === "pr-merged" ? ["repo", "facts"] : id === "git-merged" ? [] : null;
+    if (!known) throw new Error(`run: no observer registered for "${id}" (known: git-merged, pr-merged, and the built-in ${BUILT_IN_GATES.join(", ")})`);
+    for (const k of Object.keys(cfg)) if (!known.includes(k)) throw new Error(`run: observers.${id}.${k} is not a ${id} option (known: ${known.join(", ") || "none"})`);
+    if (id === "pr-merged") {
+      // Facts are read from the service that received the deliveries: by default the one that holds the ledger.
+      const facts = typeof cfg["facts"] === "string" ? cfg["facts"] : spec.ledger?.remote;
+      if (!facts) throw new Error("run: the pr-merged observer reads facts from a ledger service; set `ledger.remote`, or `observers.pr-merged.facts` to the service's URL");
+      if (cfg["repo"] !== undefined && (typeof cfg["repo"] !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cfg["repo"]))) throw new Error("run: observers.pr-merged.repo must be `owner/name`");
+      observers[id] = new PrMergedObserver(new RemoteFacts(facts), typeof cfg["repo"] === "string" ? { repo: cfg["repo"] } : {});
+      continue;
+    }
     observers[id] = new GitMergedObserver(repoRoot, "main");
   }
 

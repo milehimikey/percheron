@@ -94,7 +94,11 @@ export type LedgerEvent =
   /** A scout pinned the context a later step will read. */
   | { kind: "brief-pinned"; nodeKey: string; stepId: string; sources: SourcePin[] }
   /** A translator saw something happen in an outside system. */
-  | { kind: "fact-observed"; subject: Ref; fact: string; source: SourcePin }
+  /**
+   * `attributes` are typed, bounded fields the translator copied out (a branch
+   * name, a commit). Never free text from the outside system.
+   */
+  | { kind: "fact-observed"; subject: Ref; fact: string; source: SourcePin; attributes?: Record<string, string> }
   /**
    * Decisions this node was handed from an earlier engagement have since
    * changed there, and the node was sent back. `decisions` names each one at
@@ -184,6 +188,12 @@ export interface AcceptanceSpec {
   candidate: string; // e.g. the PR URL
   verdicts: string[]; // e.g. ["merged"]
   evidenceRef: string;
+  /**
+   * When the node began the work this gate accepts. An observer that finds its
+   * candidate by a reusable name (a branch) ignores anything seen before this,
+   * so an old merge of a branch with the same name does not clear a new gate.
+   */
+  notBefore?: string;
 }
 
 export interface AcceptanceObserver {
@@ -192,4 +202,14 @@ export interface AcceptanceObserver {
     satisfied: boolean;
     evidence: Artifact[];
   }>;
+}
+
+/**
+ * Where translated facts from outside systems are read from. Facts belong to
+ * no engagement: a pull request is merged whether or not anything waits on it.
+ * `subject` is a `Ref.id` such as `github/<owner>/<repo>/pull/<n>`.
+ */
+export interface FactSource {
+  /** Every fact recorded about the subject, oldest first. Only `fact-observed` events. */
+  facts(subject: string): Promise<LedgerEventRecord[]>;
 }

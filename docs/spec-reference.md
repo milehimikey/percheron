@@ -26,6 +26,7 @@ Relative paths resolve against the directory the spec file is in.
 | `ledger` | no | See below |
 | `roles` | yes | See below |
 | `adapters` | no | A mapping of adapter id to its config. When present, every adapter a role names must appear here. |
+| `observers` | no | A mapping of observer id to its config. See below |
 | `pipeline` | yes | See below |
 
 ## engagement
@@ -145,8 +146,32 @@ change. Conditional writes are refused by the store, atomically, so writers in d
 processes or on different machines can share the engagement. And the controller claims a
 node on the ledger before it acts on it; see "More than one controller" in operations.
 
+If the service asks for a token, put it in the environment variable
+`PERCHERON_LEDGER_TOKEN` of every process that runs `percheron`. It is never written in a
+spec.
+
 The service and the store behind it carry a commercial licence beyond development. Read
 `server/README.md` before you depend on it.
+
+## observers
+
+A mapping of observer id to its config. An observer that is not listed runs on its
+defaults. `git-merged`, `sign-off` and `decisions-ruled` take no config.
+
+`pr-merged` reads facts that a ledger service recorded from signed GitHub deliveries:
+
+| Key | Rule |
+|---|---|
+| `repo` | `owner/name`. Needed when the gate's candidate is a branch name. Not needed when the candidate is a pull request URL. |
+| `facts` | The URL of the service that receives the deliveries. Default: `ledger.remote`. One of the two must be set. |
+
+```yaml
+ledger:
+  remote: http://localhost:8090
+observers:
+  pr-merged:
+    repo: acme/widgets
+```
 
 ## upstream
 
@@ -307,7 +332,7 @@ in. The controller's own diff for `retryUnrelated` is taken the same way.
 |---|---|---|
 | `gate.summary` | yes | One line telling the person what they are accepting. Printed when the node parks. |
 | `gate.evidenceRef` | no | Path or URL to the evidence. |
-| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of `main`, locally or on `origin` after a fetch. `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. `decisions-ruled`: the gate clears when every decision the node made has a ruling. With the last two, leave out the candidate and the verdicts. |
+| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of `main`, locally or on `origin` after a fetch. `pr-merged`: the forge has reported the candidate pull request merged, in a signed delivery the ledger service recorded; no checkout and no forge credential is needed, and a squash merge counts. `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. `decisions-ruled`: the gate clears when every decision the node made has a ruling. With the last two, leave out the candidate and the verdicts. |
 | `acceptance.candidateRef` | yes, or `candidate` | Which harvested node ref is the candidate: `branch` or `pr`. `candidate: "{branch}"` is accepted and means the same. |
 | `acceptance.verdicts` | yes | A non-empty list of verdicts that clear the gate, such as `[merged]`. |
 | `on` | yes | Exits `done` and `failed`. `failed` runs when a human rejects the gate. |

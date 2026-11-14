@@ -14,6 +14,8 @@ services:
     volumes:
       - data:/axonserver/data
       - events:/axonserver/events
+      - log:/axonserver/log         # the replication log; without it a restart finds data it cannot account for
 volumes:
   data: { driver: local }
   events: { driver: local }
+  log: { driver: local }
