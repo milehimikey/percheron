@@ -1,0 +1,13 @@
+# The ledger service. Build from the repository root:
+#   docker build -f deploy/Dockerfile.ledger -t percheron-ledger:local .
+FROM eclipse-temurin:21-jdk AS build
+WORKDIR /src
+COPY server/ .
+RUN ./gradlew bootJar --no-daemon -q \
+ && cp "$(ls build/libs/*.jar | grep -v -- '-plain.jar' | head -1)" /ledger.jar
+
+FROM eclipse-temurin:21-jre
+COPY --from=build /ledger.jar /app/ledger.jar
+USER 1000
+EXPOSE 8090
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=70", "-jar", "/app/ledger.jar"]

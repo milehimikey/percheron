@@ -16,7 +16,10 @@ Read in this order if you are new:
 5. [Roles](roles.md). The implementer, reviewer and critic contracts, what an agent is
    told, and how to write a role of your own.
 6. [Extending](extending.md). The provider, adapter and observer contracts.
-7. [Benchmark: toolshed, October 2026](benchmark-toolshed-2026-10.md). The one real run so
+7. [Enterprise options](enterprise-options.md). What would change when an organisation
+   runs percheron: Bedrock for the model credential, Fargate or AgentCore for sandboxes.
+   Recorded, not built.
+8. [Benchmark: toolshed, October 2026](benchmark-toolshed-2026-10.md). The one real run so
    far, with numbers and what it changed.
 
 Version: these pages describe percheron 0.0.4. The spec format is `0.2` and will change.
