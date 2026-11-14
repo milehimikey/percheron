@@ -350,6 +350,8 @@ one append through and refuses the other. The log shows both sides:
   controller then takes the node and carries on from the state on the ledger. Work the
   first one dispatched is not dispatched again, because the task's idempotency key is the
   same.
+- A controller that stops on purpose, at the end of a run or on `percheron stop`, gives
+  its nodes back at once. Only a controller that dies leaves a claim to lapse.
 - A node waiting on its dependencies, or parked at a gate that would not clear, is not
   claimed. Claims are written only where there is something to do.
 
@@ -361,6 +363,46 @@ Three limits to know:
 - The holder of a claim writes without further conditions. A controller that stalls for
   longer than its claim while still mid-write can overlap with its successor.
 - `reopen`, `reject`, `accept` and `rule` are still run with the controllers stopped.
+
+## Gates cleared by the forge
+
+A `pr-merged` gate clears when GitHub has told the ledger service that the pull request
+was merged. Set it up once per repository.
+
+1. Choose a long random secret. Start the ledger service with it in
+   `PERCHERON_GITHUB_WEBHOOK_SECRET`. Without a secret the service refuses every delivery.
+2. In the repository's settings on GitHub, add a webhook. The payload URL is
+   `https://<where the service is reachable>/v1/webhooks/github`, the content type is
+   `application/json`, the secret is the one from step 1, and the only event needed is
+   "Pull requests".
+3. In the spec, name the observer on the gate and say which repository it is:
+
+   ```yaml
+   observers:
+     pr-merged: { repo: acme/widgets }
+   pipeline:
+     steps:
+       - id: merge
+         kind: human
+         gate: { summary: "merge the pull request" }
+         acceptance: { observer: pr-merged, candidateRef: branch, verdicts: [merged] }
+         on: { done: node-done, failed: rework }
+   ```
+
+What to expect:
+
+- The gate's evidence on the ledger names the pull request, the merge commit, the head
+  commit and the delivery that reported it.
+- A pull request closed without a merge is recorded as `closed` and does not clear the
+  gate. Use `percheron reject` to send the node back.
+- With `candidateRef: branch`, only a merge seen after the node began its work counts. An
+  older merge of a branch with the same name is ignored. With `candidateRef: pr` the
+  pull request is named by number and no such rule is needed.
+- A delivery the service never received leaves the gate parked. GitHub lists every
+  delivery under the webhook's "Recent Deliveries" and can send one again. A delivery that
+  was received is not recorded twice.
+- The service must be reachable from GitHub over HTTPS. Expose only `/v1/webhooks/`. The
+  rest of the service is for controllers, and should ask for `PERCHERON_LEDGER_TOKEN`.
 
 ## Workspace confinement
 

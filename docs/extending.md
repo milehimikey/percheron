@@ -84,9 +84,41 @@ looks at the world.
 |---|---|
 | `check(acceptance)` | Given the candidate ref, the accepted verdicts and an evidence reference, return whether the gate is satisfied and the evidence that shows it. |
 
-The `git-merged` observer runs `git merge-base --is-ancestor <branch> main` in the
-repository root. Natural next observers are a pull-request state from a forge API and a
-ratification mark in a document.
+Two observers ship.
+
+- `git-merged` runs `git merge-base --is-ancestor <branch> main` in the repository root.
+  It needs a checkout, and it does not see a squash merge.
+- `pr-merged` reads a fact. It asks a `FactSource` for everything recorded about the
+  candidate and clears the gate when one of the accepted verdicts is among them. It needs
+  no checkout and no forge credential.
+
+`acceptance.notBefore` is the time the node began its work. An observer that finds its
+candidate by a name that can be used again, such as a branch, must ignore anything older.
+
+### Facts and translators
+
+A fact is a `fact-observed` event: a subject, what happened to it, and a pin to the
+delivery that said so. Facts belong to no engagement. They are kept by the ledger service
+and read through the `FactSource` contract, which has one method, `facts(subject)`.
+
+Facts are written by translators, which live in the service (`server/`), one per outside
+system. A translator implements `WebhookTranslator`:
+
+| Member | What it must do |
+|---|---|
+| `system` | The path segment. Deliveries arrive at `/v1/webhooks/<system>`. |
+| `configured` | False until the operator has supplied the system's secret. An unconfigured system refuses every delivery. |
+| `verify(headers, body)` | Prove the sender from the raw body, with a constant-time comparison. |
+| `deliveryId(headers)` | The sender's own id for the delivery, the same on a retry. The store refuses a second copy. |
+| `translate(...)` | Return the facts in the delivery, or none. Copy typed, bounded fields only. |
+
+Two rules for a translator. It never copies free text a stranger could have written, such
+as a title or a comment, because a fact may end up in front of an agent. And it builds
+links from validated parts instead of copying a URL out of the payload. `GithubTranslator`
+is the reference: it reports a pull request closed, merged or not.
+
+A new forge is one translator in the service and, if its pull request links look
+different, a few lines in the observer that turn a candidate into a subject.
 
 ## Ledger
 

@@ -165,7 +165,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "upstream", "ledger", "roles", "adapters", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "upstream", "ledger", "roles", "adapters", "observers", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -364,6 +364,17 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     } else ctx.error("adapters", `expected a mapping, got ${describe(doc["adapters"])}`, "Map adapter ids to their config blocks.");
   }
 
+  // --- observers (config only) ---
+  let observers: Record<string, unknown> | undefined;
+  if (doc["observers"] !== undefined) {
+    if (isObj(doc["observers"])) {
+      observers = doc["observers"];
+      for (const [id, cfg] of Object.entries(observers)) {
+        if (!isObj(cfg)) ctx.error(`observers.${id}`, `expected a mapping (observer config), got ${describe(cfg)}`, "Use `{}` for defaults.");
+      }
+    } else ctx.error("observers", `expected a mapping, got ${describe(doc["observers"])}`, "Map observer ids to their config blocks.");
+  }
+
   // --- roles ---
   const roles: Record<string, RoleBinding> = {};
   const r = doc["roles"];
@@ -497,6 +508,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(Object.keys(engagement).length ? { engagement } : {}),
     ...(tools ? { tools } : {}),
     ...(adapters ? { adapters } : {}),
+    ...(observers ? { observers } : {}),
     ...(policy && Object.keys(policy).length ? { policy } : {}),
     work,
     roles,

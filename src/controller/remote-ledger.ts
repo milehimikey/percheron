@@ -6,7 +6,53 @@
  * different machines can share an engagement.
  */
 
-import type { AppendCondition, Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState, WriteResult } from "../contracts/ledger.js";
+import type { AppendCondition, FactSource, Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState, WriteResult } from "../contracts/ledger.js";
+
+/** The service's shared token, when it asks for one. Read from the environment at each call; never from a spec. */
+export const LEDGER_TOKEN_ENV = "PERCHERON_LEDGER_TOKEN";
+const auth = (): Record<string, string> => {
+  const token = process.env[LEDGER_TOKEN_ENV];
+  return token ? { authorization: `Bearer ${token}` } : {};
+};
+
+/** One retry on a dropped connection: the service may be restarting. An HTTP error is never retried. */
+async function request(url: string, method: string, body?: unknown, accept: number[] = []): Promise<Response> {
+  const init: RequestInit = {
+    method,
+    headers: { ...auth(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  };
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      res = await fetch(url, init);
+    } catch (err) {
+      throw new Error(`ledger: cannot reach ${url} (${(err as Error).message}); is the ledger service running?`);
+    }
+  }
+  if (res.status === 401) throw new Error(`ledger: ${url} refused the call; set ${LEDGER_TOKEN_ENV} to the service's token`);
+  if (!res.ok && !accept.includes(res.status)) {
+    throw new Error(`ledger: ${method} ${url} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  }
+  return res;
+}
+
+/** Facts from outside systems, as the ledger service recorded them from signed deliveries. */
+export class RemoteFacts implements FactSource {
+  private readonly base: string;
+
+  constructor(url: string) {
+    this.base = `${url.replace(/\/+$/, "")}/v1/facts`;
+  }
+
+  async facts(subject: string): Promise<LedgerEventRecord[]> {
+    const res = await request(`${this.base}?subject=${encodeURIComponent(subject)}`, "GET");
+    return ((await res.json()) as { facts: LedgerEventRecord[] }).facts;
+  }
+}
 
 export class RemoteLedger implements Ledger {
   private readonly base: string;
@@ -34,26 +80,7 @@ export class RemoteLedger implements Ledger {
     return out.ok ? { ok: true, position: out.position } : { ok: false, conflict: true, position: out.position };
   }
 
-  /** One retry on a dropped connection: the service may be restarting. An HTTP error is never retried. */
-  private async call(method: string, path: string, body?: unknown, accept: number[] = []): Promise<Response> {
-    const init: RequestInit = {
-      method,
-      ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-    };
-    let res: Response;
-    try {
-      res = await fetch(this.base + path, init);
-    } catch {
-      await new Promise((r) => setTimeout(r, 1000));
-      try {
-        res = await fetch(this.base + path, init);
-      } catch (err) {
-        throw new Error(`ledger: cannot reach ${this.base} (${(err as Error).message}); is the ledger service running?`);
-      }
-    }
-    if (!res.ok && !accept.includes(res.status)) {
-      throw new Error(`ledger: ${method} ${this.base + path} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    }
-    return res;
+  private call(method: string, path: string, body?: unknown, accept: number[] = []): Promise<Response> {
+    return request(this.base + path, method, body, accept);
   }
 }
