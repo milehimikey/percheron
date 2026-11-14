@@ -179,6 +179,17 @@ export class LocalSubagentAdapter implements Adapter {
         ["worktree", "add", location, "-b", branch, base],
         { cwd: this.cfg.repoRoot },
       );
+    } else if (opts?.branch) {
+      // A worktree is kept by node key. One left by another engagement that used the same key is someone else's work.
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: location });
+      const found = stdout.trim();
+      if (found !== opts.branch) {
+        throw new Error(
+          `local-subagent: the worktree for "${nodeKey}" at ${location} is on branch "${found}", and this node works on "${opts.branch}". ` +
+            `It belongs to other work, most likely an earlier engagement with the same node key. ` +
+            `Give this engagement its own \`adapters.local-subagent.stateDir\`, or remove the old worktree with \`git worktree remove\`.`,
+        );
+      }
     }
     return { id: nodeKey, kind: "worktree", location };
   }

@@ -269,3 +269,11 @@ test("parseExitDeclaration: a real parse, so braces inside the summary do not hi
   assert.equal(parseExitDeclaration('{"exit":"success","summary":"not a legal kind"}'), null);
   assert.equal(parseExitDeclaration("no declaration here { } }"), null);
 });
+
+test("a worktree left on another branch by other work is refused, not reused", async () => {
+  const a = new LocalSubagentAdapter({ repoRoot: repo, stateDir: join(repo, ".percheron"), claudeBin: fakeClaude });
+  await a.provisionWorkspace("shared-key", { branch: "first/shared-key", base: "main" });
+  const again = await a.provisionWorkspace("shared-key", { branch: "first/shared-key", base: "main" });
+  assert.ok(existsSync(again.location), "the same work gets its worktree back");
+  await assert.rejects(a.provisionWorkspace("shared-key", { branch: "second/shared-key", base: "main" }), /is on branch "first\/shared-key".*own .*stateDir/s);
+});

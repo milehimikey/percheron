@@ -1,0 +1,48 @@
+# Deploying the control plane on one machine
+
+This directory runs percheron's shared parts on one machine with Docker: Axon Server, the
+ledger service, and the controller as an image you run on demand. It is the small setup.
+[Enterprise options](../docs/enterprise-options.md) records what an organisation would
+change.
+
+## What runs
+
+| Container | Image | Reachable from |
+|---|---|---|
+| `percheron-axon` | `axoniq/axonserver` | The `percheron` Docker network only |
+| `percheron-ledger` | built from `server/` | The address in `PERCHERON_BIND`, port 8090. Default: this machine only. |
+| the controller | built from `src/` | Started by `percheron.sh`, exits when its run ends |
+| one sandbox per node | `percheron-sandbox:base` | Started by the controller through the Docker socket |
+
+Axon Server's files are under `$PERCHERON_DATA/axon` (default `/srv/percheron`).
+Engagement checkouts go under `$PERCHERON_DATA/work`.
+
+## Commands
+
+1. `sh deploy/up.sh` builds the three images and starts Axon Server and the ledger
+   service. Run it again after a change: it replaces the service and keeps the data.
+2. `cd $PERCHERON_DATA/work/<repo> && sh /opt/percheron/deploy/percheron.sh run <spec>`
+   runs the CLI. In the spec, the ledger is `http://percheron-ledger:8090`.
+3. `sh deploy/down.sh` stops both. Data and secrets stay.
+4. `AWS_REGION=us-east-2 sh deploy/remote.sh <commit>` does step 1 on the AWS machine,
+   from your own shell, through Systems Manager.
+
+## Secrets
+
+`up.sh` generates two values on first run and writes them to `$PERCHERON_ETC/control.env`
+(default `/etc/percheron`), readable by its owner only:
+
+- `PERCHERON_LEDGER_TOKEN`, which every caller of the ledger service must present.
+- `PERCHERON_GITHUB_WEBHOOK_SECRET`, which GitHub signs deliveries with. Copy it into the
+  webhook's settings on GitHub when you set that up.
+
+They are never printed. `percheron.sh` hands the file to the controller. A model
+credential and a git token are not in that file: name the variables in `PERCHERON_PASS`
+and they are passed through from your shell.
+
+## Limits
+
+- The images are built on the machine that runs them. There is no registry.
+- The controller holds the Docker socket, which is root on the machine.
+- Axon Server is free for development. Read `server/README.md` before leaving it running.
+- Nothing restarts a controller that dies. Its claims lapse and the next run carries on.
