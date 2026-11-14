@@ -25,7 +25,9 @@ Engagement checkouts go under `$PERCHERON_DATA/work`.
    runs the CLI. In the spec, the ledger is `http://percheron-ledger:8090`.
 3. `sh deploy/down.sh` stops both. Data and secrets stay.
 4. `AWS_REGION=us-east-2 sh deploy/remote.sh <commit>` does step 1 on the AWS machine,
-   from your own shell, through Systems Manager.
+   from your own shell, through Systems Manager. It uploads an archive of that commit to
+   the project's storage bucket under `releases/` and gives the machine a link to it that
+   expires in 15 minutes, so the machine needs no access to the repository.
 
 ## Secrets
 
