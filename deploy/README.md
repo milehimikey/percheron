@@ -38,9 +38,17 @@ Engagement checkouts go under `$PERCHERON_DATA/work`.
 - `PERCHERON_GITHUB_WEBHOOK_SECRET`, which GitHub signs deliveries with. Copy it into the
   webhook's settings on GitHub when you set that up.
 
-They are never printed. `percheron.sh` hands the file to the controller. A model
-credential and a git token are not in that file: name the variables in `PERCHERON_PASS`
-and they are passed through from your shell.
+They are never printed. `percheron.sh` hands the file to the controller.
+
+A model credential and a git token are not in that file. Two ways to supply them:
+
+- Name the variables in `PERCHERON_PASS` and they are passed through from your shell.
+- On AWS, store each as a SecureString parameter under one path and set
+  `PERCHERON_PARAMS` to that path, for example `/percheron/agent`. A parameter named
+  `/percheron/agent/CLAUDE_CODE_OAUTH_TOKEN` becomes the variable
+  `CLAUDE_CODE_OAUTH_TOKEN`. They are read with the machine's role at each run and are
+  not written to disk. The spec still names which variables an agent or a git command may
+  see (`agentEnv`, `gitTokenEnv`).
 
 ## Limits
 

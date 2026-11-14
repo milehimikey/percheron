@@ -54,9 +54,15 @@ FREE = {
     "aws_s3_bucket_lifecycle_configuration", "aws_s3_bucket_ownership_controls", "aws_s3_bucket_policy",
     "aws_eip_association", "aws_key_pair", "aws_ssm_parameter", "aws_ssm_association", "aws_ssm_document",
     "aws_cloudwatch_log_group", "aws_route53_record", "aws_volume_attachment", "aws_launch_template",
+    # Lambda has no fixed charge: it is billed per request and per second of run time (see USAGE).
+    "aws_lambda_function", "aws_lambda_function_url", "aws_lambda_permission",
     "terraform_data", "null_resource", "random_id", "random_pet", "random_string",
 }
-USAGE = {"aws_s3_bucket": "storage and requests", "aws_cloudwatch_log_group": "ingested and stored logs"}
+USAGE = {
+    "aws_s3_bucket": "storage and requests",
+    "aws_cloudwatch_log_group": "ingested and stored logs",
+    "aws_lambda_function": "requests and run time",
+}
 EBS = {"gp3": 0.08, "gp2": 0.10, "st1": 0.045, "sc1": 0.015, "standard": 0.05}
 
 
