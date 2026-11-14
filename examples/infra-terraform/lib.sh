@@ -25,6 +25,13 @@ state_bucket="percheron-tfstate-${account}-${region}"
 # made a moment ago is not assumable at once.
 assume() {
   role="$1"; key="$2"
+  # The apply role is denied any change to itself and to the plan role. So a change to the
+  # bootstrap stack, which holds both, is applied by the operator who approved it. The gate
+  # is unchanged: only the saved plan whose hash was merged is applied.
+  if [ "$key" = "bootstrap" ] && [ "$role" = "percheron-apply" ]; then
+    echo "NOTICE bootstrap is applied as the operator ($(aws sts get-caller-identity --query Arn --output text | sed 's/.*assumed-role\///; s/\/.*//')): $role may not change the pipeline's own roles"
+    return 0
+  fi
   if ! aws iam get-role --role-name "$role" >/dev/null 2>&1; then
     [ "$key" = "bootstrap" ] || die "role $role does not exist; apply the bootstrap stack first"
     echo "NOTICE role $role does not exist yet: bootstrap runs as the operator ($(aws sts get-caller-identity --query Arn --output text | sed 's/.*assumed-role\///; s/\/.*//'))"

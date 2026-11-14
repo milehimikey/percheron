@@ -11,6 +11,10 @@
 # Needs the instance running, and an operator who may write to the bucket and
 # call ssm:SendCommand. PERCHERON_BUCKET names the bucket; by default it is the
 # account's percheron-storage bucket in this Region.
+#
+# PERCHERON_BIND is the address the ledger service is published on there. The
+# default, 0.0.0.0, is every interface of the machine: its security group, not
+# this setting, decides who may reach port 8090. Use 127.0.0.1 to close it.
 set -eu
 REF="${1:?usage: remote.sh <commit>}"
 : "${AWS_REGION:?AWS_REGION must be set}"
@@ -39,7 +43,7 @@ tar -xzf /tmp/percheron.tar.gz -C /opt/percheron.new && rm -f /tmp/percheron.tar
 rm -rf /opt/percheron && mv /opt/percheron.new /opt/percheron
 echo "$SHA" > /opt/percheron/DEPLOYED
 cd /opt/percheron
-sh deploy/up.sh
+PERCHERON_BIND=${PERCHERON_BIND:-0.0.0.0} sh deploy/up.sh
 docker ps --format '{{.Names}} {{.Status}}'
 free -m | sed -n 2p
 REMOTE
