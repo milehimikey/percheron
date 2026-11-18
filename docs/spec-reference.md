@@ -248,7 +248,7 @@ the effective guarantees, with a `*` on each the spec depends on:
 
 ```
 guarantees per role (* = the spec depends on it):
-  implementer → local-subagent: readOnly harness, budgetUsd* harness, maxTurns* harness, deadline* harness, cancel yes, confinement sweep
+  implementer → t3: readOnly sweep, budgetUsd* none [accepted: none], maxTurns none, deadline* sweep (controller) [accepted: sweep], cancel no, confinement sweep
   reviewer → t3: readOnly* sweep [accepted: sweep], budgetUsd* none [accepted: none], maxTurns none, deadline* sweep (controller) [accepted: sweep], cancel no, confinement sweep
 ```
 
@@ -269,8 +269,15 @@ A mapping of adapter id to its config. Three adapters ship.
 | `defaultModel` | Model for roles that bind none. |
 | `maxConcurrentTasks` | Honest ceiling the adapter reports. Default 4. |
 | `confine` | Boolean. Workspace confinement on or off. Default on. |
-| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. The adapter adds one write rule to it, `Edit(//<the task's artifacts dir>/**)`, so a reviewer can write its findings and nothing else. A write-capable tool here (`Write`, `Edit`, `Bash`, …, scoped or not) means the adapter no longer keeps `readOnly`, and a read-only step on it is refused. **Breaking change:** a spec that granted a scoped command such as `Bash(git diff:*)` used to validate; it is now refused, and `accept` cannot waive read-only. Drop the tool, or have a check step run the command. |
+| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. The adapter adds one write rule to it, `Edit(//<the task's artifacts dir>/**)`, so a reviewer can write its findings and nothing else. A write-capable tool here (`Write`, `Edit`, `Bash`, …, scoped or not) means the adapter no longer keeps `readOnly`, and a read-only step on it is refused. **Breaking change:** this includes a scoped rule such as `Bash(git diff:*)`, which earlier versions accepted; see the known limit below. |
 | `writeTools` | Tool list for writing tasks. Default `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. |
+
+Known limit, and a breaking change: a spec whose `readOnlyTools` names any write-capable
+tool, scoped or not (`[Read, "Bash(git diff:*)"]`), now declares `readOnly: none`, and
+`readOnly` cannot be accepted as `none`, so `percheron validate` and `percheron run` refuse
+a read-only or judge step bound to that role. There is no setting that lets it through. A
+scope is a pattern on the command line, not a fence around what the command does, so
+percheron does not count it as read-only. Take the tool out of `readOnlyTools`. The same holds for `sandbox`, which reads `readOnlyTools` the same way.
 
 `sandbox` gives each node its own sandbox. The repository is cloned inside it, the agent
 runs inside it, and check commands run inside it:
@@ -320,15 +327,20 @@ project you already have for it). Each node is one thread in it, titled
   subagent of the slice thread, the way T3 delegates: the slice agent is asked to
   `delegate_task` exactly the task percheron wrote, on the role's model, wait for it,
   settle it, and report the child. T3 gives the child its task and no history, so it
-  starts fresh. Because the relay waits, T3 records the result as taken, the finished
-  child is settled rather than left showing as live work, and no unprompted turn wakes
-  the slice agent in the worktree under review when the child ends. The slice thread runs
+  starts fresh. Because the relay waits, T3 records the result as taken, and no unprompted
+  turn wakes the slice agent in the worktree under review when the child ends. Settling
+  the finished child, so T3 stops showing it as live work, is requested of the slice agent
+  and not guaranteed: it is a tool call only an agent can make, percheron does not depend
+  on it, and a child left unsettled is a matter of tidiness in T3, not of the result. The slice thread runs
   one turn at a time, so a parallel group's subagents run one after another, each one's
   deadline counted from its dispatch.
 - **The delegation is checked.** Before a child's result counts, percheron confirms from T3
-  that it is a subagent of this slice thread, created after the step was dispatched, given
-  the task word for word, on the role's provider and model, and that the brief file it
-  points at is unchanged. Anything else fails the step with `delegation-mismatch`, so the
+  that it is a subagent of this slice thread, created after the step was dispatched, on the
+  role's provider and model, and that its first message is, character for character, what
+  T3 writes for a `review` delegation of that task: `Act as the review sub-agent for this
+  task.`, a blank line, and the task. Another role name, a bare task, words before or after
+  it, or so much as a trailing tab is a mismatch. The brief file the task points at must
+  be unchanged, both when the child is first seen and when it has finished. Anything else fails the step with `delegation-mismatch`, so the
   implementer cannot frame its own review. A relay that reports no child fails with
   `delegation-missing`.
 
@@ -357,9 +369,37 @@ says so with `accept`:
   when a read-only step is dispatched. Anything changed by the time it is collected, by the
   subagent or by the slice agent relaying it, is moved to `<stateDir>/quarantine/<task>/`
   (commits as `commits.patch`), the worktree is put back, and the step fails with
-  `read-only-write`. Parallel subagents share the worktree, so a change is attributed to
-  the first one collected, and the violation names the others. Needs
-  `accept: { readOnly: sweep }`.
+  `read-only-write`. A branch switch is put back by re-pointing HEAD; the branch that was
+  switched to is left where it is, and a branch renamed or deleted during the step is
+  made again at the commit it stood on. A path is put back as what it was (a file with
+  its permission bits, or a symbolic link with its target) and never through a link:
+  whatever stands there is removed first, and a path whose parent directory has become a
+  link is not written at all. What could not be put back is named in the violation, which
+  then says `workspace NOT fully restored`. Needs `accept: { readOnly: sweep }`.
+- **Overlapping read-only steps share one baseline.** A parallel group's subagents share
+  the worktree, so they share its snapshot: the first step to start takes it, the others
+  join it, and each is swept against it when collected. A change is undone once and
+  attributed to the first step collected, whose violation names the others. The baseline
+  is released when the last of them is collected.
+- **A review still uncollected when the next writing step starts is swept then.** A
+  read-only task the controller gave up on (past its deadline, or its node sent back)
+  cannot be stopped, and the node moves on. When the next writing step is dispatched on the
+  node, every such task is swept at that moment: what its reviewer wrote so far is undone
+  and reported as its `read-only-write` when it finally ends, and its snapshot is dropped,
+  so collecting it late never touches the implementer's later commits.
+- **A review behind a writer that is still running waits.** The reverse case: a writing
+  turn the controller gave up on is still running when a read-only step is dispatched.
+  A snapshot taken then would read that writer's later commit as the reviewer's and undo
+  it. So the step is deferred: no snapshot, no relay, and it shows as queued until every
+  earlier writing turn on the node has ended on the slice thread. Then the snapshot is
+  taken and the relay sent. A writer that stopped on a question or approval (`blocked`)
+  counts as running until its turn ends, since it goes on once it is answered. The
+  review's deadline still counts from its dispatch: one still deferred past it fails with
+  `timeout`, and its relay is never sent.
+- **The index is restored too.** What was staged at dispatch is recorded (`git
+  write-tree`) and put back, so a `git add` during a read-only step is caught even when
+  no file on disk changed. If the index cannot be recorded (a merge conflict in the
+  worktree), only the files are restored, and the violation says so.
 - **No dollar or turn cap.** T3 reports no spend, so a task's `usd` is unknown and node
   budgets cannot see it. A spec with `budgets.perTask.usd`, `perNode.usd` or
   `perTask.maxTurns` needs `accept: { budgetUsd: none }` / `{ maxTurns: none }` on each
@@ -369,6 +409,44 @@ says so with `accept`:
   message to the slice thread, which T3 queues behind the running turn, so the two never
   work the worktree at once. Needs `accept: { deadline: sweep }`.
 - **A thread with a question or approval open is `blocked`**, with the thread's link as the transcript.
+
+Known limits:
+
+- **An abandoned reviewer can write into the implementer's turn.** T3 has no stop command.
+  A reviewer still running after the next writing step was dispatched is no longer swept
+  (see above), so what it writes from then on lands in the worktree beside the
+  implementer's work and is not told apart from it. The step's checks and the next review
+  see the result; nothing attributes it. Stop the subagent in T3 if a review ran past its
+  deadline and you want it gone.
+- **Writes to gitignored paths are invisible to the read-only sweep.** The sweep reads
+  `git status`, which does not list ignored paths (`node_modules/`, build output, a
+  gitignored `.env`). A read-only step that writes there is neither caught nor undone.
+- **A run behind another is collected late.** `thread show` reports a status for the
+  thread, not for each run. A step whose turn has a later one queued behind it (a parallel
+  group's members, the next round) counts as ended only once a later run has replied or
+  the thread is idle, so its result can arrive a turn late. Its deadline still counts from
+  its dispatch.
+- **`t3` cannot be mixed with another adapter.** Each adapter provisions its own
+  workspace for a node, and check steps run on the adapter of the pipeline's first agent
+  step. A `t3` implementer with a `local-subagent` reviewer would have the reviewer read a different
+  worktree from the one the implementer wrote. A spec whose agent and judge steps bind
+  `t3` and any other adapter is refused, with an error at each role that is not on `t3`.
+  Bind every such role to `t3`, or none.
+- **A brief can be swapped and put back between the two checks.** The slice agent has
+  full access to this machine. percheron checks the brief's hash when the child is first
+  seen and again when it has finished; a change made after the first check and undone
+  before the second passes both, and the child may have read something else. Nothing in
+  T3's CLI lets percheron hand the child its brief directly.
+- **Settling a child is requested, not guaranteed.** See above. A subagent can stay
+  listed as live work in T3 after its step was collected.
+- **Histories are read whole, up to 100000 messages.** `thread show` returns a thread's
+  latest messages, and percheron asks for 100000. The check of a child's first message
+  runs once, when the child is first seen, and its hash is kept on the task's record, so a
+  child that grows past the window afterwards is unaffected. A child already past it when
+  first seen has no first message to check and fails with `delegation-mismatch`.
+- **Only this process serializes a node.** The sweeps, the deferral above and a writer's
+  dispatch run one at a time per node inside one controller. Two controllers working the
+  same node are kept apart by claims, not by the adapter.
 
 Releasing a node removes its worktree. The slice thread and its subagents stay in the
 project.

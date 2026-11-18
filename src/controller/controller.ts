@@ -1784,7 +1784,7 @@ export class Controller {
     state: NodePipelineState,
     step: CheckStepSpec,
   ): Promise<CheckOutcome> {
-    const adapter = this.anyAdapter();
+    const adapter = this.workAdapter();
     const ws = await adapter.provisionWorkspace(node.key, {
       ...(state.refs["branch"] ? { branch: state.refs["branch"] } : {}),
       ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
@@ -2199,6 +2199,24 @@ export class Controller {
     const a = this.deps.adapters[id];
     if (!a) throw new Error(`spec: adapter "${id}" not registered`);
     return a;
+  }
+
+  /**
+   * The adapter that holds a node's workspace, where check steps run: the
+   * one bound to the first agent or judge step of the pipeline, since that
+   * is where the work is. Not the first adapter registered: a role declared
+   * first and used by no step (a spare local reviewer in an all-t3 pipeline)
+   * would otherwise run the checks in a workspace no agent wrote to. A
+   * pipeline with one adapter gets that adapter either way.
+   */
+  private workAdapter(): Adapter {
+    for (const step of this.spec.pipeline.steps) {
+      if (step.kind !== "agent" && step.kind !== "judge") continue;
+      const bound = this.spec.roles[step.role];
+      const adapter = bound ? this.deps.adapters[bound.adapter] : undefined;
+      if (adapter) return adapter;
+    }
+    return this.anyAdapter();
   }
 
   private anyAdapter(): Adapter {

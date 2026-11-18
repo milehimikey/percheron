@@ -168,3 +168,42 @@ test("loader: a t3 reviewer warns on read-only by sweep, errors on an unaccepted
   assert.deepEqual(accepted.issues, []);
   assert.match(formatRoleGuarantees(accepted.guarantees!), /reviewer → t3: readOnly\* sweep \[accepted: sweep\], budgetUsd\* none \[accepted: none\], maxTurns none, deadline\* sweep \(controller\) \[accepted: sweep\], cancel no, confinement sweep/);
 });
+
+test("loader: t3 with another adapter on one pipeline is refused, at each role that is not on t3", () => {
+  const doc = (roles: Record<string, unknown>) => ({
+    specVersion: "0.2",
+    engagement: { name: "t" },
+    work: { provider: "em", config: {} },
+    adapters: { t3: {}, "local-subagent": {}, sandbox: {} },
+    roles,
+    pipeline: {
+      entry: "implement",
+      guards: { maxRounds: 2, maxHops: 10 },
+      steps: [
+        { id: "implement", kind: "agent", role: "implementer", contract: "roles/implementer.md", produces: ["report"], on: { done: "review", failed: "implement" } },
+        { id: "review", kind: "agent", role: "reviewer", contract: "roles/reviewer.md", produces: ["findings"], readOnly: true, on: { done: "node-done", failed: "implement" } },
+      ],
+    },
+  });
+  const t3 = { adapter: "t3", model: "sonnet" };
+  const t3Reviewer = { ...t3, accept: { readOnly: "sweep" } };
+  const mixing = (v: { issues: Array<{ severity: string; path: string; message: string; fix: string }> }) => v.issues.filter((i) => / on t3: /.test(i.message));
+
+  // The obvious thing to try: a t3 implementer, reviewed by local-subagent, whose read-only is the harness's.
+  const mixed = validateSpecDocument(doc({ implementer: t3, reviewer: { adapter: "local-subagent", model: "opus" } }), { baseDir: repoRoot });
+  assert.equal(mixed.ok, false);
+  assert.deepEqual(mixing(mixed).map((i) => [i.severity, i.path]), [["error", "roles.reviewer.adapter"]]);
+  assert.match(mixing(mixed)[0]!.message, /^role reviewer runs on local-subagent in a pipeline whose implementer runs on t3: t3 keeps a node in its own T3 worktree/);
+  assert.equal(mixing(mixed)[0]!.fix, "Bind every role the pipeline's agent and judge steps use to `t3`, or none of them.");
+
+  // The other way round, and with an adapter this build cannot describe.
+  const reversed = validateSpecDocument(doc({ implementer: { adapter: "sandbox", model: "sonnet" }, reviewer: t3Reviewer }), { baseDir: repoRoot });
+  assert.deepEqual(mixing(reversed).map((i) => i.path), ["roles.implementer.adapter"]);
+
+  // All on t3, or none on it: nothing to say. A role bound but used by no agent or judge step does not count.
+  const all = validateSpecDocument(doc({ implementer: t3, reviewer: t3Reviewer, spare: { adapter: "local-subagent", model: "opus" } }), { baseDir: repoRoot });
+  assert.ok(all.ok, JSON.stringify(all.issues));
+  assert.deepEqual(mixing(all), []);
+  const none = validateSpecDocument(doc({ implementer: { adapter: "local-subagent", model: "sonnet" }, reviewer: { adapter: "sandbox", model: "opus" } }), { baseDir: repoRoot });
+  assert.ok(none.ok, JSON.stringify(none.issues));
+});

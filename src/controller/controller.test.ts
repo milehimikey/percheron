@@ -926,3 +926,56 @@ test("a harness deadline is the adapter's: the controller keeps none of its own"
   assert.equal(ledger.nodes.get("n1")?.taskDeadlines, undefined);
   assert.equal(ledger.kinds().includes("exited"), false, "still running: the adapter kills at its deadline, not the controller");
 });
+
+test("checks run on the adapter the pipeline's agent steps use, not on whichever adapter was registered first", async () => {
+  /** An adapter with its own id, that keeps what it was asked to provision and run. */
+  class Named extends ScriptedAdapter {
+    execs: string[][] = [];
+    provisioned: string[] = [];
+    constructor(private readonly name: string, script: TaskResult[]) {
+      super(script);
+    }
+    override info() {
+      return { ...super.info(), id: this.name };
+    }
+    override async provisionWorkspace(nodeKey: string): Promise<WorkspaceRef> {
+      this.provisioned.push(nodeKey);
+      return { id: nodeKey, kind: "worktree", location: `/${this.name}/${nodeKey}` };
+    }
+    override async createTask(request: TaskRequest): Promise<TaskRef> {
+      return { ...(await super.createTask(request)), adapterId: this.name };
+    }
+    override async exec(ws: WorkspaceRef, command: string[]) {
+      this.execs.push([ws.location, ...command]);
+      return super.exec(ws, command);
+    }
+  }
+  const run = async (roles: EngagementSpec["roles"], adapters: Record<string, Named>) => {
+    const s = spec(undefined);
+    s.roles = roles;
+    s.pipeline.steps = [
+      { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "validate", failed: "escalate" } },
+      { id: "validate", kind: "check", run: [["true"]], on: { done: "node-done", failed: "escalate" } },
+    ];
+    const c = new Controller(s, { provider, adapters, observers: {}, ledger: new MemLedger(), log: () => {} });
+    await c.plan();
+    for (let i = 0; i < 12; i++) {
+      await c.tick();
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    assert.deepEqual((await c.summary()).done, ["n1"]);
+  };
+
+  // A spare role, declared first and used by no step, registers its adapter first. The work is on `main`.
+  const spare = new Named("spare", []);
+  const main = new Named("main", [done(0.1)]);
+  await run({ spare: { adapter: "spare" }, implementer: { adapter: "main" } }, { spare, main });
+  assert.deepEqual(main.execs, [["/main/n1", "true"]], "the check ran where the implementer worked");
+  assert.deepEqual(spare.execs, []);
+  assert.deepEqual(spare.provisioned, [], "and the unused adapter was never asked for a workspace");
+
+  // One adapter: as before.
+  const only = new Named("only", [done(0.1)]);
+  await run({ implementer: { adapter: "only" } }, { only });
+  assert.deepEqual(only.execs, [["/only/n1", "true"]]);
+});

@@ -531,6 +531,23 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     const subject = { pipeline, roles, ...(budgets ? { budgets } : {}) };
     ctx.issues.push(...checkGuarantees(subject, declared));
     guarantees = roleGuarantees(subject, declared);
+
+    // t3 with another adapter on the same pipeline: each adapter provisions its
+    // own workspace for a node, so a t3 implementer's worktree is not the one
+    // another adapter's reviewer reads, and check steps run on one adapter
+    // only. Every node runs the whole pipeline, so the roles its agent and
+    // judge steps bind are all on t3, or none is.
+    const working = [...new Set(pipeline.steps.flatMap((s) => (s.kind === "agent" || s.kind === "judge" ? [s.role] : [])))].filter((r) => roles[r]);
+    if (working.some((r) => roles[r]!.adapter === "t3")) {
+      const onT3 = working.filter((r) => roles[r]!.adapter === "t3");
+      for (const r of working.filter((x) => roles[x]!.adapter !== "t3")) {
+        ctx.error(
+          `roles.${r}.adapter`,
+          `role ${r} runs on ${roles[r]!.adapter} in a pipeline whose ${onT3.join(", ")} run${onT3.length === 1 ? "s" : ""} on t3: t3 keeps a node in its own T3 worktree, which no other adapter's task or check sees`,
+          "Bind every role the pipeline's agent and judge steps use to `t3`, or none of them.",
+        );
+      }
+    }
   }
 
   tidy();

@@ -81,10 +81,48 @@ reads too, so `percheron validate` can refuse a spec without building anything:
 | `sandbox` | harness¹ | harness | harness | harness | yes | harness |
 | `t3` | sweep | none | none | sweep³ | no | sweep² |
 
-1. `none` when the spec's `readOnlyTools` adds a write-capable tool.
+1. `none` when the spec's `readOnlyTools` adds a write-capable tool, scoped or not:
+   `Bash(git diff:*)` counts. A read-only step on such a role is refused, since `readOnly`
+   cannot be accepted as `none`. This is a breaking change for specs that granted scoped
+   Bash to reviewers.
 2. Deny rules prevent most stray writes, but not a script or a build tool, so the guarantee
    rests on the sweep. `none` with `confine: false`. (`t3` has the sweep and no deny rules.)
 3. The controller's sweep: the `t3` CLI cannot stop a thread.
+
+What `t3`'s read-only sweep does not reach, for anyone building on it or writing a sweep of
+their own (the git work is `src/adapters/workspace-sweep.ts`):
+
+- **Gitignored paths.** The sweep compares `git status`, which does not list ignored
+  paths, so a write to one is neither seen nor undone.
+- **Writes after the next writer starts.** A snapshot is only good until a writing step
+  starts in the same worktree: swept later, it would undo that step's work. So when a
+  writing task is dispatched on a node, `t3` sweeps every uncollected read-only task there
+  and drops its snapshot. A reviewer the controller abandoned and that is still running
+  (there is no stop command) can write after that point, into the implementer's turn, and
+  that is not caught. An adapter that can cancel does not have this gap.
+- **Writes by an earlier writer.** The other side of the same rule: a snapshot taken
+  while an earlier writing turn is still running would blame its later commits on the
+  reviewer. `t3` defers a read-only step (no snapshot, no relay, `queued`) until every
+  writing turn on the node has ended, judged by its run on the thread and not by whether
+  its task was collected: a writer collected as `blocked` goes on once it is answered.
+- **One baseline per workspace, not per task.** Read-only tasks that overlap in one
+  workspace must share a snapshot. With one each, the second records the first one's
+  write as its baseline and puts it back after the first is swept.
+- **A brief swapped and restored.** The relaying agent has the run of the machine. The
+  brief's hash is checked when the child is first seen and when it finishes; a swap and
+  restore in between is not detectable.
+- **Another adapter's workspace.** Each adapter provisions its own workspace for a node,
+  and check steps run on the adapter bound to the pipeline's first agent or judge step
+  (not on whichever was registered first). Mixing `t3` with another adapter
+  (a `t3` implementer, a `local-subagent` reviewer) would have the reviewer read a
+  worktree the implementer never wrote to, so the spec loader refuses a pipeline whose
+  agent and judge steps bind `t3` together with anything else.
+
+The sweep restores the index as well as the files (`git write-tree` at the snapshot,
+`git read-tree` at the sweep), so a `git add` is caught where no file changed. It records
+each dirty path's type and mode with `lstat`, removes what it finds before recreating it,
+and refuses to write under a parent that is a symbolic link, so a restore cannot be led
+out of the worktree. It reads HEAD back before it says the workspace is restored.
 
 What T3 would need for each to reach `harness`: a read-only runtime mode, which T3 does
 not have (its narrow modes pause for approval), passable to a delegated child (read-only);
@@ -223,10 +261,12 @@ Two things changed on the adapter contract alongside this, both optional:
 - It never calls `cancel()` on an adapter that declares it cannot cancel. A task it would
   have cancelled, or that a cancel failed to stop, is marked abandoned on the ledger
   (`abandoned`); it is polled until it exits, and its result is recorded
-  (`abandoned-exited`), counted against the node's spend, and never routed.
-  An abandoned task the adapter can no longer report on is not polled forever: one it
-  calls unknown, or whose `status()` has failed on every poll for a day, is dropped and
-  recorded as an `abandoned-exited` with exit `failed` and an `abandoned-lost` violation.
+  (`abandoned-exited`), counted against the node's spend, and never routed. A task the
+  adapter can no longer report on is not polled forever: when `status()` throws
+  `unknown task` (its record is gone), or has thrown on every poll for a day, the entry is
+  dropped and recorded as an `abandoned-exited` with exit `failed` and an `abandoned-lost`
+  violation. So an adapter's `status()` should say `unknown task` for an id it has no
+  record of, as the shipped ones do.
 - Where an adapter's `deadline` is below `harness`, it keeps the deadline itself: a task
   still running past it is routed `failed` with a `timeout` violation, and stopped or
   abandoned as above. A task found finished is taken as finished, even if it is polled
