@@ -259,6 +259,12 @@ Three things work differently from the local adapter:
 - **The agent commits and the adapter pushes.** After a writing task ends, the adapter
   pushes the node's branch with the token. The token is never in the agent's environment
   or in the repository's config.
+- **The adapter opens the pull request.** When a node reaches a `pr-merged` gate whose
+  `candidateRef` is `pr` and no pull request is recorded, the adapter opens one on GitHub
+  from the node's branch into its base, with the same token, and the gate waits on it. So a
+  pull request appearing means the work passed everything before the gate. The token needs
+  pull request write access. If GitHub refuses, the node escalates; fix the cause and
+  `percheron retry`.
 - **The wall clock is enforced from outside.** The dollar and turn caps are flags on the
   agent CLI, checked by a process inside the sandbox. The timeout is checked by the adapter,
   which kills the agent and everything it started.

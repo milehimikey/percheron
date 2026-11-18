@@ -10,10 +10,13 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM node:22-bookworm-slim
+# em is what the `em` provider calls to read a model's build plan. An engagement on another provider does not use it.
+ARG EM_VERSION=1.22.1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && git config --system --add safe.directory '*'
+ && git config --system --add safe.directory '*' \
+ && npm install -g "@milehimikey/em@${EM_VERSION}"
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/percheron
 COPY --from=build /src/package.json ./

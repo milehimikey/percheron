@@ -207,6 +207,16 @@ export interface Adapter {
   recordEvidence?(nodeKey: string, name: string, content: string): Promise<string>;
 
   /**
+   * Optional: open the pull request a `pr-merged` gate waits on, for a branch
+   * this adapter has pushed, and return its URL. Called by the controller when
+   * a node reaches such a gate with no pull request yet, so the pull request
+   * appearing is the signal that the work is ready for a person. Idempotent:
+   * an open pull request for the branch is returned, not duplicated. An
+   * adapter that leaves delivery to people omits it.
+   */
+  openPullRequest?(nodeKey: string, request: { branch: string; base: string; title: string; body: string }): Promise<string>;
+
+  /**
    * The controller is about to exit on purpose (`percheron stop`, SIGTERM):
    * end what the controller's OWN process owns, which is running `exec`
    * commands (a check's gradle client, say), and nothing else. Agent tasks

@@ -73,6 +73,16 @@ export interface SandboxAdapterConfig {
   maxConcurrentTasks?: number;
   /** Leave a node's sandbox running after the node is done. Default false: it is destroyed. */
   keepWhenDone?: boolean;
+  /** The forge's API, for opening pull requests. Default `https://api.github.com`. */
+  apiBase?: string;
+  /** For tests. Default: the global `fetch`. */
+  fetch?: typeof fetch;
+}
+
+/** `owner/name` of a GitHub clone URL, or null for any other remote. */
+export function githubRepoOf(cloneUrl: string): string | null {
+  const m = /github\.com[/:]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(cloneUrl.trim());
+  return m ? `${m[1]}/${m[2]}` : null;
 }
 
 /** Fixed places inside every sandbox. */
@@ -338,6 +348,39 @@ export class SandboxAdapter implements Adapter {
     const file = join(dir, name.replace(/[^\w.-]/g, "_"));
     await writeFile(file, content);
     return file;
+  }
+
+  /**
+   * Opened from the controller's process with the same token the adapter
+   * pushes with, so no check command and no agent ever holds a credential
+   * that can open or merge a pull request.
+   */
+  async openPullRequest(_nodeKey: string, request: { branch: string; base: string; title: string; body: string }): Promise<string> {
+    const repo = githubRepoOf(this.cfg.repo);
+    if (!repo) throw new Error(`${this.cfg.repo} is not a GitHub repository; only GitHub pull requests can be opened`);
+    if (!this.cfg.gitToken) throw new Error("no git token is configured (adapters.sandbox.gitTokenEnv)");
+    const call = this.cfg.fetch ?? fetch;
+    const api = `${this.cfg.apiBase ?? "https://api.github.com"}/repos/${repo}/pulls`;
+    const headers = { authorization: `Bearer ${this.cfg.gitToken}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "percheron", "x-github-api-version": "2022-11-28" };
+    const owner = repo.split("/")[0]!;
+    const existing = async (): Promise<string | undefined> => {
+      const res = await call(`${api}?state=open&head=${encodeURIComponent(`${owner}:${request.branch}`)}&base=${encodeURIComponent(request.base)}`, { headers });
+      if (!res.ok) return undefined;
+      const list = (await res.json()) as Array<{ html_url?: string }>;
+      return list[0]?.html_url;
+    };
+    const open = await existing();
+    if (open) return open;
+    const res = await call(api, { method: "POST", headers, body: JSON.stringify({ title: request.title, head: request.branch, base: request.base, body: request.body }) });
+    if (res.ok) {
+      const made = (await res.json()) as { html_url?: string };
+      if (made.html_url) return made.html_url;
+    }
+    // Two controllers reaching the gate together: the second create is refused because the first one won.
+    const raced = res.status === 422 ? await existing() : undefined;
+    if (raced) return raced;
+    const said = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 300);
+    throw new Error(`GitHub answered ${res.status} to opening a pull request from ${request.branch} into ${request.base}${said ? `: ${said}` : ""}`);
   }
 
   async shutdown(): Promise<void> {

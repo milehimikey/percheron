@@ -12,7 +12,8 @@ change.
 | `percheron-axon` | `axoniq/axonserver` | The `percheron` Docker network only |
 | `percheron-ledger` | built from `server/` | The address in `PERCHERON_BIND`, port 8090. Default: this machine only. |
 | the controller | built from `src/` | Started by `percheron.sh`, exits when its run ends |
-| one sandbox per node | `percheron-sandbox:base` | Started by the controller through the Docker socket |
+| one sandbox per node | `percheron-sandbox:base`, or `:jvm` with a JDK and `em` | Started by the controller through the Docker socket |
+| `percheron-dind` (optional) | `docker:27-dind` | The `percheron-sandbox` network only: sandboxes, for tests that start containers |
 
 Axon Server's files are under `$PERCHERON_DATA/axon` (default `/srv/percheron`).
 Engagement checkouts go under `$PERCHERON_DATA/work`.
@@ -24,6 +25,8 @@ Engagement checkouts go under `$PERCHERON_DATA/work`.
 2. `cd $PERCHERON_DATA/work/<repo> && sh /opt/percheron/deploy/percheron.sh run <spec>`
    runs the CLI. In the spec, the ledger is `http://percheron-ledger:8090`.
 3. `sh deploy/down.sh` stops both. Data and secrets stay.
+   `sh deploy/dind.sh` starts a nested Docker daemon for sandboxes whose checks start
+   containers (Testcontainers). Read the comment at its top before using it.
 4. `AWS_REGION=us-east-2 sh deploy/remote.sh <commit>` does step 1 on the AWS machine,
    from your own shell, through Systems Manager. It uploads an archive of that commit to
    the project's storage bucket under `releases/` and gives the machine a link to it that

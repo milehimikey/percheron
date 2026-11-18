@@ -1782,6 +1782,25 @@ export class Controller {
     const signOff = step.acceptance.observer === SIGN_OFF;
     const builtIn = isBuiltInGate(step.acceptance.observer);
     if (!state.parked) {
+      // A gate that waits for a merged pull request, and none exists yet: ask the adapter that pushed the branch to open it.
+      if (step.acceptance.observer === "pr-merged" && step.acceptance.candidateRef === "pr" && !state.refs["pr"]) {
+        const adapter = this.anyAdapter();
+        const branch = state.refs["branch"];
+        if (adapter.openPullRequest && branch) {
+          try {
+            state.refs["pr"] = await adapter.openPullRequest(node.key, {
+              branch,
+              base: state.refs["base"] ?? "main",
+              title: node.title ?? node.key,
+              body: `${step.gate.summary}\n\nOpened by percheron for node \`${node.key}\` of engagement \`${this.spec.name}\` when it reached the gate \`${step.id}\`. Merging this pull request clears the gate.`,
+            });
+            this.log(`${node.key}: opened ${state.refs["pr"]}`);
+          } catch (err) {
+            await this.escalate(node, state, `gate ${step.id}: could not open the pull request for ${branch}: ${(err as Error).message}. Fix the cause, then \`percheron retry\`.`);
+            return;
+          }
+        }
+      }
       state.parked = { gateStepId: step.id, since: new Date().toISOString() };
       await this.deps.ledger.append({ kind: "gate-parked", nodeKey: node.key, stepId: step.id });
       // The business transitions describe the delivery gate (em: awaiting-merge); a sign-off is not that.

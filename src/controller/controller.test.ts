@@ -798,3 +798,38 @@ test("runUntilSettled returns when every pending node waits behind an escalated 
   assert.ok(stop, `the controller says why it stopped (ran to the tick limit instead?)\n${lines.join("\n")}`);
   assert.match(stop, /b waits behind a \(escalated\); c waits behind a \(escalated\); e waits behind d \(parked\)/);
 });
+
+test("a pr-merged gate with no pull request asks the adapter to open one; a refusal escalates and retry tries again", async () => {
+  const withBranch: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", title: "Node one", dependsOn: [], meta: { branch: "work/n1", base: "trunk" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  const adapter = new ScriptedAdapter([done(0.1)]) as ScriptedAdapter & { openPullRequest: NonNullable<Adapter["openPullRequest"]> };
+  const asked: Array<{ branch: string; base: string; title: string }> = [];
+  let refuse = true;
+  adapter.openPullRequest = async (_k, r) => {
+    asked.push({ branch: r.branch, base: r.base, title: r.title });
+    if (refuse) throw new Error("GitHub answered 403");
+    return "https://github.com/acme/widgets/pull/7";
+  };
+  const s = spec(undefined);
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "merge", failed: "escalate" } },
+    { id: "merge", kind: "human", gate: { summary: "merge it" }, acceptance: { observer: "pr-merged", candidateRef: "pr", verdicts: ["merged"] }, on: { done: "node-done", failed: "escalate" } },
+  ];
+  const seen: string[] = [];
+  const observer = { id: "pr-merged", check: async (a: { candidate: string }) => { seen.push(a.candidate); return { satisfied: true, evidence: [] }; } };
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider: withBranch, adapters: { fake: adapter }, observers: { "pr-merged": observer }, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 5; i++) await c.tick();
+  assert.deepEqual((await c.summary()).escalated, ["n1"], "no pull request, no gate: a person has to look");
+  assert.equal(ledger.nodes.get("n1")!.escalatedAt, "merge");
+  refuse = false;
+  await c.retry("n1", "token fixed");
+  await c.tick();
+  assert.deepEqual((await c.summary()).parked, ["n1"]);
+  assert.equal(ledger.nodes.get("n1")!.refs["pr"], "https://github.com/acme/widgets/pull/7");
+  assert.deepEqual(asked.at(-1), { branch: "work/n1", base: "trunk", title: "Node one" });
+  await c.tick();
+  assert.deepEqual(seen, ["https://github.com/acme/widgets/pull/7"], "the gate observes the pull request it opened");
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.equal(asked.length, 2, "an existing pull request is not asked for again");
+});

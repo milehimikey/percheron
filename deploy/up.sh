@@ -33,6 +33,7 @@ say "building images (the first build downloads a JDK and the service's dependen
 docker build -q -f "$HERE/deploy/Dockerfile.ledger" -t percheron-ledger:local "$HERE" >/dev/null
 docker build -q -f "$HERE/deploy/Dockerfile.controller" -t percheron-controller:local "$HERE" >/dev/null
 docker build -q -t percheron-sandbox:base "$HERE/examples/sandbox" >/dev/null
+docker build -q -t percheron-sandbox:jvm -f "$HERE/examples/sandbox/Dockerfile.jvm" "$HERE/examples/sandbox" >/dev/null
 
 docker network inspect percheron >/dev/null 2>&1 || docker network create percheron >/dev/null
 

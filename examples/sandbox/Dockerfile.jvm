@@ -1,0 +1,20 @@
+# A sandbox for a JVM project modelled with em: the base image plus a JDK and
+# the em CLI, so `./gradlew` and `em coverage` run where the agent's files are.
+# Build the base first, then:
+#
+#   docker build -t percheron-sandbox:jvm -f examples/sandbox/Dockerfile.jvm examples/sandbox
+#
+# Gradle itself comes from the project's wrapper on first use. To keep each
+# sandbox from downloading it and every dependency again, mount one cache
+# directory into all of them (`mounts: ["/srv/percheron/cache/gradle:/home/agent/.gradle"]`).
+# Tests that start containers need a Docker daemon: see deploy/dind.sh.
+FROM percheron-sandbox:base
+
+ARG EM_VERSION=1.22.1
+USER root
+COPY --from=eclipse-temurin:21-jdk /opt/java/openjdk /opt/java/openjdk
+ENV JAVA_HOME=/opt/java/openjdk
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+RUN npm install -g "@milehimikey/em@${EM_VERSION}" \
+ && mkdir -p /home/agent/.gradle && chown agent:agent /home/agent/.gradle
+USER agent
