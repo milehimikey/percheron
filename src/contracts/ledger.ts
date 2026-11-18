@@ -63,9 +63,18 @@ export interface NodePipelineState {
    * Tasks the controller gave up on that may still be running: past a
    * deadline it keeps itself, or sent back when the adapter cannot cancel.
    * Each is polled until it exits; its result is recorded (`abandoned-exited`)
-   * and never routed.
+   * and never routed. One the adapter can no longer report on (unknown task,
+   * or a status that has failed on every poll for a day) is dropped and recorded the same way,
+   * with an `abandoned-lost` violation.
    */
-  abandoned?: Array<{ ref: TaskRef; stepId: string; reason: AbandonReason; since: string }>;
+  abandoned?: Array<{
+    ref: TaskRef;
+    stepId: string;
+    reason: AbandonReason;
+    since: string;
+    /** When `status()` began failing on every poll; cleared by one that answers. The give-up limit counts from here. */
+    failingSince?: string;
+  }>;
   spend: BudgetSpend;
   /**
    * Put back at a step by `percheron retry` and not yet let through: it takes
@@ -132,7 +141,11 @@ export type LedgerEvent =
    * running; whatever it produces is collected and ignored.
    */
   | { kind: "abandoned"; nodeKey: string; stepId: string; task: TaskRef; reason: AbandonReason; detail: string }
-  /** An abandoned task finished. Recorded for the trail; never routed. */
+  /**
+   * An abandoned task finished, or was given up on because the adapter can
+   * no longer report on it (exit `failed`, an `abandoned-lost` violation).
+   * Recorded for the trail; never routed.
+   */
   | { kind: "abandoned-exited"; nodeKey: string; stepId: string; task: TaskRef; exit: ExitKind; artifacts: Artifact[]; violations?: string[] }
   /** A human reopened an escalated node with a recorded reason (operator action). */
   /** `stepId` is set by `percheron retry`: the node went back to that step, not to the entry. */

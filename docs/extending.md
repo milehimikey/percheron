@@ -214,6 +214,9 @@ Two things changed on the adapter contract alongside this, both optional:
   have cancelled, or that a cancel failed to stop, is marked abandoned on the ledger
   (`abandoned`); it is polled until it exits, and its result is recorded
   (`abandoned-exited`), counted against the node's spend, and never routed.
+  An abandoned task the adapter can no longer report on is not polled forever: one it
+  calls unknown, or whose `status()` has failed on every poll for a day, is dropped and
+  recorded as an `abandoned-exited` with exit `failed` and an `abandoned-lost` violation.
 - Where an adapter's `deadline` is below `harness`, it keeps the deadline itself: a task
   still running past it is routed `failed` with a `timeout` violation, and stopped or
   abandoned as above. A task found finished is taken as finished, even if it is polled

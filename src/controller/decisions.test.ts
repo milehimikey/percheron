@@ -752,3 +752,90 @@ test("cancel false: the controller does not pretend; the task is marked abandone
   assert.equal(ledger.nodes.get("a")!.terminal, "done");
   assert.equal(ledger.of("exited").filter((e) => e.nodeKey === "a").length, 2, "then the new generation's run");
 });
+
+test("abandoned: a task the adapter no longer knows is dropped and recorded, not polled forever", async () => {
+  const { adapter, ledger, logs, live, settle } = await reopenWhileRunning({ cancel: false });
+  // The task's record is gone (a deleted state directory): status() can only throw.
+  const status = adapter.status.bind(adapter);
+  let polls = 0;
+  adapter.status = async (ref) => {
+    if (ref.id !== live.id) return status(ref);
+    polls++;
+    throw new Error(`fake: unknown task ${ref.id}`);
+  };
+  await settle(1);
+  assert.equal(polls, 1);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined, "the entry is gone");
+  const lost = ledger.of("abandoned-exited");
+  assert.deepEqual(lost.map((e) => [e.task.id, e.exit, e.artifacts.length]), [[live.id, "failed", 0]]);
+  assert.match(lost[0]!.violations?.[0] ?? "", /^abandoned-lost: the adapter no longer knows task /);
+  assert.ok(logs.some((l) => l.includes(`a: abandoned task ${live.id} (implement) dropped: abandoned-lost`)), logs.join("\n"));
+  adapter.hold = false;
+  await settle();
+  assert.equal(polls, 1, "never asked again");
+  assert.equal(ledger.nodes.get("a")!.terminal, "done", "the node went on regardless");
+});
+
+test("abandoned: a status that keeps failing is retried, then given up on after a day", async () => {
+  const { adapter, ledger, live, settle } = await reopenWhileRunning({ cancel: false });
+  const status = adapter.status.bind(adapter);
+  let polls = 0;
+  let failing = true;
+  adapter.status = async (ref) => {
+    if (ref.id !== live.id || !failing) return status(ref);
+    polls++;
+    throw new Error("fake: the server did not answer");
+  };
+  await settle(2);
+  assert.ok(polls >= 2, "an error that may pass is asked again");
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => a.ref.id), [live.id]);
+  assert.equal(ledger.of("abandoned-exited").length, 0);
+
+  const backdate = async (field: "since" | "failingSince") => {
+    const state = structuredClone(ledger.nodes.get("a")!);
+    state.abandoned![0]![field] = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    await ledger.setNodeState(state);
+  };
+  const firstFailure = ledger.nodes.get("a")!.abandoned![0]!.failingSince;
+  assert.ok(firstFailure, "the run of failures is timed from its first");
+
+  // Abandoned long ago is not failing for long: the limit counts from the first failure, not from abandonment.
+  await backdate("since");
+  await settle(1);
+  assert.equal(ledger.nodes.get("a")!.abandoned?.[0]?.failingSince, firstFailure);
+  assert.equal(ledger.of("abandoned-exited").length, 0);
+
+  // One poll that answers ends the run of failures; the next failure starts a new one.
+  await backdate("failingSince");
+  failing = false;
+  await settle(1);
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => [a.ref.id, a.failingSince]), [[live.id, undefined]], "it answered (still running): kept, and the clock cleared");
+  failing = true;
+  await settle(1);
+  assert.equal(ledger.of("abandoned-exited").length, 0, "a day-old failure before the answer does not count");
+
+  // A day of nothing but failures.
+  await backdate("failingSince");
+  const before = polls;
+  await settle(1);
+  assert.equal(polls, before + 1);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
+  assert.match(ledger.of("abandoned-exited")[0]!.violations?.[0] ?? "", /^abandoned-lost: the status of task .* could not be read for 25h \(fake: the server did not answer\)/);
+});
+
+test("abandoned: a status() that rejects with a bare string is read like any other failure", async () => {
+  const { adapter, ledger, live, settle } = await reopenWhileRunning({ cancel: false });
+  const status = adapter.status.bind(adapter);
+  let thrown: unknown = "the server did not answer";
+  adapter.status = async (ref) => {
+    if (ref.id !== live.id) return status(ref);
+    throw thrown; // not an Error: `.message` on it is undefined
+  };
+  await settle(1);
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => a.ref.id), [live.id], "kept and asked again; the tick did not throw");
+  assert.ok(ledger.nodes.get("a")!.abandoned![0]!.failingSince);
+  thrown = `fake: unknown task ${live.id}`;
+  await settle(1);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
+  assert.match(ledger.of("abandoned-exited")[0]!.violations?.[0] ?? "", /^abandoned-lost: the adapter no longer knows task .* \(fake: unknown task /);
+});
