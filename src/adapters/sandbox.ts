@@ -15,6 +15,9 @@
  *  - Limits: the dollar and turn caps are the headless flags, checked by a
  *    process inside the sandbox. The wall clock is checked from outside, by
  *    this adapter, which kills the process at the deadline.
+ *  - Read-only: a read-only task gets `Read, Grep, Glob` and one write rule,
+ *    `Edit(//<its artifacts dir>/**)`, inside the sandbox and outside the
+ *    clone: it can write its deliverables and nothing else.
  *  - Credentials: the token that can push is used only by this adapter's own
  *    git commands. It is not in the agent's environment and not in the
  *    repository's config. The agent commits; the adapter pushes.
@@ -223,7 +226,12 @@ export class SandboxAdapter implements Adapter {
       contractRef: await this.carry(nodeKey, request.contractRef),
       context: { ...request.context, briefRefs: await Promise.all(request.context.briefRefs.map((r) => this.carry(nodeKey, r))) },
     };
-    const tools = request.readOnly ? (this.cfg.readOnlyTools ?? ["Read", "Grep", "Glob"]) : (this.cfg.writeTools ?? ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
+    // A read-only task still has to write its deliverables: one write rule, scoped to its own
+    // artifacts dir inside the sandbox (outside the clone), as for local-subagent. Without it
+    // the headless CLI denies the write and every review fails for a missing deliverable.
+    const tools = request.readOnly
+      ? [...(this.cfg.readOnlyTools ?? ["Read", "Grep", "Glob"]), `Edit(//${artifactsDir.slice(1)}/**)`]
+      : (this.cfg.writeTools ?? ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
     const model = request.model ?? this.cfg.defaultModel;
     const args = headlessArgs(carried, { prompt: agentPrompt(carried, artifactsDir), tools, artifactsDir, ...(model ? { model } : {}) });
 

@@ -13,8 +13,8 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { TaskRequest, TaskStatus } from "../contracts/adapter.js";
-import { SandboxAdapter } from "./sandbox.js";
+import type { ExecResult, TaskRequest, TaskStatus } from "../contracts/adapter.js";
+import { SandboxAdapter, type SandboxDriver } from "./sandbox.js";
 import { DockerDriver } from "./sandbox-docker.js";
 
 const on = process.env["PERCHERON_SANDBOX_TEST"] === "1";
@@ -148,4 +148,45 @@ test("sandbox: the wall clock is enforced from outside, and a read-only task pus
   } finally {
     await adapter.releaseWorkspace(ws3);
   }
+});
+
+/** A driver that runs nothing and keeps what it was asked to run: enough to read the agent's flags without Docker. */
+class RecordingDriver implements SandboxDriver {
+  readonly id = "recording";
+  readonly calls: string[][] = [];
+  async ensure(): Promise<void> {}
+  async exec(_name: string, argv: string[]): Promise<ExecResult> {
+    this.calls.push(argv);
+    return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
+  }
+  async remove(): Promise<void> {}
+}
+
+test("sandbox, read-only: Read/Grep/Glob plus one write rule scoped to the task's own artifacts dir, and no edit mode", async () => {
+  const driver = new RecordingDriver();
+  const adapter = new SandboxAdapter({ driver, image: "i", repo: "/origin.git", namePrefix: "p", stateDir: await mkdtemp(join(tmpdir(), "percheron-sandbox-ro-")) });
+  const request = (extra: Partial<TaskRequest>): TaskRequest => ({
+    idempotencyKey: "e/n1/review/r0",
+    role: "reviewer",
+    contractRef: "roles/reviewer.md",
+    context: { key: "n1", briefRefs: [], facts: {} },
+    workspace: { id: "n1", kind: "container", location: "/workspace/repo" },
+    produces: ["findings"],
+    ...extra,
+  });
+  const flags = async (req: TaskRequest) => {
+    driver.calls.length = 0;
+    await adapter.createTask(req);
+    const launch = driver.calls.find((argv) => argv.includes("--allowedTools"));
+    assert.ok(launch, "the agent was launched");
+    return { launch, tools: (launch[launch.indexOf("--allowedTools") + 1] ?? "").split(","), artifactsDir: launch[launch.indexOf("--add-dir") + 1]! };
+  };
+
+  const ro = await flags(request({ readOnly: true }));
+  assert.match(ro.artifactsDir, /^\/percheron\/evidence\/reviewer-[0-9a-f]{8}$/, "inside the sandbox, outside the clone");
+  assert.deepEqual(ro.tools, ["Read", "Grep", "Glob", `Edit(/${ro.artifactsDir}/**)`], "without the rule the reviewer's findings.md is a denied write");
+  assert.equal(ro.launch.includes("--permission-mode"), false, "no acceptEdits for a read-only task");
+
+  const rw = await flags(request({ idempotencyKey: "e/n1/implement/r0", role: "implementer" }));
+  assert.deepEqual(rw.tools, ["Read", "Write", "Edit", "Bash", "Grep", "Glob"], "a writing task's tools are unchanged");
 });

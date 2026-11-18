@@ -300,6 +300,9 @@ export interface SettleSummary {
   pending: string[];
 }
 
+/** How long an abandoned task whose status cannot be read is still polled before it is given up on. */
+const ABANDONED_UNREADABLE_MS = 24 * 3_600_000;
+
 export class Controller {
   private readonly spec: EngagementSpec;
   private readonly deps: ControllerDeps;
@@ -408,10 +411,15 @@ export class Controller {
       if (state.terminal) {
         // Shared engagements: an abandoned task on a finished node is left to
         // whichever single controller next owns it; its result is ignored either way.
-        if (state.abandoned?.length && !this.deps.claims && (await this.collectAbandoned(state))) {
-          await this.deps.ledger.setNodeState(state);
-          states.set(node.key, state);
-          progressed = true;
+        if (state.abandoned?.length && !this.deps.claims) {
+          const before = JSON.stringify(state.abandoned);
+          const collected = await this.collectAbandoned(state);
+          // Also kept when nothing was collected but an entry began failing: its clock must outlive the tick.
+          if (collected || JSON.stringify(state.abandoned) !== before) {
+            await this.deps.ledger.setNodeState(state);
+            states.set(node.key, state);
+          }
+          if (collected) progressed = true;
         }
         continue;
       }
@@ -1084,13 +1092,46 @@ export class Controller {
     await this.deps.ledger.append({ kind: "abandoned", nodeKey: state.nodeKey, stepId, task: ref, reason, detail });
   }
 
-  /** Poll abandoned tasks; record each that has exited, route none. True when any was collected. */
+  /**
+   * Poll abandoned tasks; record each that has exited, route none. True when
+   * any was collected or given up on.
+   *
+   * A task is polled until it exits, however long it runs. One the adapter
+   * cannot report on is not polled forever: when `status()` says the task is
+   * unknown (its record or the state directory is gone), or has failed on
+   * every poll for ABANDONED_UNREADABLE_MS (counted from the first failure
+   * of the run of failures, `failingSince`; one answer clears it), the entry
+   * is dropped and recorded as an `abandoned-exited` with exit `failed` and
+   * an `abandoned-lost` violation. Nothing is routed either way.
+   */
   private async collectAbandoned(state: NodePipelineState): Promise<boolean> {
     const still: NonNullable<NodePipelineState["abandoned"]> = [];
     let collected = false;
     for (const a of state.abandoned ?? []) {
-      const status = await this.adapterFor(a.ref).status(a.ref).catch(() => null);
-      if (status?.state !== "exited") { still.push(a); continue; }
+      let status: TaskStatus;
+      try {
+        status = await this.adapterFor(a.ref).status(a.ref);
+      } catch (err) {
+        // Anything can be thrown, a bare string included; reading it must not throw in turn.
+        const why = (err instanceof Error ? err.message : String(err)).split("\n")[0] ?? "";
+        const failingSince = a.failingSince ?? new Date().toISOString();
+        const age = Date.now() - Date.parse(failingSince);
+        const unknown = /\bunknown task\b/i.test(why);
+        if (!unknown && !(age > ABANDONED_UNREADABLE_MS)) { still.push({ ...a, failingSince }); continue; }
+        const violation = unknown
+          ? `abandoned-lost: the adapter no longer knows task ${a.ref.id} (${why}); it is not polled again`
+          : `abandoned-lost: the status of task ${a.ref.id} could not be read for ${Math.round(age / 3_600_000)}h (${why}); it is not polled again`;
+        await this.deps.ledger.append({ kind: "abandoned-exited", nodeKey: state.nodeKey, stepId: a.stepId, task: a.ref, exit: "failed", artifacts: [], violations: [violation] });
+        this.log(`${state.nodeKey}: abandoned task ${a.ref.id} (${a.stepId}) dropped: ${violation}`);
+        collected = true;
+        continue;
+      }
+      if (status.state !== "exited") {
+        // It answered: whatever run of failures there was is over.
+        const { failingSince: _over, ...answered } = a;
+        still.push(answered);
+        continue;
+      }
       const { exit, artifacts, violations } = status.result;
       await this.deps.ledger.append({
         kind: "abandoned-exited", nodeKey: state.nodeKey, stepId: a.stepId, task: a.ref, exit, artifacts,

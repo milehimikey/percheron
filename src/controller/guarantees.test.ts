@@ -18,7 +18,7 @@ import type { EngagementSpec } from "./spec.js";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const HARNESS: AdapterGuarantees = { readOnly: "harness", budgetUsd: "harness", maxTurns: "harness", deadline: "harness", cancel: true, workspaceConfinement: "harness" };
-/** What the t3 adapter declares: the shape every weak path needs. */
+/** An adapter that keeps read-only and the deadline by sweep and no caps at all: the shape every weak path needs. */
 const WEAK: AdapterGuarantees = { readOnly: "sweep", budgetUsd: "none", maxTurns: "none", deadline: "sweep", cancel: false, workspaceConfinement: "sweep" };
 
 function spec(opts: { budgets?: EngagementSpec["budgets"]; accept?: NonNullable<EngagementSpec["roles"][string]["accept"]>; judge?: boolean } = {}): EngagementSpec {

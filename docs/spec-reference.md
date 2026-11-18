@@ -269,7 +269,7 @@ A mapping of adapter id to its config. Two adapters ship.
 | `defaultModel` | Model for roles that bind none. |
 | `maxConcurrentTasks` | Honest ceiling the adapter reports. Default 4. |
 | `confine` | Boolean. Workspace confinement on or off. Default on. |
-| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. The adapter adds one write rule to it, `Edit(//<the task's artifacts dir>/**)`, so a reviewer can write its findings and nothing else. A write-capable tool here (`Write`, `Edit`, `Bash`, …, scoped or not) means the adapter no longer keeps `readOnly`, and a read-only step on it is refused. |
+| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. The adapter adds one write rule to it, `Edit(//<the task's artifacts dir>/**)`, so a reviewer can write its findings and nothing else. A write-capable tool here (`Write`, `Edit`, `Bash`, …, scoped or not) means the adapter no longer keeps `readOnly`, and a read-only step on it is refused. **Breaking change:** a spec that granted a scoped command such as `Bash(git diff:*)` used to validate; it is now refused, and `accept` cannot waive read-only. Drop the tool, or have a check step run the command. |
 | `writeTools` | Tool list for writing tasks. Default `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. |
 
 `sandbox` gives each node its own sandbox. The repository is cloned inside it, the agent
