@@ -51,6 +51,8 @@ Where this guidance conflicts with the project's own instructions, the project's
 
 You CAN update this rule file to save a user's help_level.
 
+**Saved help_level: HIGH** (set 2026-11-12). The user knows AWS and its resources well. What they want flagged is anything that would have to change when this moves to an enterprise environment with stricter configuration requirements.
+
 Constraints for each level:
 
 **LOW:**
