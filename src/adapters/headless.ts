@@ -75,13 +75,18 @@ export function agentPrompt(request: TaskRequest, artifactsDir: string): string 
 /** The headless flags for one task, after the binary name. */
 export function headlessArgs(request: TaskRequest, opts: { prompt: string; tools: string[]; model?: string; artifactsDir: string }): string[] {
   const limits = request.limits;
+  // A read-only task still has to hand in its deliverable. It may write under its artifacts
+  // directory and nowhere else: without this rule a reviewer in a clean environment (a
+  // sandbox, a new machine) is denied its own findings file, and every review reads as failed.
+  // `//` is how a permission rule spells an absolute path.
+  const tools = request.readOnly ? [...opts.tools, `Edit(/${opts.artifactsDir.replace(/\/+$/, "")}/**)`] : opts.tools;
   return [
     "-p",
     opts.prompt,
     "--output-format",
     "json",
     "--allowedTools",
-    opts.tools.join(","),
+    tools.join(","),
     ...(request.readOnly ? [] : ["--permission-mode", "acceptEdits"]),
     // Nobody answers prompts here: deny, tell the agent not to retry.
     "--permission-prompts",

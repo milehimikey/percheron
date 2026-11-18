@@ -4,9 +4,14 @@
 #
 #   docker build -t percheron-sandbox:jvm -f examples/sandbox/Dockerfile.jvm examples/sandbox
 #
-# Gradle itself comes from the project's wrapper on first use. To keep each
-# sandbox from downloading it and every dependency again, mount one cache
-# directory into all of them (`mounts: ["/srv/percheron/cache/gradle:/home/agent/.gradle"]`).
+# Gradle itself comes from the project's wrapper on first use. Do NOT mount one
+# Gradle home into several sandboxes: Gradle's locks on its home do not work
+# across containers, and the second build fails after a minute with "Timeout
+# waiting to lock journal cache". Give each sandbox its own home and share the
+# dependencies read-only instead: mount a copy of a warmed `caches/modules-2`
+# and point GRADLE_RO_DEP_CACHE at its parent directory, e.g.
+#   mounts: ["/srv/percheron/cache/gradle-ro:/gradle-ro:ro"]
+#   run:    ["env", "GRADLE_RO_DEP_CACHE=/gradle-ro", "./gradlew", "test"]
 # Tests that start containers need a Docker daemon: see deploy/dind.sh.
 FROM percheron-sandbox:base
 
