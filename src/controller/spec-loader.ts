@@ -587,7 +587,7 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
       return step;
     }
     case "check": {
-      if (!ctx.only(path, raw, ["id", "kind", "run", "retryUnrelated", "irreversible", "on"], ["run"])) return null;
+      if (!ctx.only(path, raw, ["id", "kind", "run", "retryUnrelated", "irreversible", "escalateOn", "on"], ["run"])) return null;
       const run: string[][] = [];
       if (!Array.isArray(raw["run"]) || raw["run"].length === 0) {
         if (raw["run"] !== undefined) ctx.error(`${path}.run`, "must be a non-empty list of commands", "Each row is a command string (split shell-style, no shell) or an argv list.");
@@ -628,6 +628,11 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
       if (retry !== undefined) {
         if (typeof retry === "number" && Number.isInteger(retry) && retry >= 0) step.retryUnrelated = retry;
         else ctx.error(`${path}.retryUnrelated`, `must be a non-negative integer, got ${describe(retry)}`, "How many times a command is re-run when every failing test it names is outside the node's diff; 1 is the usual value.");
+      }
+      const esc = raw["escalateOn"];
+      if (esc !== undefined) {
+        if (Array.isArray(esc) && esc.length > 0 && esc.every((c) => typeof c === "number" && Number.isInteger(c) && c >= 1 && c <= 255)) step.escalateOn = esc as number[];
+        else ctx.error(`${path}.escalateOn`, `must be a non-empty list of exit codes from 1 to 255, got ${describe(esc)}`, "List the codes a command exits with when the failure is not the work's to fix, e.g. `escalateOn: [78]`.");
       }
       if (raw["irreversible"] !== undefined) {
         if (typeof raw["irreversible"] !== "boolean") ctx.error(`${path}.irreversible`, `must be true or false, got ${describe(raw["irreversible"])}`, "Mark a step that cannot be taken back with `irreversible: true`.");

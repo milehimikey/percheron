@@ -694,3 +694,107 @@ test("a decisions-ruled gate stays parked until every decision the node made has
   for (let i = 0; i < 3; i++) await c.tick();
   assert.deepEqual((await c.summary()).done, ["n1"]);
 });
+
+test("escalateOn: a check that exits with a listed code escalates at once, spends no round, and retry runs the step again with no agent task", async () => {
+  const adapter = new ScriptedAdapter([done(0.1)]);
+  let code = 78;
+  const ran: string[] = [];
+  adapter.exec = async (_ws, cmd) => {
+    ran.push(cmd.join(" "));
+    return cmd[0] === "plan" ? { exitCode: code, stdout: code ? "FAILED no AWS credentials in the controller's environment\n" : "", stderr: "", durationMs: 0 } : { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
+  };
+  const s = spec(undefined);
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "plan", failed: "escalate" } },
+    { id: "plan", kind: "check", run: [["plan", "{key}"]], escalateOn: [78], on: { done: "node-done", failed: "implement" } },
+  ];
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 8; i++) { await c.tick(); await new Promise((r) => setTimeout(r, 5)); }
+  assert.deepEqual((await c.summary()).escalated, ["n1"]);
+  assert.equal(adapter.requests.length, 1, "the writer is not sent back for a failure it cannot fix");
+  const n1 = ledger.nodes.get("n1")!;
+  assert.equal(n1.escalatedAt, "plan");
+  assert.equal(n1.round, 0, "no round is spent");
+  assert.equal(n1.refs["lastCheckFailure"], undefined, "the output is not kept as feedback for the agent");
+  const escalated = ledger.events.map((e) => e.event).find((e) => e.kind === "escalated");
+  assert.match(escalated?.kind === "escalated" ? escalated.summary : "", /check plan: plan n1 exited 78.*no AWS credentials.*percheron retry/);
+
+  await assert.rejects(c.retry("ghost", "x"), /not a node/);
+  code = 0; // the person fixed the cause
+  assert.equal(await c.retry("n1", "signed in again"), "plan");
+  const reopened = ledger.events.map((e) => e.event).filter((e) => e.kind === "reopened").at(-1);
+  assert.deepEqual(reopened, { kind: "reopened", nodeKey: "n1", summary: "signed in again", stepId: "plan" });
+  for (let i = 0; i < 3; i++) { await c.tick(); await new Promise((r) => setTimeout(r, 5)); }
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.equal(adapter.requests.length, 1, "retry starts no agent task");
+  assert.equal(ran.filter((r) => r === "plan n1").length, 2);
+  await assert.rejects(c.retry("n1", "again"), /not escalated/);
+});
+
+test("escalateOn: any other exit code still takes on.failed", async () => {
+  const adapter = new ScriptedAdapter([done(0.1), done(0.1)]);
+  let calls = 0;
+  adapter.exec = async (_ws, cmd) => (cmd[0] === "plan" && calls++ === 0 ? { exitCode: 1, stdout: "FAILED terraform validate\n", stderr: "", durationMs: 0 } : { exitCode: cmd[0] === "plan" ? 0 : 1, stdout: "", stderr: "", durationMs: 0 });
+  const s = spec(undefined);
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "plan", failed: "escalate" } },
+    { id: "plan", kind: "check", run: [["plan"]], escalateOn: [78], on: { done: "node-done", failed: "implement" } },
+  ];
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 12; i++) { await c.tick(); await new Promise((r) => setTimeout(r, 5)); }
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.equal(adapter.requests.length, 2, "an ordinary failure goes back to the writer");
+});
+
+test("retry: a node that escalated before it started has no step to go back to", async () => {
+  const gap: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", dependsOn: [], meta: { state: "gap" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  const ledger = new MemLedger();
+  const c = new Controller(spec(undefined), { provider: gap, adapters: { fake: new ScriptedAdapter([]) }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  await c.tick();
+  await assert.rejects(c.retry("n1", "x"), /no step to go back to.*percheron reopen/);
+});
+
+test("runUntilSettled returns when every pending node waits behind an escalated or parked one", async () => {
+  // a escalates; b depends on a; c depends on b; d parks at a gate; e depends on d.
+  const chain: Provider<unknown> = {
+    ...provider,
+    deriveGraph: async () => ({
+      nodes: [
+        { key: "a", dependsOn: [], meta: {} },
+        { key: "b", dependsOn: ["a"], meta: {} },
+        { key: "c", dependsOn: ["b"], meta: {} },
+        { key: "d", dependsOn: [], meta: {} },
+        { key: "e", dependsOn: ["d"], meta: {} },
+      ],
+      derivedFrom: { id: "fake", version: "0" },
+    }),
+  };
+  class ByNode extends ScriptedAdapter {
+    override async createTask(request: TaskRequest): Promise<TaskRef> {
+      this.results.push(request.idempotencyKey.includes("/a/") ? { exit: "blocked", artifacts: [], spend: { usd: 0.1 } } : done(0.1));
+      return super.createTask(request);
+    }
+  }
+  const adapter = new ByNode([]);
+  const s = spec(undefined);
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "gate", failed: "escalate", blocked: "escalate" } },
+    { id: "gate", kind: "human", gate: { summary: "sign" }, acceptance: { observer: "sign-off", candidateRef: "", verdicts: [] }, on: { done: "node-done", failed: "escalate" } },
+  ];
+  const lines: string[] = [];
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider: chain, adapters: { fake: adapter }, observers: {}, ledger, log: (l) => lines.push(l) });
+  await c.plan();
+  const summary = await c.runUntilSettled({ pollMs: 1, maxTicks: 40 });
+  assert.deepEqual(summary.escalated, ["a"]);
+  assert.deepEqual(summary.parked, ["d"]);
+  assert.deepEqual(summary.pending, ["b", "c", "e"]);
+  const stop = lines.find((l) => l.startsWith("stopping:"));
+  assert.ok(stop, `the controller says why it stopped (ran to the tick limit instead?)\n${lines.join("\n")}`);
+  assert.match(stop, /b waits behind a \(escalated\); c waits behind a \(escalated\); e waits behind d \(parked\)/);
+});

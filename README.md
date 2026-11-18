@@ -45,6 +45,7 @@ percheron validate engagement.yaml
 percheron run      engagement.yaml            # drives until settled; resumable
 percheron status   engagement.yaml
 percheron reopen   engagement.yaml <node> --reason "..." [--feedback "..."]   # un-escalate
+percheron retry    engagement.yaml <node> --reason "..."                      # un-escalate onto the step it stopped at
 percheron reject   engagement.yaml <node> --reason "..." [--feedback "..."]   # say no at a gate
 percheron stop     engagement.yaml            # end the controller only; agents keep running
 ```

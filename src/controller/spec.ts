@@ -58,6 +58,15 @@ export interface CheckStepSpec {
    * hash), so what runs is what the person accepted.
    */
   irreversible?: boolean;
+  /**
+   * Exit codes by which a command says "this failure is not the work's to
+   * fix": credentials ran out, a tool is missing on the machine, the pipeline
+   * has no price for a resource. The node escalates at once with the command's
+   * output, whatever `on.failed` says. No round is spent, nothing is re-run,
+   * and the output is not kept as feedback for the agent. After the cause is
+   * fixed, `percheron retry` runs the step again without a new agent task.
+   */
+  escalateOn?: number[];
   on: Partial<Record<"done" | "failed", RouteTarget>>;
 }
 

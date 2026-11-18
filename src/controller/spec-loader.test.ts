@@ -353,6 +353,23 @@ test("an irreversible step is entered only from a gate that waits for an observe
   assert.deepEqual(paths(make(merged, { retryUnrelated: 1 })), ["pipeline.steps[2].retryUnrelated"]);
 });
 
+test("escalateOn is a non-empty list of exit codes", () => {
+  const make = (escalateOn: unknown) => {
+    const doc = base() as { pipeline: { entry: string; steps: Array<Record<string, unknown>> } };
+    const first = doc.pipeline.steps[0]!;
+    doc.pipeline.steps = [
+      { ...first, on: { ...(first["on"] as object), done: "plan" } },
+      { id: "plan", kind: "check", run: [["sh", "plan.sh"]], escalateOn, on: { done: "node-done", failed: "escalate" } },
+    ];
+    return validateSpecDocument(doc, { baseDir: repoRoot });
+  };
+  const ok = make([78]);
+  assert.deepEqual(errors(ok), []);
+  const plan = ok.spec?.pipeline.steps[1];
+  assert.deepEqual(plan?.kind === "check" && plan.escalateOn, [78]);
+  for (const bad of [[], [0], [256], ["78"], 78]) assert.deepEqual(paths(make(bad)), ["pipeline.steps[1].escalateOn"]);
+});
+
 test("ledger.remote takes an http URL and nothing else", () => {
   assert.deepEqual(validateSpecDocument({ ...base(), ledger: { remote: "http://localhost:8090" } }, { baseDir: repoRoot }).spec?.ledger, { remote: "http://localhost:8090" });
   assert.deepEqual(paths(validateSpecDocument({ ...base(), ledger: { remote: "localhost:8090" } }, { baseDir: repoRoot })), ["ledger.remote"]);

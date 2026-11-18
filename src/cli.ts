@@ -6,6 +6,7 @@
  *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
  *   percheron status   <engagement.yaml> [--json]
  *   percheron reopen   <engagement.yaml> <node> --reason "<why>"
+ *   percheron retry    <engagement.yaml> <node> --reason "<why>"
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
  *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
  *   percheron decisions <engagement.yaml> [--all] [--json] [--template]
@@ -47,6 +48,7 @@ const USAGE = [
   "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback]   (controller stopped)",
+  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\"   (escalated node goes back to the step it stopped at, no new agent task before it; controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
   "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
   "  percheron decisions <engagement.yaml> [--all] [--json] [--template]   (the review queue; --all includes ruled and superseded; --template prints a review file to fill in)",
@@ -164,7 +166,7 @@ async function status(file: string, args: string[]): Promise<number> {
   const pid = await readPidFile(pidFile(rt.stateDir, rt.spec.name));
   process.stdout.write(`${rt.spec.name}: done ${summary.done.length} · parked ${summary.parked.length} · pending ${summary.pending.length} · escalated ${summary.escalated.length} · spend $${spend.toFixed(2)} · controller ${pid === null ? "not running" : `running (pid ${pid})`}\n`);
   for (const n of nodes.sort((a, b) => a.nodeKey.localeCompare(b.nodeKey))) {
-    const where = n.terminal ? n.terminal.toUpperCase() : n.parked ? `parked@${n.parked.gateStepId}` : `${n.stepId ?? "-"}${n.activeTask || n.groupTasks ? " (running)" : ""}`;
+    const where = n.terminal ? `${n.terminal.toUpperCase()}${n.terminal === "escalated" && n.escalatedAt ? `@${n.escalatedAt}` : ""}` : n.parked ? `parked@${n.parked.gateStepId}` : `${n.stepId ?? "-"}${n.activeTask || n.groupTasks ? " (running)" : ""}`;
     const edges = Object.entries(n.rounds ?? {}).map(([e, c]) => `${e}:${c}`).join(" ");
     process.stdout.write(`  ${n.nodeKey.padEnd(26)} ${where.padEnd(22)} round ${n.round}${edges ? ` [${edges}]` : ""} hops ${n.hops} $${(n.spend.usd ?? 0).toFixed(2)}\n`);
   }
@@ -185,6 +187,19 @@ async function reopen(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file);
   const feedback = args.includes("--clear-feedback") ? null : flag(args, "--feedback");
   await rt.controller.reopen(node, reason, feedback === undefined ? {} : { feedback });
+  return 0;
+}
+
+async function retry(file: string, args: string[]): Promise<number> {
+  const node = args.filter((a) => !a.startsWith("--")).find((a) => a !== file && !/^\d+$/.test(a));
+  const reason = flag(args, "--reason");
+  if (!node || !reason) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  const rt = await buildRuntime(file);
+  const at = await rt.controller.retry(node, reason);
+  process.stdout.write(`${rt.spec.name}: ${node} is back at ${at}; \`percheron run\` continues from there\n`);
   return 0;
 }
 
@@ -420,6 +435,8 @@ async function main(argv: string[]): Promise<number> {
       return status(file, rest);
     case "reopen":
       return reopen(file, rest);
+    case "retry":
+      return retry(file, rest);
     case "reject":
       return reject(file, rest);
     case "accept":

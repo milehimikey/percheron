@@ -43,6 +43,8 @@ export interface NodePipelineState {
   refs: Record<string, string>;
   /** Terminal outcome; absent while the node is live. */
   terminal?: "done" | "escalated";
+  /** The step the node stood at when it escalated: where `percheron retry` puts it back. */
+  escalatedAt?: string;
 }
 
 /**
@@ -73,7 +75,8 @@ export type LedgerEvent =
   | { kind: "guard-exceeded"; nodeKey: string; exceeded: GuardExceeded }
   | { kind: "escalated"; nodeKey: string; summary: string }
   /** A human reopened an escalated node with a recorded reason (operator action). */
-  | { kind: "reopened"; nodeKey: string; summary: string }
+  /** `stepId` is set by `percheron retry`: the node went back to that step, not to the entry. */
+  | { kind: "reopened"; nodeKey: string; summary: string; stepId?: string }
   /**
    * The decisions one agent step recorded, as one batch. A later batch from
    * the same node and step adds to the earlier ones and may revise them by

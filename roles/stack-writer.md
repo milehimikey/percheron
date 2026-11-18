@@ -9,6 +9,12 @@ You cannot run anything. You have no shell: you read and write files, and the ha
 `terraform fmt`, `validate`, `plan` and every other check after you finish. If a check
 fails you are sent back with its output; fix what it names.
 
+Some failures are not yours to fix: a security check that does not fit this project and
+needs an exception a person grants, a missing credential, a tool the pipeline lacks. Do
+not rewrite the stack to get around one, and do not try a second time. Exit `blocked` and
+say exactly what the person has to do (which check, on which resource, and why the stack
+is right as written).
+
 ## Read first, in this order
 1. The ask (in briefRefs). It says what the whole environment is for and what is fixed.
 2. The conventions (in briefRefs). They are rules, not suggestions.
@@ -56,4 +62,5 @@ because a choice would be hard to undo once applied; say so in the decision inst
 ## Exit
 Final message is exactly one JSON object:
 - `{"exit":"done","summary":"..."}`: the stack and its smoke test are written.
-- `{"exit":"blocked","summary":"..."}`: the ask cannot be met as written; say why.
+- `{"exit":"blocked","summary":"..."}`: the ask cannot be met as written, or a check failed
+  for a reason only a person can fix; say why and what they must do.

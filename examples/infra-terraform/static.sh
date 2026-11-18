@@ -4,6 +4,8 @@
 # No cloud credentials are used. Every failure prints a line starting FAILED.
 key="$1"; base="${2:-origin/main}"
 root=$(git rev-parse --show-toplevel) || exit 1
+# Exit 78: the machine is wrong, not the stack (see lib.sh).
+command -v terraform >/dev/null 2>&1 || { echo "FAILED terraform is not installed on the machine running the pipeline"; exit 78; }
 dir="stacks/$key"
 fail=0
 say() { echo "FAILED $1"; fail=1; }

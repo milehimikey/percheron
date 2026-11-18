@@ -8,6 +8,12 @@ transfer, requests, stored bytes) is not estimated and is listed as such. A
 resource type this script does not know fails the check: an unpriced resource
 is not a free one. The estimate for this stack is added to the estimates
 already merged for the others (plans/*/cost.json on origin/main).
+
+Exit 1: the stack is over the ceiling or names something that has no price,
+and its writer can change it. Exit 78: this script could not do its work (no
+region, a price lookup that did not answer, a resource type it has no entry
+for) and a person has to fix that; a check step with `escalateOn: [78]`
+escalates at once instead of sending the writer back.
 """
 import glob, json, os, subprocess, sys
 
@@ -25,7 +31,7 @@ def sh(cmd, env=None):
 region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or sh(["aws", "configure", "get", "region"]).stdout.strip()
 if not region:
     print("FAILED no AWS region: set AWS_REGION")
-    sys.exit(1)
+    sys.exit(78)
 
 
 def plan_role_env():
@@ -92,11 +98,13 @@ def ec2_hourly(itype):
                         return usd
         print(f"FAILED the price list has no on-demand Linux price for {itype} in {region}")
     except Exception as e:  # noqa: BLE001
+        global broken
+        broken = True
         print(f"FAILED could not look up the price of {itype} in {region}: {e}")
     return None
 
 
-lines, unknown, notes, failed = [], [], [], False
+lines, unknown, notes, failed, broken = [], [], [], False, False
 for r in resources(plan.get("planned_values", {}).get("root_module", {})):
     if r.get("mode") == "data":
         continue
@@ -162,4 +170,8 @@ print(f"cost: this stack ${mine:.2f} a month; with {len(others)} other stack(s) 
 if total > ceiling:
     print(f"FAILED the environment would cost ${total:.2f} a month, above the ceiling of ${ceiling:.2f}")
     failed = True
-sys.exit(1 if (failed or unknown) else 0)
+# What the writer can fix comes first: it is sent back for that, and the rest is still printed.
+overCeiling = total > ceiling
+if overCeiling or (failed and not broken):
+    sys.exit(1)
+sys.exit(78 if (broken or unknown) else 0)

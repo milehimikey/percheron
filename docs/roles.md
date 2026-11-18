@@ -124,6 +124,17 @@ A `bootstrap` stack creates all three and is the one stack that runs as the oper
 first time. Checkov must be installed on the machine that runs the controller
 (`uv tool install checkov`); the step fails if it is missing.
 
+The scripts fail in two ways. Exit 1 means the stack is wrong, and the writer is sent back
+with the output. Exit 78 means the pipeline or the machine is wrong: no credentials or an
+expired session, no region, a role that does not exist or cannot be assumed, Terraform or
+Checkov not installed, no plan to scan, a price lookup that did not answer, a resource type
+`cost.py` has no entry for. Put `escalateOn: [78]` on the `static` and `plan` steps so
+those escalate at once; after fixing the cause, `percheron retry <spec> <node>` runs the
+step again without a new agent task. A Checkov finding is exit 1, because the script cannot
+tell a stack that should change from a check that does not fit the project. The writer
+can: its contract tells it to exit `blocked` and name the check, and the spec routes
+`blocked` to `escalate`.
+
 `scan.py` fails any plan that removes something. To let one through, the person starting
 the controller names the stack for that run: `PERCHERON_ALLOW_DESTROY=vm percheron run ...`.
 The removal still goes to a pull request.
