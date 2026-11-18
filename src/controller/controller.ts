@@ -287,6 +287,8 @@ interface CheckOutcome {
   lastFailure?: string;
   /** The pinned base the commands were given, when one asked for it. The check runs off the tick, so it is stored when the result is collected. */
   baseRevision?: string;
+  /** Set when a command exited with one of the step's `escalateOn` codes: why the node escalates instead of taking `on.failed`. */
+  escalate?: string;
 }
 
 export interface SettleSummary {
@@ -432,6 +434,12 @@ export class Controller {
         if (summary.pending.length === 0 && summary.parked.length === 0) return summary;
         if (!progressed && !(await this.anyRunning())) {
           if (summary.pending.length === 0) return summary; // only parked left
+          // Every pending node waits behind one a person has to move: polling changes nothing.
+          const behind = await this.blockedBehind(summary);
+          if (behind) {
+            this.log(`stopping: ${behind.join("; ")}. Nothing else can start until a person acts; run again afterwards.`);
+            return summary;
+          }
           // pending but nothing running and no progress: wait one poll then retry
         }
         await new Promise((r) => setTimeout(r, pollMs));
@@ -440,6 +448,45 @@ export class Controller {
     } finally {
       await this.releaseClaims();
     }
+  }
+
+  /**
+   * When every pending node is unstarted and depends, directly or through
+   * other unstarted nodes, on an escalated or parked one: one line per node
+   * saying what it waits behind. Null as soon as one pending node waits for
+   * anything else (a started step, a provider hold, an earlier engagement).
+   */
+  private async blockedBehind(summary: SettleSummary): Promise<string[] | null> {
+    if (summary.pending.length === 0) return null;
+    const states = await this.nodeStates();
+    const byKey = new Map(this.graph.nodes.map((n) => [n.key, n]));
+    const stopped = new Map<string, string>([
+      ...summary.escalated.map((k) => [k, "escalated"] as const),
+      ...summary.parked.map((k) => [k, "parked"] as const),
+    ]);
+    const memo = new Map<string, string | null>();
+    const why = (key: string): string | null => {
+      if (memo.has(key)) return memo.get(key) ?? null;
+      memo.set(key, null); // a dependency cycle is not a reason to stop
+      const s = states.get(key);
+      let found: string | null = null;
+      if (!s || s.stepId === null) {
+        for (const dep of byKey.get(key)?.dependsOn ?? []) {
+          const state = stopped.get(dep);
+          found = state ? `${dep} (${state})` : summary.pending.includes(dep) ? why(dep) : null;
+          if (found) break;
+        }
+      }
+      memo.set(key, found);
+      return found;
+    };
+    const lines: string[] = [];
+    for (const key of summary.pending) {
+      const w = why(key);
+      if (!w) return null;
+      lines.push(`${key} waits behind ${w}`);
+    }
+    return lines;
   }
 
   /**
@@ -498,6 +545,38 @@ export class Controller {
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
     this.log(`${nodeKey}: REOPENED by human: ${reason}`);
+  }
+
+  /**
+   * Operator action: put an ESCALATED node back on the step it stopped at,
+   * with a recorded reason. For a failure whose cause lay outside the work and
+   * has been fixed: the session expired, a tool was missing, an apply could
+   * not start. Nothing before the step runs again, so a check is re-run with
+   * no agent task, and an apply runs the plan that was already approved. It is
+   * the one way an `irreversible` step runs twice, and only a person can ask
+   * for it; whether the saved plan still fits is for the step's own commands
+   * to refuse. A new generation, as with `reopen`. The recorded failure stays
+   * as it was. Run it while the controller is stopped.
+   */
+  async retry(nodeKey: string, reason: string): Promise<string> {
+    if (!this.graph) await this.plan();
+    const node = this.graph.nodes.find((n) => n.key === nodeKey);
+    if (!node) throw new Error(`retry: "${nodeKey}" is not a node of this engagement`);
+    const state = (await this.nodeStates()).get(nodeKey);
+    if (!state || state.terminal !== "escalated") {
+      throw new Error(`retry: "${nodeKey}" is not escalated (${state?.terminal ?? state?.stepId ?? "never started"})`);
+    }
+    const at = state.escalatedAt;
+    if (!at || !this.steps.has(at)) {
+      throw new Error(`retry: "${nodeKey}" has no step to go back to${at ? ` ("${at}" is not in the pipeline)` : " (it escalated before it started)"}; use \`percheron reopen\``);
+    }
+    this.newGeneration(state);
+    state.stepId = at;
+    await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, stepId: at });
+    await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
+    await this.deps.ledger.setNodeState(state);
+    this.log(`${nodeKey}: RETRY of ${at} by human: ${reason}`);
+    return at;
   }
 
   /**
@@ -587,6 +666,7 @@ export class Controller {
    */
   private newGeneration(state: NodePipelineState): void {
     delete state.terminal;
+    delete state.escalatedAt;
     delete state.activeTask;
     delete state.groupTasks;
     delete state.parked;
@@ -1513,7 +1593,7 @@ export class Controller {
     }
     if (!running.done || !running.result) return; // still running
     this.checks.delete(key);
-    const { pass, details, lastFailure, baseRevision } = running.result;
+    const { pass, details, lastFailure, baseRevision, escalate } = running.result;
     if (lastFailure) state.refs["lastCheckFailure"] = lastFailure;
     if (baseRevision) state.refs["baseRevision"] = baseRevision;
     await this.deps.ledger.append({
@@ -1524,6 +1604,11 @@ export class Controller {
       detail: details.join(" | "),
     });
     this.log(`${node.key}: check ${step.id} ${pass ? "PASS" : "FAIL"}`);
+    if (escalate) {
+      // The command said the failure is not the work's: no route, no round, no agent task.
+      await this.escalate(node, state, `check ${step.id}: ${escalate}`);
+      return;
+    }
     const target = step.on[pass ? "done" : "failed"];
     if (!target) {
       await this.escalate(node, state, `check ${step.id} ${pass ? "done" : "failed"} has no route`);
@@ -1560,6 +1645,18 @@ export class Controller {
         details.push(`${cmd.join(" ")} -> ${res.exitCode} (${Math.round((Date.now() - started) / 1000)}s)`);
         if (res.exitCode === 0) break;
         const raw = `${res.stdout}\n${res.stderr}`;
+        if (step.escalateOn?.includes(res.exitCode)) {
+          const ref = await this.persistCheckOutput(adapter, node, state, step, cmd, res.exitCode, raw);
+          const said = failureExcerpt(raw).split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 3).join(" / ");
+          if (said) details.push(said);
+          if (ref) details.push(`full output: ${ref}`);
+          return {
+            pass: false,
+            details,
+            escalate: `${cmd.join(" ")} exited ${res.exitCode}, which this step reads as not the work's to fix${said ? `: ${said}` : ""}${ref ? ` (full output: ${ref})` : ""}. Fix the cause, then \`percheron retry\`.`,
+            ...pin,
+          };
+        }
         // Name the failing tests even when the runner's output does not
         // (gradle --quiet): the JUnit XML it wrote still does. Same for the
         // lint report ktlint points at instead of printing.
@@ -1857,6 +1954,7 @@ export class Controller {
     summary: string,
   ): Promise<void> {
     state.terminal = "escalated";
+    if (state.stepId !== null) state.escalatedAt = state.stepId;
     state.stepId = null;
     delete state.activeTask;
     await this.deps.ledger.append({ kind: "escalated", nodeKey: node.key, summary });

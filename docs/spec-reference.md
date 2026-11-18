@@ -288,9 +288,20 @@ is bounded by `maxRounds`.
 | `run` | yes | A non-empty list of commands. Each is an argv list, or a string split shell-style with no shell at run time. `{node.key}` is replaced at run time with the node's key, `{node.base}` with the commit the node's branch left its base at, and `{node.signedBy}` with the name given at the node's sign-off gate. `{config.<path>}` is replaced at load time from `work.config` and must resolve to a scalar. Any other brace placeholder is an error. |
 | `retryUnrelated` | no | A non-negative integer, default 0. When a command fails and every test it names as failing lies outside the node's diff, the command is run again, up to this many times, before the failure is routed. 1 is the usual value. |
 | `irreversible` | no | Boolean. Mark a step whose commands cannot be taken back: applying a plan, running a migration, publishing a release. See the rules below. |
+| `escalateOn` | no | A non-empty list of exit codes, each from 1 to 255. A command that exits with one of them says the failure is not the work's to fix. See below. |
 | `on` | yes | Exits `done` and `failed`. All commands exit 0 means `done`. |
 
 Commands run in the node's worktree, so paths are relative to it.
+
+`escalateOn` is for the failures no rewrite of the work can cure: the session expired, a
+tool is not installed, the pipeline's own script has no entry for something. Without it
+such a failure takes `on.failed`, the agent is sent back with output it can do nothing
+about, and the node reaches `maxRounds` having paid for every round. With it the node
+escalates at once: `on.failed` is not taken, no round is spent, the command is not re-run,
+and its output is filed as evidence but not kept as feedback for the agent. The escalation
+names the command and its first lines of output. Fix the cause and run `percheron retry`,
+which runs the step again and starts no agent task. The scripts in
+`examples/infra-terraform/` use exit code 78 for this.
 
 A failing test is outside the diff when neither its package directory nor its class name
 appears in any file the node changed against its base. A failure that names no test, or a
@@ -305,6 +316,9 @@ An `irreversible` step is held to four rules, checked when the spec loads:
 - Its `failed` route is `escalate`. A person decides what happens after a change that
   stopped halfway.
 - It has no `retryUnrelated`.
+
+The controller never runs an irreversible step twice by itself. A person can, with
+`percheron retry`, after a failure that stopped the step before it changed anything.
 
 The loader cannot check the last rule, so the step's own commands must: act on something
 made before the gate, and refuse anything else. The Terraform example saves a plan, puts

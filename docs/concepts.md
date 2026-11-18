@@ -110,6 +110,12 @@ there escalates instead of looping. The step itself acts on an artifact made bef
 gate, such as a saved plan identified by its hash, so what runs is exactly what the person
 accepted.
 
+**Failures that are not the work's.** A check that fails sends the agent back to fix its
+work. Some failures no rewrite can cure: an expired session, a missing tool, a gap in the
+pipeline's own scripts. A check step lists the exit codes that mean this (`escalateOn`),
+and a command that exits with one escalates the node at once, before any agent run is
+spent on it.
+
 **Roles and adapters.** A role such as `implementer` is bound to an adapter and a model. The
 adapter is the executor. Independence between roles is data: the critic may declare that it
 must not share the implementer's model and must not see the reviewer's output, and the
@@ -126,9 +132,11 @@ was checked, a continuation note for whoever resumes, or the findings of a revie
 checks leave their full output. All of it lands under the adapter's state directory, per
 node, where a human at a gate can read it.
 
-**Operator actions.** Four commands exist for the human who runs the controller. `reopen`
+**Operator actions.** Five commands exist for the human who runs the controller. `reopen`
 un-escalates a node and sends it back through the pipeline in a new generation, carrying
-the failure or a note from the human as feedback. `reject` says no at a parked gate.
+the failure or a note from the human as feedback. `retry` un-escalates a node onto the step
+it stopped at, for a failure whose cause was outside the work and has been fixed. `reject`
+says no at a parked gate.
 `accept` says yes at a gate that asks for a person's sign-off, and records who gave it.
 `rule` confirms or overrules a decision an agent recorded.
 

@@ -22,8 +22,11 @@ a node usually meets them:
 | `gate <gate> cleared by observed fact` | The observer saw the fact the gate waited for; the evidence is in the `gate-cleared` event |
 | `gate <gate> REJECTED by human: <reason>` | `percheron reject` was run |
 | `DONE` | The node routed to `node-done` |
-| `ESCALATED: <why>` | The node is terminal until a human reopens it |
+| `ESCALATED: <why>` | The node is terminal until a human reopens or retries it |
+| `ESCALATED: check <step>: <command> exited N, which this step reads as not the work's to fix: ...` | The command exited with one of the step's `escalateOn` codes. No agent was sent back. Fix the cause, then `percheron retry` |
 | `REOPENED by human: <reason>` | `percheron reopen` was run |
+| `RETRY of <step> by human: <reason>` | `percheron retry` was run |
+| `stopping: <node> waits behind <node> (escalated); ...` | Every node not yet started depends on an escalated or parked one, so the controller exited instead of polling. Act on the nodes named, then `run` again |
 | `not ready (<codes>)` | The provider says the node cannot start yet |
 | `preflight BLOCKING [<code>] <detail>` | The run refused to start |
 
@@ -130,9 +133,9 @@ will read it, then `reopen` with the decision as feedback.
 holds it, for example because an upstream slice lies outside this engagement. Fix the
 cause in the provider's world, or accept that this run will not build it.
 
-## Reopen, reject and accept
+## Reopen, retry, reject and accept
 
-All three are run with the controller stopped.
+All four are run with the controller stopped.
 
 `percheron reopen <spec> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback]`
 takes an escalated node back to the entry step in a new generation. Rounds and hops start
@@ -140,6 +143,20 @@ at zero. By default the last recorded failure rides along as feedback; `--feedba
 replaces it with your note, prefixed "human note:"; `--clear-feedback` removes it. The
 provider's state moves to `onReopen` first so a provider hold does not refuse the dispatch.
 The reason is recorded in the event log.
+
+`percheron retry <spec> <node> --reason "<what was fixed>"` puts an escalated node back on
+the step it stopped at, in a new generation. Nothing before that step runs again: no agent
+task, no new plan, no new pull request. Use it when the cause lay outside the work and you
+have fixed it: you signed in again, installed the missing tool, added the exception or the
+price a script asked for. Use `reopen` when the work itself has to change. `status --json`
+shows the step as `escalatedAt`. The recorded failure is left as it was.
+
+`retry` is also the only way an `irreversible` step runs a second time. That is safe only
+as far as the step's own commands make it so. `apply.sh` applies the saved plan whose hash
+was merged, and Terraform refuses a saved plan once the state has moved. So a retry works
+when the apply failed before it changed anything, such as a role that could not be
+assumed. After an apply that stopped halfway, the retry is refused by Terraform, and the
+node needs `reopen`, a new plan and a new merge.
 
 `percheron reject <spec> <node> --reason "<why>" [--feedback "<note>"]` refuses a parked
 gate. The gate's `failed` route runs, usually `escalate`. A note is recorded the same way,
@@ -430,7 +447,9 @@ main checkout to diff against it. That is the harness doing its job.
 | Task exits failed with `indeterminate` | The `claude` process died without a parseable result | Read `.percheron/tasks/<id>/stdout.json`; reopen or let the retry run |
 | Every validate takes a quarter of an hour | Cold compile and a full suite per worktree | Share a build cache across worktrees, or add a cheaper check before the full suite |
 | Agent output full of permission denials | Confinement | Normal. Only a quarantine entry means something actually escaped |
-| `percheron: ... is not parked` / `is not escalated` | reopen and reject apply to specific states | Check `status`; reject needs a parked node, reopen an escalated one |
+| `percheron: ... is not parked` / `is not escalated` | reopen, retry and reject apply to specific states | Check `status`; reject needs a parked node, reopen and retry an escalated one |
+| A check fails for a reason the agent cannot fix and loops to `maxRounds` | The step treats every non-zero exit as the work's fault | Have the command exit with a code of its own for those failures and list it in the step's `escalateOn` |
+| `retry: ... has no step to go back to` | The node escalated before it started (a provider `gap`), or the spec no longer has that step | `percheron reopen` |
 | Validate fails on a test in another slice's package | A shared test container or port, not this node's code | Set `retryUnrelated: 1` on the check; the implementer otherwise gets the failure as feedback and can declare done without changes |
 | Feedback says `KtLint found code style violations` with a path | ktlint writes findings to a report file | Nothing to do: the `KTLINT file:line:col` lines above it are read from that file |
 | `a controller for <name> is already running (pid N)` | A second `run` on the same engagement, or a controller you thought was gone | `percheron stop`, or `percheron status` to see the pid |
