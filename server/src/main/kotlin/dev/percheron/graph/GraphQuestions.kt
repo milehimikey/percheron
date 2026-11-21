@@ -105,6 +105,16 @@ object GraphQuestions {
                 """,
             ),
             Question(
+                "specs", "The design documents this engagement's work carries out: the version each was planned against, how the work ended, and the decisions that cite the document.", emptyList(),
+                """
+                MATCH (w:Work {engagement: ${'$'}engagement})-[i:implements]->(s:Spec)
+                OPTIONAL MATCH (d:Decision)-[:cites|concerns]->(s)
+                RETURN s.key AS spec, s.title AS title, i.version AS planned, s.version AS latest, size(coalesce(s.versions, [])) AS versions,
+                       w.node AS node, coalesce(w.terminal, w.step, 'not started') AS state, count(DISTINCT d) AS decisions
+                ORDER BY spec
+                """,
+            ),
+            Question(
                 "standing-rules", "Standing rules a person ratified in other engagements and has not retired: what a new run is handed as precedent.", emptyList(),
                 """
                 MATCH (r:Rule)

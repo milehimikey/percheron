@@ -9,7 +9,7 @@
  *    (provider graph + pipeline states + events) alone — files, no memory.
  */
 
-import type { Artifact, BudgetSpend, ExitKind, GuardExceeded, SchemaRef } from "./core.js";
+import type { Artifact, BudgetSpend, ExitKind, GuardExceeded, SchemaRef, SpecDoc } from "./core.js";
 import type { TaskRef } from "./adapter.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, SourcePin } from "./decision.js";
 import type { Ref } from "./core.js";
@@ -148,7 +148,7 @@ export type LedgerEvent =
       kind: "graph-derived";
       derivedFrom: SchemaRef;
       hash: string;
-      nodes: Array<{ key: string; dependsOn: string[]; title?: string; tracking?: string; orderingHint?: number }>;
+      nodes: Array<{ key: string; dependsOn: string[]; title?: string; tracking?: string; orderingHint?: number; specs?: SpecDoc[] }>;
     }
   /**
    * What the engagement was run with: the pipeline's steps and each role's

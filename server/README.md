@@ -90,7 +90,8 @@ Two layers are written.
   of a log and is not on the timeline; it updates `claimedBy` on the work item.
 - **The things.** `Engagement`, `Work`, `Run` (one dispatch of a step), `Evidence` (a check
   result, a verdict, an artifact a run left), `Decision`, `Ruling`, `Rule`, `Source`,
-  `Actor`, `PullRequest`, `Commit`, `Repo`.
+  `Actor`, `PullRequest`, `Commit`, `Repo`, and `Spec` (a design document, keyed
+  `<model>/<name>`; it keeps the content hash of each version it has been seen at).
 
 | Edge | From, to | Written from |
 |---|---|---|
@@ -101,6 +102,9 @@ Two layers are written.
 | `by` | Run to Actor (`agent/<role>`, with the model on the edge); a `reopened` Event to who did it | `dispatched`, `reopened` |
 | `depends_on` | Work to Work | `graph-derived` |
 | `serves` | Actor to Engagement, with the adapter and model on the edge | `configured` |
+| `implements` | Work to Spec, with the version of the document the work was planned against | `graph-derived` |
+| `part_of` | Spec to the Spec it belongs to (a slice's document to its model) | `graph-derived` |
+| `cites` | Decision to Spec, with the lines cited, when a citation `path:line` names a known document's path | `decided` |
 | `evidences` | Evidence to Work | `check`, `judged`, `exited` |
 | `rules_on`, `by` | Ruling to Decision; Ruling or Rule to Actor | `ruled`, `rule-ratified`, `rule-retired` |
 | `concerns`, `cites`, `supersedes`, `applies` | Decision to what it names | `decided` |

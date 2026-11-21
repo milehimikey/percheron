@@ -57,8 +57,10 @@ The events say enough to follow a run without the node's state beside them:
   agent closed with, and the commit it left when the adapter knows it. When the controller
   changed the exit (a declared artifact was missing, a limit was hit), `reported` keeps
   what the adapter said.
-- `graph-derived` is the work graph as the provider gave it: each node with its title and
-  what it depends on. `configured` is what the run was started with: steps, each role's
+- `graph-derived` is the work graph as the provider gave it: each node with its title,
+  what it depends on, and the design documents it carries out with the hash of each one's
+  content (the em provider gives a slice's document). A document that changes makes a new
+  `graph-derived` event, so the record shows which version each piece of work was for. `configured` is what the run was started with: steps, each role's
   adapter and model, guards, budgets. Both are written when a run starts and only when
   they differ from the last one recorded, so the log shows each change to the plan or the
   settings and nothing for a run that changed neither.
@@ -167,6 +169,7 @@ name, and `percheron graph <spec> <question>` asks one about this engagement:
 | `runs --node <key>` | each run on one work item: who, exit, cost, what the agent said, the commit |
 | `decisions` | decisions by class: made, confirmed, overruled, waiting |
 | `rulings --class <class>` | what a person ruled on that class of question, in every engagement |
+| `specs` | the design documents the work carries out: the version planned against, how the work ended, decisions that cite the document |
 | `standing-rules` | standing rules in force in other engagements: what a new run here is handed as precedent |
 
 `--json` gives the rows with `position` and `head`: the last event the graph had read and

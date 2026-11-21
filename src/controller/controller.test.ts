@@ -910,6 +910,33 @@ test("the work graph and the settings are written down when a run starts, and ag
   assert.equal(of("configured").length, 2);
 });
 
+test("the documents a node carries out are recorded with the graph, and a changed document is a changed plan", async () => {
+  let version = "aaaa";
+  const withSpec: Provider<unknown> = {
+    ...provider,
+    deriveGraph: async () => ({
+      nodes: [{ key: "n1", dependsOn: [], meta: {}, specs: [{ ref: { kind: "spec" as const, id: "shed/n1", version }, title: "N1", path: "slices/n1.md", partOf: { kind: "spec" as const, id: "shed" } }] }],
+      derivedFrom: { id: "fake", version: "0" },
+    }),
+  };
+  const ledger = new MemLedger();
+  const start = async () => {
+    const c = new Controller(spec(undefined), { provider: withSpec, adapters: { fake: new ScriptedAdapter([done(0.1)]) }, observers: {}, ledger, log: () => {} });
+    await c.plan();
+    await c.tick();
+  };
+  await start();
+  await start();
+  const derived = () => ledger.events.map((e) => e.event).filter((e) => e.kind === "graph-derived");
+  assert.equal(derived().length, 1);
+  const first = derived()[0]!;
+  assert.ok(first.kind === "graph-derived");
+  assert.deepEqual(first.nodes[0]!.specs, [{ ref: { kind: "spec", id: "shed/n1", version: "aaaa" }, title: "N1", path: "slices/n1.md", partOf: { kind: "spec", id: "shed" } }]);
+  version = "bbbb";
+  await start();
+  assert.equal(derived().length, 2, "the same nodes with a changed document are written down again");
+});
+
 test("a reopen names the person who did it", async () => {
   const s = spec(undefined);
   s.pipeline.guards = { maxRounds: 1, maxHops: 20 };

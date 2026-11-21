@@ -223,6 +223,21 @@ class GraphTranslator {
                     work(engagement, d.asText(), out)
                     edge(Labels.WORK, "$engagement/$key", "depends_on", Labels.WORK, "$engagement/${d.asText()}", e, out)
                 }
+                // The documents the node carries out. The edge keeps the version the work was planned against;
+                // the node keeps the latest one seen and when it was first seen at that version.
+                n["specs"]?.forEach { doc ->
+                    val spec = doc["ref"]?.text("id") ?: return@forEach
+                    val version = doc["ref"]?.text("version")
+                    node(Labels.SPEC, spec, mapOf("title" to doc.text("title"), "path" to doc.text("path")), out)
+                    out +=
+                        Write(
+                            "MATCH (s:Spec {key: \$key}) WHERE s.version IS NULL OR s.version <> \$version " +
+                                "SET s.version = \$version, s.versionAt = \$at, s.versions = coalesce(s.versions, []) + \$version",
+                            mapOf("key" to spec, "version" to version, "at" to e.at.toString()),
+                        )
+                    edge(Labels.WORK, "$engagement/$key", "implements", Labels.SPEC, spec, e, out, mapOf("version" to version))
+                    doc["partOf"]?.let { link(Labels.SPEC, spec, "part_of", it, e, "observed", out) }
+                }
             }
             "configured" -> {
                 node(
@@ -438,6 +453,17 @@ class GraphTranslator {
             edge(Labels.EVENT, e.position.toString(), "recorded", Labels.DECISION, key, e, out)
             d["scope"]?.get("ref")?.let { link(Labels.DECISION, key, "concerns", it, e, "observed", out) }
             d["basis"]?.forEach { c -> c["ref"]?.let { link(Labels.DECISION, key, "cites", it, e, "observed", out) } }
+            // A citation `path:line` that names a known document's path is a link to that document.
+            d["basis"]?.forEach { c ->
+                val m = CITE.find(c.text("cite") ?: "") ?: return@forEach
+                out +=
+                    Write(
+                        "MATCH (d:Decision {key: \$key}) MATCH (s:Spec) WHERE s.path = \$path OR \$path ENDS WITH '/' + s.path " +
+                            "MERGE (d)-[r:cites]->(s) ON CREATE SET r.basis = 'observed', r.at = \$at, r.position = \$position " +
+                            "SET r.lines = [l IN coalesce(r.lines, []) WHERE l <> \$line] + \$line",
+                        mapOf("key" to key, "path" to m.groupValues[1], "line" to m.groupValues[2].toLong(), "at" to e.at.toString(), "position" to e.position),
+                    )
+            }
             d["supersedes"]?.let { link(Labels.DECISION, key, "supersedes", it, e, "observed", out) }
             d["applies"]?.let { link(Labels.DECISION, key, "applies", it, e, "inferred", out) }
             // What the agent believes rests on the decision is a claim until a dispatch manifest shows it.
@@ -622,6 +648,8 @@ class GraphTranslator {
 
     companion object {
         private val DURATION = Regex("\\b\\d+(\\.\\d+)?\\s?(ms|s|m|h)\\b(\\s\\d+(\\.\\d+)?\\s?(ms|s|m|h)\\b)*")
+        /** `slices/my-account.md:101`: a file and a line. */
+        private val CITE = Regex("^\\s*([\\w./-]+\\.[A-Za-z0-9]+):(\\d+)")
         private val ATTRIBUTE = Regex("[A-Za-z][A-Za-z0-9]{0,39}")
         private val PULL_URL = Regex("^https://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\\d+)/?$")
 

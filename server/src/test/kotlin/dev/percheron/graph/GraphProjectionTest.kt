@@ -305,6 +305,31 @@ class GraphProjectionTest {
     }
 
     @Test
+    fun `work implements the document it was planned against, a changed document keeps its history, and a decision's citation leads to it`() {
+        fun derived(version: String) =
+            ev("""{"kind":"graph-derived","derivedFrom":{"id":"engagementPlan","version":"1.4"},"hash":"h-$version","nodes":[{"key":"my-account","dependsOn":[],"specs":[{"ref":{"kind":"spec","id":"toolshed/my-account","version":"$version"},"title":"My Account","path":"slices/my-account.md","partOf":{"kind":"spec","id":"toolshed"}}]}]}""")
+        project(listOf(derived("v1")) + story + listOf(derived("v2")))
+        val spec = one("MATCH (:Work {key: 'bench/my-account'})-[i:implements]->(s:Spec {key: 'toolshed/my-account'})-[:part_of]->(:Spec {key: 'toolshed'}) RETURN s.title AS title, s.version AS version, s.versions AS versions, i.version AS planned") { it.asMap() }
+        assertEquals("My Account", spec["title"])
+        assertEquals("v2", spec["version"])
+        assertEquals(listOf("v1", "v2"), spec["versions"])
+        assertEquals("v2", spec["planned"])
+        // The story's decision cites `constitution.md:171`, which is no known document; one that cites the slice document is linked.
+        assertEquals(0, count("MATCH (:Decision)-[:cites]->(:Spec) RETURN count(*)"))
+        val cited = ev("""{"kind":"decided","nodeKey":"my-account","stepId":"implement","decisions":[{"ref":{"kind":"decision","id":"bench/my-account/first-check","version":"1"},"class":"api-shape","scope":{"level":"node","ref":{"kind":"node","id":"bench/my-account"}},"question":"q","options":[{"id":"a","text":"a"}],"choice":"a","basis":[{"cite":"slices/my-account.md:101"},{"cite":"model/slices/my-account.md:175"}],"confidence":"low","reversibility":"cheap","claimedDependents":[],"madeBy":{"role":"implementer","run":{"kind":"run","id":"x"}},"decidedAt":"2026-01-01T00:00:05Z"}]}""")
+        val stored = Stored(900, cited.first, Instant.parse("2026-01-02T00:00:00Z"), eng, json.readTree(cited.second))
+        store.apply(translator.translate(stored), 900, 1, 0)
+        assertEquals(listOf(101L, 175L), one("MATCH (:Decision {key: 'bench/my-account/first-check'})-[c:cites]->(:Spec {key: 'toolshed/my-account'}) RETURN c.lines") { it[0].asList { v -> v.asLong() } })
+        val asked = ask("specs").single()
+        assertEquals("toolshed/my-account", asked["spec"])
+        assertEquals(2L, asked["versions"])
+        assertEquals("done", asked["state"])
+        assertEquals(1L, asked["decisions"])
+        // From a merged pull request to the document its work was for.
+        assertEquals("toolshed/my-account", one("MATCH (:PullRequest {state: 'merged'})<-[:produced]-(:Work)-[:implements]->(s:Spec) RETURN s.key") { it[0].asString() })
+    }
+
+    @Test
     fun `an event with no engagement that is not a fact writes nothing`() {
         assertTrue(translator.translate(Stored(1, NODE_STATE, Instant.EPOCH, null, json.readTree("""{"nodeKey":"x"}"""))).isEmpty())
     }

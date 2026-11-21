@@ -15,8 +15,9 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { access } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { access, readFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 
 import type {
   Provider,
@@ -25,7 +26,7 @@ import type {
   NodeContext,
   NodeTransition,
 } from "../contracts/provider.js";
-import type { Readiness, WorkGraph, WorkNode } from "../contracts/core.js";
+import type { Readiness, SpecDoc, WorkGraph, WorkNode } from "../contracts/core.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -126,6 +127,31 @@ async function emRun(config: EmConfig, args: string[]): Promise<void> {
       `em provider: \`${bin} ${args.join(" ")}\` failed: ${e.stderr?.trim() || e.message || "unknown"}`,
     );
   }
+}
+
+/**
+ * The slice's document, as it stands now: `<model>/<slice>` at the hash of
+ * its content, belonging to the model. Empty when the slice has no document
+ * yet. The model's name is the model file's, without its extension.
+ */
+export async function sliceSpecs(modelFile: string, sliceKey: string): Promise<SpecDoc[]> {
+  const model = basename(modelFile).replace(/\.[^.]+$/, "");
+  const path = join("slices", `${sliceKey}.md`);
+  let content: string;
+  try {
+    content = await readFile(join(dirname(modelFile), path), "utf8");
+  } catch {
+    return [];
+  }
+  const title = /^#\s+(.+)$/m.exec(content)?.[1]?.trim();
+  return [
+    {
+      ref: { kind: "spec", id: `${model}/${sliceKey}`, version: createHash("sha256").update(content).digest("hex").slice(0, 16) },
+      ...(title ? { title } : {}),
+      path,
+      partOf: { kind: "spec", id: model },
+    },
+  ];
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -234,6 +260,8 @@ export class EmProvider implements Provider<EmConfig> {
   async deriveGraph(config: EmConfig): Promise<WorkGraph> {
     const plan = await this.plan(config);
     const slices = (plan["slices"] as unknown as PlanSlice[]) ?? [];
+    const specs = new Map<string, SpecDoc[]>();
+    for (const s of slices) specs.set(s.key, await sliceSpecs(config.model, s.key));
     const nodes: WorkNode[] = slices.map((s) => ({
       key: s.key,
       dependsOn: s.upstreams ?? [],
@@ -250,6 +278,7 @@ export class EmProvider implements Provider<EmConfig> {
           held: s.held,
         }).flatMap(([k, v]) => (v == null ? [] : [[k, String(v)]])),
       ),
+      ...(specs.get(s.key)?.length ? { specs: specs.get(s.key)! } : {}),
     }));
     return {
       nodes,

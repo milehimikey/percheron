@@ -111,6 +111,23 @@ export interface WorkNode {
   orderingHint?: number;
   /** Provider-specific facts, opaque to the controller, passed to context. */
   meta: Record<string, string>;
+  /**
+   * The design documents this node carries out, where the provider knows them
+   * (for em: the slice's document). Recorded with the work graph, so the
+   * record says which version of which document each piece of work was for.
+   */
+  specs?: SpecDoc[];
+}
+
+/** One design document, as it stood when the graph was derived. */
+export interface SpecDoc {
+  /** kind `spec`; id `<model>/<name>`, for example `toolshed/my-account`; `version` is the hash of its content. */
+  ref: Ref;
+  title?: string;
+  /** Where it is, relative to the model's directory: what a citation `path:line` names. */
+  path?: string;
+  /** The document it belongs to (for em: the model), when there is one. */
+  partOf?: Ref;
 }
 
 export interface WorkGraph {

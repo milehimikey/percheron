@@ -2112,6 +2112,8 @@ export class Controller {
       ...(n.title ? { title: n.title } : {}),
       ...(n.tracking ? { tracking: n.tracking } : {}),
       ...(n.orderingHint !== undefined ? { orderingHint: n.orderingHint } : {}),
+      // A document's content hash is part of the graph's hash: a changed spec is a changed plan, and is recorded as one.
+      ...(n.specs?.length ? { specs: n.specs } : {}),
     }));
     const graphHash = hashOf(nodes);
     if (graphHash !== lastGraph) {
