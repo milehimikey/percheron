@@ -72,14 +72,19 @@ starts a Neo4j there) and the service keeps a graph of everything in the event s
 `PERCHERON_GRAPH_USER` and `PERCHERON_GRAPH_PASSWORD` are for a Neo4j with a password.
 Without the URI there is no graph and nothing else changes.
 
-The graph is a projection: it can be emptied and built again from the events at any time,
-and nothing reads it to decide what the ledger says. It is for looking at what happened
+The graph is a projection, kept by an Axon pooled-streaming event processor: it can be
+emptied and built again from the events at any time, and nothing reads it to decide what
+the ledger says. The processor handles every event name under percheron's prefixes, so a
+kind of event the controller starts writing is projected without a change to the service.
+An event the graph already holds is never applied twice, whatever delivers it again. If
+the event store or the graph database is not up yet when the service starts, the
+processor waits for it and the ledger is served meanwhile. It is for looking at what happened
 and for asking questions across engagements.
 
 | Call | What it does |
 |---|---|
 | `GET /v1/graph` | where the projection stands: `position` (last event applied), `head` (last event stored), counts, the last error |
-| `POST /v1/graph/rebuild` | empties the graph and reads every event again |
+| `POST /v1/graph/rebuild` | resets the graph's event processor: the graph is emptied and every event is read again. `GET /v1/graph` shows `replaying: true` while it catches up |
 | `GET /v1/graph/ask` | the questions the graph answers by name |
 | `GET /v1/graph/ask/{name}?engagement=<name>` | one named question about one engagement, with `node` or `class` where the question needs it. Rows, plus `position` and `head`. `percheron graph <spec> <question>` is the same call from the CLI |
 
@@ -182,8 +187,11 @@ projection's tests start a Neo4j container and are skipped when Docker is not ru
   thousand events; a long one wants a projection or a cached read.
 - The service uses the storage engine directly. There are no commands, entities or event
   processors yet.
-- The graph projection reads the storage engine the same way, in one thread, and keeps
-  its position in the graph. One instance of the service may run it.
+- The graph is kept by one Axon event processor, `Projection_WorkRecord_Processor`
+  (pooled-streaming, one segment). Its token store is in memory: the graph holds its own
+  position, written in the same transaction as each event's writes, and the processor is
+  told to begin there when the service starts. One instance of the service may run it; a
+  second would need a token store both can claim from.
 - One shared token, and no notion of who a caller is. Enough to keep strangers out; not
   an identity system. The service speaks plain HTTP: put TLS in front of it.
 - A delivery that never arrives is never noticed. Nothing asks the forge what was missed.

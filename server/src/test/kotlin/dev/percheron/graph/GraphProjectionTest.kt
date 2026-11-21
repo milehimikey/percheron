@@ -330,6 +330,19 @@ class GraphProjectionTest {
     }
 
     @Test
+    fun `an event the graph already holds is not applied again, whoever delivers it`() {
+        project()
+        val before = store.fingerprint()
+        // The processor hands an old event over again: after a restart from an earlier token, say.
+        val again = story[2]
+        val stored = Stored(3, again.first, Instant.parse("2026-01-01T00:02:00Z"), eng, json.readTree(again.second))
+        assertEquals(false, store.apply(translator.translate(stored), 3, 1, 0))
+        assertEquals(before, store.fingerprint())
+        assertEquals(story.size.toLong(), store.position(), "and the position does not go back")
+        assertEquals(true, store.apply(emptyList(), story.size + 1L, 0, 1), "the next one is taken")
+    }
+
+    @Test
     fun `an event with no engagement that is not a fact writes nothing`() {
         assertTrue(translator.translate(Stored(1, NODE_STATE, Instant.EPOCH, null, json.readTree("""{"nodeKey":"x"}"""))).isEmpty())
     }

@@ -32,18 +32,25 @@ class GraphStore(private val driver: Driver) : AutoCloseable {
             s.run("MATCH (p:$STATE {key: \$key}) RETURN p.position AS position", mapOf("key" to PROJECTION)).list().firstOrNull()?.get("position")?.takeIf { !it.isNull }?.asLong()
         }
 
-    fun apply(writes: List<Write>, position: Long, events: Int, skipped: Int) {
+    /**
+     * Applies one batch and moves the position to `position`, unless the graph
+     * is already at or past it: an event the graph holds is never applied
+     * twice, whoever delivers it again. Returns whether it was applied.
+     */
+    fun apply(writes: List<Write>, position: Long, events: Int, skipped: Int): Boolean =
         driver.session().use { s ->
-            s.executeWriteWithoutResult { tx ->
+            s.executeWrite { tx ->
+                val at = tx.run("MATCH (p:$STATE {key: \$key}) RETURN p.position AS position", mapOf("key" to PROJECTION)).list().firstOrNull()?.get("position")?.takeIf { !it.isNull }?.asLong()
+                if (at != null && at >= position) return@executeWrite false
                 writes.forEach { w -> tx.run(w.cypher, Values.value(w.params)).consume() }
                 tx.run(
                     "MERGE (p:$STATE {key: \$key}) SET p.position = \$position, p.updatedAt = toString(datetime()), " +
                         "p.events = coalesce(p.events, 0) + \$events, p.skipped = coalesce(p.skipped, 0) + \$skipped",
                     mapOf("key" to PROJECTION, "position" to position, "events" to events, "skipped" to skipped),
                 ).consume()
+                true
             }
         }
-    }
 
     fun status(): Map<String, Any?> =
         driver.session().use { s ->
