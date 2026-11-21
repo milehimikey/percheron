@@ -208,6 +208,44 @@ class GraphTranslator {
                 out += Write(LATEST_RUN + "MATCH (s:Source {key: \$src}) MERGE (r)-[u:used]->(s) SET u.basis = 'observed', u.at = \$at, u.position = \$position",
                     mapOf("work" to work, "step" to step, "src" to src, "at" to e.at.toString(), "position" to e.position))
             }
+            "pr-opened" -> {
+                val pr = ev["pullRequest"]?.text("id") ?: ev.text("url")?.let(::pullRequestKey)
+                if (pr != null && work != null) {
+                    node(Labels.PULL_REQUEST, pr, mapOf("url" to ev.text("url"), "openedAt" to e.at.toString()), out)
+                    edge(Labels.WORK, work, "produced", Labels.PULL_REQUEST, pr, e, out)
+                }
+            }
+            "graph-derived" -> ev["nodes"]?.forEach { n ->
+                val key = n.text("key") ?: return@forEach
+                work(engagement, key, out)
+                node(Labels.WORK, "$engagement/$key", mapOf("title" to n.text("title"), "tracking" to n.text("tracking"), "orderingHint" to n.long("orderingHint")), out)
+                n["dependsOn"]?.forEach { d ->
+                    work(engagement, d.asText(), out)
+                    edge(Labels.WORK, "$engagement/$key", "depends_on", Labels.WORK, "$engagement/${d.asText()}", e, out)
+                }
+            }
+            "configured" -> {
+                node(
+                    Labels.ENGAGEMENT, engagement,
+                    mapOf(
+                        "mode" to ev.text("mode"),
+                        "configHash" to ev.text("hash"),
+                        "configuredAt" to e.at.toString(),
+                        "maxConcurrent" to ev.long("maxConcurrent"),
+                        "guards" to ev["guards"]?.toString(),
+                        "budgets" to ev["budgets"]?.toString(),
+                        "steps" to ev["steps"]?.mapNotNull { it.text("id") },
+                    ),
+                    out,
+                )
+                ev["roles"]?.forEach { r ->
+                    val role = r.text("role") ?: return@forEach
+                    val actor = "agent/$role"
+                    node(Labels.ACTOR, actor, mapOf("type" to "agent", "role" to role), out)
+                    edge(Labels.ACTOR, actor, "serves", Labels.ENGAGEMENT, engagement, e, out, mapOf("adapter" to r.text("adapter"), "model" to r.text("model")))
+                }
+            }
+            "reopened" -> ev["by"]?.let { link(Labels.EVENT, e.position.toString(), "by", it, e, "observed", out) }
             "inputs-changed" -> ev["decisions"]?.forEach { d ->
                 val key = d.text("id") ?: return@forEach
                 node(Labels.DECISION, key, emptyMap(), out)
@@ -229,13 +267,22 @@ class GraphTranslator {
                 "summary" to (ev.text("summary") ?: ev.text("detail")),
             )
         when (kind) {
-            "exited" -> props["exit"] = ev.text("exit")
+            "exited" -> {
+                props["exit"] = ev.text("exit")
+                props["usd"] = ev["spend"]?.get("usd")?.takeIf { it.isNumber }?.asDouble()
+            }
             "check" -> props["pass"] = ev["pass"]?.asBoolean()
-            "dispatched" -> props["task"] = ev["task"]?.text("id")
+            "dispatched" -> {
+                props["task"] = ev["task"]?.text("id")
+                props["role"] = ev.text("role")
+            }
             "guard-exceeded" -> ev["exceeded"]?.let { g ->
                 props["guard"] = g.text("guard"); props["limit"] = g.long("limit"); props["actual"] = g.long("actual"); props["summary"] = g.text("detail")
             }
             "ruled" -> props["summary"] = ev["ruling"]?.text("reason")
+            "pr-opened" -> props["summary"] = ev.text("url")
+            "graph-derived" -> props["summary"] = "${ev["nodes"]?.size() ?: 0} node(s), ${ev.text("hash")}"
+            "configured" -> props["summary"] = ev.text("hash")
             "rule-retired" -> props["summary"] = ev.text("reason")
         }
         val key = e.position.toString()
@@ -268,6 +315,23 @@ class GraphTranslator {
                 mapOf("work" to work, "run" to run, "step" to step, "adapter" to task.text("adapterId"), "task" to taskId, "at" to e.at.toString(), "position" to e.position),
             )
         edge(Labels.EVENT, e.position.toString(), "started", Labels.RUN, run, e, out)
+        // What the event says about the run replaces what was read from the work item's state.
+        val ev = e.payload
+        val said =
+            mapOf(
+                "ref" to ev["run"]?.text("id"),
+                "role" to ev.text("role"),
+                "model" to ev.text("model"),
+                "round" to ev.long("round"),
+                "generation" to ev.long("generation"),
+                "readOnly" to ev["readOnly"]?.takeIf { it.isBoolean }?.asBoolean(),
+            ).filterValues { it != null }
+        if (said.isNotEmpty()) node(Labels.RUN, run, said, out)
+        ev.text("role")?.let { role ->
+            val actor = "agent/$role"
+            node(Labels.ACTOR, actor, mapOf("type" to "agent", "role" to role), out)
+            edge(Labels.RUN, run, "by", Labels.ACTOR, actor, e, out, mapOf("model" to ev.text("model")))
+        }
         val inputs = e.payload["inputs"] ?: return
         inputs["decisions"]?.forEach { d -> used(run, Labels.DECISION, d, e, out) }
         inputs["precedents"]?.forEach { d -> used(run, Labels.RULE, d, e, out) }
@@ -287,13 +351,35 @@ class GraphTranslator {
             out += Write("MATCH (w:Work {key: \$work}) SET w.businessState = \$state", mapOf("work" to work, "state" to step.removePrefix("business:")))
             return
         }
-        // The exit does not name its task: it closes the newest run of this step that is still open.
+        // An exit that names its task closes that run. An older one does not: it closes the newest run of this step still open.
+        val named = ev["task"]?.text("id")?.let { "$engagement/$it" }
+        val spend = ev["spend"]
+        val closing =
+            mapOf(
+                "exit" to ev.text("exit"),
+                "endedAt" to e.at.toString(),
+                "reported" to ev.text("reported"),
+                "summary" to ev.text("summary"),
+                "usd" to spend?.get("usd")?.takeIf { it.isNumber }?.asDouble(),
+                "tokens" to spend?.long("tokens"),
+                "wallClockMs" to spend?.long("wallClockMs"),
+                "violations" to ev["violations"]?.map { it.asText() },
+            ).filterValues { it != null }
         out +=
             Write(
-                OPEN_RUN + "SET r.exit = \$exit, r.endedAt = \$at, r.durationMs = duration.inSeconds(datetime(r.startedAt), datetime(\$at)).seconds * 1000 " +
+                (if (named != null) "MATCH (r:Run {key: \$run}) " else OPEN_RUN) +
+                    "SET r += \$props, r.durationMs = duration.inSeconds(datetime(r.startedAt), datetime(\$at)).seconds * 1000 " +
                     "WITH r MATCH (e:Event {key: \$event}) MERGE (e)-[:ended]->(r)",
-                mapOf("work" to work, "step" to step, "exit" to ev.text("exit"), "at" to e.at.toString(), "event" to e.position.toString()),
+                mapOf("run" to named, "work" to work, "step" to step, "props" to closing, "at" to e.at.toString(), "event" to e.position.toString()),
             )
+        ev["commit"]?.let { c ->
+            val commit = c.text("id") ?: return@let
+            node(Labels.COMMIT, commit, mapOf("sha" to c.text("version")), out)
+            out += Write(
+                "MATCH (e:Event {key: \$event})-[:ended]->(r:Run) MATCH (c:Commit {key: \$commit}) MERGE (r)-[p:produced]->(c) SET p.basis = 'observed', p.at = \$at, p.position = \$position",
+                mapOf("event" to e.position.toString(), "commit" to commit, "at" to e.at.toString(), "position" to e.position),
+            )
+        }
         ev["artifacts"]?.forEachIndexed { i, a ->
             val key = "${e.position}/$i"
             node(

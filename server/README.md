@@ -95,7 +95,10 @@ Two layers are written.
 | `part_of` | Work to Engagement; PullRequest to Repo; Commit to PullRequest, Repo | any event; a fact |
 | `attempt_of` | Run to Work | `dispatched` |
 | `used` | Run to Decision, Rule, Source | the dispatch's input manifest; `brief-pinned` |
-| `produced` | Run to Evidence, Decision; Work to PullRequest | `exited`, `decided`, a node's `refs.pr`, `gate-cleared` |
+| `produced` | Run to Evidence, Decision, Commit; Work to PullRequest | `exited`, `decided`, `pr-opened`, a node's `refs.pr`, `gate-cleared` |
+| `by` | Run to Actor (`agent/<role>`, with the model on the edge); a `reopened` Event to who did it | `dispatched`, `reopened` |
+| `depends_on` | Work to Work | `graph-derived` |
+| `serves` | Actor to Engagement, with the adapter and model on the edge | `configured` |
 | `evidences` | Evidence to Work | `check`, `judged`, `exited` |
 | `rules_on`, `by` | Ruling to Decision; Ruling or Rule to Actor | `ruled`, `rule-ratified`, `rule-retired` |
 | `concerns`, `cites`, `supersedes`, `applies` | Decision to what it names | `decided` |
@@ -120,15 +123,24 @@ MATCH (w:Work)<-[:evidences]-(v:Evidence {kind: 'check', pass: false})
 WITH w, v.fingerprint AS failure, count(*) AS times, collect(v.detail)[0] AS example
 WHERE times > 1 RETURN w.key, times, example ORDER BY times DESC;
 
+// What each role cost, per engagement
+MATCH (r:Run)-[:by]->(a:Actor), (r)-[:attempt_of]->(:Work)-[:part_of]->(g:Engagement)
+RETURN g.key, a.role, count(r) AS runs, round(sum(r.usd) * 100) / 100 AS usd ORDER BY usd DESC;
+
+// From a merged pull request to the run that left its head commit
+MATCH (pr:PullRequest {state: 'merged'})<-[:part_of {role: 'head'}]-(:Commit)<-[:produced]-(r:Run)
+RETURN pr.key, r.ref, r.role, r.model, r.summary;
+
 // From a pull request back to the decisions its work was handed, and who ruled on them
 MATCH (pr:PullRequest)<-[:produced]-(w:Work)<-[:attempt_of]-(r:Run)-[:used]->(d:Decision)
 OPTIONAL MATCH (d)<-[:rules_on]-(g:Ruling)-[:by]->(a:Actor)
 RETURN pr.key, w.key, d.question, d.status, g.reason, a.key;
 ```
 
-What the graph cannot say yet, because the events do not: which role and model a run
-used, what a single run cost, and which commit it left. A `Run` takes its round and
-generation from the work item's last recorded state, not from the dispatch itself.
+A run's role, model, round, cost, closing sentence and commit come from the `dispatched`
+and `exited` events themselves. Events recorded before they carried those fields give a
+`Run` its round and generation from the work item's last recorded state, close it by step
+rather than by task, and leave its role, cost and commit empty.
 
 Events written before the engagement was put in each event's metadata name it only in a
 tag, which a read does not return. Name those engagements in

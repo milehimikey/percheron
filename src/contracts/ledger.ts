@@ -9,7 +9,7 @@
  *    (provider graph + pipeline states + events) alone — files, no memory.
  */
 
-import type { Artifact, BudgetSpend, ExitKind, GuardExceeded } from "./core.js";
+import type { Artifact, BudgetSpend, ExitKind, GuardExceeded, SchemaRef } from "./core.js";
 import type { TaskRef } from "./adapter.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, SourcePin } from "./decision.js";
 import type { Ref } from "./core.js";
@@ -65,8 +65,24 @@ export type LedgerEvent =
    * decisions in force, by id and version. The controller builds it, never the
    * agent, so "which work consumed this decision" is an observed fact.
    */
-  | { kind: "dispatched"; nodeKey: string; stepId: string; task: TaskRef; inputs?: InputManifest }
-  | { kind: "exited"; nodeKey: string; stepId: string; exit: ExitKind; artifacts: Artifact[] }
+  | {
+      kind: "dispatched"; nodeKey: string; stepId: string; task: TaskRef; inputs?: InputManifest;
+      /**
+       * What was dispatched, said on the event so a reader need not work it
+       * out from the node's state: the run (kind `run`, the id decisions cite
+       * in `madeBy.run`), who it ran as, and where in the node's life it fell.
+       */
+      run?: Ref; role?: string; model?: string; round?: number; generation?: number; readOnly?: boolean;
+    }
+  | {
+      kind: "exited"; nodeKey: string; stepId: string; exit: ExitKind; artifacts: Artifact[];
+      /**
+       * Which dispatch this ends, and what it cost and left behind. `exit` is
+       * the controller's verdict; `reported` is what the adapter said, when
+       * the controller demoted it (a missing artifact, a violation).
+       */
+      task?: TaskRef; run?: Ref; spend?: BudgetSpend; summary?: string; commit?: Ref; reported?: ExitKind; violations?: string[];
+    }
   | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string }
   | { kind: "judged"; nodeKey: string; stepId: string; rubrics: string[]; verdict: JudgeVerdict | null; detail: string }
   | { kind: "gate-parked"; nodeKey: string; stepId: string }
@@ -76,7 +92,8 @@ export type LedgerEvent =
   | { kind: "escalated"; nodeKey: string; summary: string }
   /** A human reopened an escalated node with a recorded reason (operator action). */
   /** `stepId` is set by `percheron retry`: the node went back to that step, not to the entry. */
-  | { kind: "reopened"; nodeKey: string; summary: string; stepId?: string }
+  /** `by` is who did it: `human/<name>` for an operator, `controller/<id>` when the controller sent the node back itself. */
+  | { kind: "reopened"; nodeKey: string; summary: string; stepId?: string; by?: Ref }
   /**
    * The decisions one agent step recorded, as one batch. A later batch from
    * the same node and step adds to the earlier ones and may revise them by
@@ -115,7 +132,35 @@ export type LedgerEvent =
    * while the claim is live; a claim that is not renewed lapses, which is how
    * a dead controller's work is picked up.
    */
-  | { kind: "claimed"; nodeKey: string; by: string; until: string };
+  | { kind: "claimed"; nodeKey: string; by: string; until: string }
+  /**
+   * The work graph as the provider derived it. Written when a run starts and
+   * the graph differs from the one last recorded, so the record holds each
+   * shape the plan has had. `hash` is of the nodes as listed here.
+   */
+  | {
+      kind: "graph-derived";
+      derivedFrom: SchemaRef;
+      hash: string;
+      nodes: Array<{ key: string; dependsOn: string[]; title?: string; tracking?: string; orderingHint?: number }>;
+    }
+  /**
+   * What the engagement was run with: the pipeline's steps and each role's
+   * adapter and model, the guards and the budgets. Written when a run starts
+   * and any of it differs from what was last recorded.
+   */
+  | {
+      kind: "configured";
+      hash: string;
+      mode?: string;
+      roles: Array<{ role: string; adapter: string; model?: string }>;
+      steps: Array<{ id: string; kind: string; role?: string }>;
+      guards?: Record<string, number>;
+      budgets?: Record<string, unknown>;
+      maxConcurrent?: number;
+    }
+  /** The adapter opened the pull request a gate waits on. */
+  | { kind: "pr-opened"; nodeKey: string; stepId: string; url: string; pullRequest?: Ref };
 
 export interface LedgerEventRecord {
   at: string; // ISO timestamp

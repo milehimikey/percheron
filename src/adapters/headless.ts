@@ -104,7 +104,7 @@ export function headlessArgs(request: TaskRequest, opts: { prompt: string; tools
  * harness stopped it at (named), and what it spent. Null while the output is
  * empty or not yet whole.
  */
-export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"]): Pick<TaskResult, "exit" | "spend" | "violations"> | null {
+export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"]): Pick<TaskResult, "exit" | "spend" | "violations" | "summary"> | null {
   if (!raw.trim()) return null;
   let doc: Record<string, unknown>;
   try {
@@ -113,7 +113,10 @@ export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"])
     return null; // still streaming
   }
   // The agent's own last message carries {"exit": ...}; find it in `result`.
-  let exit: ExitKind = parseExitDeclaration(String(doc["result"] ?? ""))?.exit ?? "failed";
+  const declared = parseExitDeclaration(String(doc["result"] ?? ""));
+  let exit: ExitKind = declared?.exit ?? "failed";
+  // The agent's closing sentence, cut to a length a record can carry.
+  const summary = declared?.summary?.replace(/\s+/g, " ").trim().slice(0, 500);
   if (doc["is_error"] === true) exit = "failed";
 
   // Limit hits are the harness's stops, named (subtype per the SDK result
@@ -128,5 +131,5 @@ export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"])
   const spend: TaskResult["spend"] = {};
   if (typeof doc["total_cost_usd"] === "number") spend.usd = doc["total_cost_usd"];
   if (typeof doc["duration_ms"] === "number") spend.wallClockMs = doc["duration_ms"];
-  return { exit, spend, ...(violations.length ? { violations } : {}) };
+  return { exit, spend, ...(violations.length ? { violations } : {}), ...(summary ? { summary } : {}) };
 }

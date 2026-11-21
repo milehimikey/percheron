@@ -185,6 +185,55 @@ class GraphProjectionTest {
         assertTrue(first.size > 40)
     }
 
+    /** The same kind of story as the controller writes it since events carry the run, its cost and what it left. */
+    private val told: List<Pair<String, String>> =
+        listOf(
+            ev("""{"kind":"graph-derived","derivedFrom":{"id":"workplan","version":"0.1"},"hash":"h1","nodes":[{"key":"a","dependsOn":[],"title":"Slice A"},{"key":"b","dependsOn":["a"]}]}"""),
+            ev("""{"kind":"configured","hash":"c1","mode":"build","roles":[{"role":"critic","adapter":"sandbox","model":"opus"},{"role":"implementer","adapter":"sandbox","model":"sonnet"}],"steps":[{"id":"implement","kind":"agent","role":"implementer"}],"guards":{"maxRounds":3},"maxConcurrent":3}"""),
+            NODE_STATE to """{"nodeKey":"a","stepId":"implement","round":7,"hops":0,"spend":{},"refs":{}}""",
+            ev("""{"kind":"dispatched","nodeKey":"a","stepId":"implement","task":{"adapterId":"sandbox","id":"a:111"},"run":{"kind":"run","id":"bench/a/implement/r0"},"role":"implementer","model":"sonnet","round":0,"generation":0}"""),
+            ev("""{"kind":"dispatched","nodeKey":"a","stepId":"critique","task":{"adapterId":"sandbox","id":"a:222"},"run":{"kind":"run","id":"bench/a/critique/r0"},"role":"critic","model":"opus","round":0,"generation":0,"readOnly":true}"""),
+            ev("""{"kind":"exited","nodeKey":"a","stepId":"implement","exit":"failed","artifacts":[],"task":{"adapterId":"sandbox","id":"a:111"},"run":{"kind":"run","id":"bench/a/implement/r0"},"spend":{"usd":1.25,"wallClockMs":60000},"summary":"left the report out","reported":"done","commit":{"kind":"commit","id":"github/acme/shed/commit/abc","version":"abc"}}"""),
+            ev("""{"kind":"exited","nodeKey":"a","stepId":"critique","exit":"done","artifacts":[],"task":{"adapterId":"sandbox","id":"a:222"},"spend":{"usd":2.5}}"""),
+            ev("""{"kind":"pr-opened","nodeKey":"a","stepId":"merge-gate","url":"$pr","pullRequest":{"kind":"pullRequest","id":"github/acme/shed/pull/7"}}"""),
+            ev("""{"kind":"reopened","nodeKey":"a","summary":"try again","by":{"kind":"actor","id":"human/mikey"}}"""),
+            FACT to """{"kind":"fact-observed","subject":{"kind":"pullRequest","id":"github/acme/shed/pull/7","version":"abc"},"fact":"merged","source":{"ref":{"kind":"source","id":"github/delivery/d2"},"system":"github","uri":"$pr","sha256":"00","retrievedAt":"2026-01-01T03:00:00Z"},"attributes":{"repo":"acme/shed","number":"7","branch":"b/a","base":"main","headSha":"abc"}}""",
+        )
+
+    @Test
+    fun `what a run was, cost and left comes from the events, not from the work item's state`() {
+        project(told)
+        val run = one("MATCH (r:Run {key: 'bench/a:111'}) RETURN r") { it[0].asNode().asMap() }
+        assertEquals(0L, run["round"], "the event's round, not the 7 the state held")
+        assertEquals("bench/a/implement/r0", run["ref"])
+        assertEquals("implementer", run["role"])
+        assertEquals("sonnet", run["model"])
+        assertEquals("failed", run["exit"])
+        assertEquals("done", run["reported"])
+        assertEquals(1.25, run["usd"])
+        assertEquals("left the report out", run["summary"])
+        // Cost by role is one query.
+        val byRole = driver.session().use { s -> s.run("MATCH (r:Run)-[:by]->(a:Actor) RETURN a.role AS role, sum(r.usd) AS usd ORDER BY role").list { it["role"].asString() to it["usd"].asDouble() } }
+        assertEquals(listOf("critic" to 2.5, "implementer" to 1.25), byRole)
+    }
+
+    @Test
+    fun `the commit a run left is the commit the forge names, so a pull request leads back to the run`() {
+        project(told)
+        val run = one("MATCH (pr:PullRequest {state: 'merged'})<-[:part_of]-(c:Commit)<-[:produced]-(r:Run) RETURN r.ref") { it[0].asString() }
+        assertEquals("bench/a/implement/r0", run)
+        assertEquals(1, count("MATCH (:Work {key: 'bench/a'})-[:produced]->(p:PullRequest) WHERE p.openedAt IS NOT NULL RETURN count(p)"))
+    }
+
+    @Test
+    fun `the work graph, the settings and who reopened are in the graph`() {
+        project(told)
+        assertEquals("observed", one("MATCH (:Work {key: 'bench/b'})-[d:depends_on]->(:Work {key: 'bench/a', title: 'Slice A'}) RETURN d.basis") { it[0].asString() })
+        assertEquals("opus", one("MATCH (:Actor {key: 'agent/critic'})-[s:serves]->(:Engagement {key: 'bench', mode: 'build'}) RETURN s.model") { it[0].asString() })
+        assertEquals("human/mikey", one("MATCH (:Event {kind: 'reopened'})-[:by]->(a:Actor) RETURN a.key") { it[0].asString() })
+        assertEquals(0, count("MATCH (r:Run) WHERE r.exit IS NULL RETURN count(r)"))
+    }
+
     @Test
     fun `an event with no engagement that is not a fact writes nothing`() {
         assertTrue(translator.translate(Stored(1, NODE_STATE, Instant.EPOCH, null, json.readTree("""{"nodeKey":"x"}"""))).isEmpty())

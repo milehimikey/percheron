@@ -45,9 +45,26 @@ hops from earlier generations after a reopen.
 
 `events` is append-only, one record per thing that happened, each with an ISO timestamp.
 Kinds: `dispatched`, `exited`, `check`, `gate-parked`, `gate-cleared`, `gate-rejected`,
-`guard-exceeded`, `escalated`, `reopened`. A `check` event carries a one-line detail per
-command with its exit code and duration, plus the first line of the failure excerpt and
-the path of the full output when a check failed.
+`guard-exceeded`, `escalated`, `reopened`, `pr-opened`, `graph-derived`, `configured`. A
+`check` event carries a one-line detail per command with its exit code and duration, plus
+the first line of the failure excerpt and the path of the full output when a check failed.
+
+The events say enough to follow a run without the node's state beside them:
+
+- `dispatched` names the run (`<engagement>/<node>/<step>/[g<generation>]r<round>`), the
+  role and model it ran as, and its round and generation.
+- `exited` names the task and run it ends, what that one task spent, the sentence the
+  agent closed with, and the commit it left when the adapter knows it. When the controller
+  changed the exit (a declared artifact was missing, a limit was hit), `reported` keeps
+  what the adapter said.
+- `graph-derived` is the work graph as the provider gave it: each node with its title and
+  what it depends on. `configured` is what the run was started with: steps, each role's
+  adapter and model, guards, budgets. Both are written when a run starts and only when
+  they differ from the last one recorded, so the log shows each change to the plan or the
+  settings and nothing for a run that changed neither.
+- `pr-opened` is the pull request the adapter opened at a gate.
+- `reopened` says who: `human/<name>` (`--by <name>` on `reopen` and `retry`, `operator`
+  without it) or `controller/<id>` when the controller sent the node back itself.
 
 `percheron status --json` prints both parts together with the settle summary, which is
 usually easier than opening the file.

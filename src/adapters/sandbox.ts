@@ -303,7 +303,11 @@ export class SandboxAdapter implements Adapter {
         await writeFile(file, got.stdout);
         artifacts.push({ kind, ref: file, sha256: sha(got.stdout) });
       }
-      result = { exit: parsed.exit, artifacts, spend: parsed.spend, transcriptRef, ...(parsed.violations?.length ? { violations: parsed.violations } : {}) };
+      result = {
+        exit: parsed.exit, artifacts, spend: parsed.spend, transcriptRef,
+        ...(parsed.violations?.length ? { violations: parsed.violations } : {}),
+        ...(parsed.summary ? { summary: parsed.summary } : {}),
+      };
     }
 
     // Delivery is the adapter's: what the agent committed is pushed with a credential the agent never held.
@@ -312,7 +316,14 @@ export class SandboxAdapter implements Adapter {
       const pushed = await this.git(nodeKey, ["push", "--quiet", "origin", "HEAD"], WORK);
       if (pushed.exitCode !== 0) violations.push(`push-failed: the node's branch could not be pushed: ${pushed.stderr.trim().slice(0, 300)}`);
     }
-    const final: TaskResult = { ...result, ...(violations.length ? { exit: "failed" as ExitKind, violations } : {}) };
+    // The commit the task left, under the id a forge translator gives the same commit.
+    const head = record.readOnly ? null : await this.git(nodeKey, ["rev-parse", "HEAD"], WORK);
+    const sha40 = head && head.exitCode === 0 ? head.stdout.trim() : "";
+    const forge = githubRepoOf(this.cfg.repo);
+    const commit = /^[0-9a-f]{40}$/.test(sha40)
+      ? { kind: "commit" as const, id: forge ? `github/${forge}/commit/${sha40}` : `${this.cfg.repo}#${sha40}`, version: sha40 }
+      : undefined;
+    const final: TaskResult = { ...result, ...(commit ? { commit } : {}), ...(violations.length ? { exit: "failed" as ExitKind, violations } : {}) };
     record.result = final;
     await this.writeRecord(record);
     return { state: "exited", result: final };

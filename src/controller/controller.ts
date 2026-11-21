@@ -28,7 +28,7 @@
 import { fileURLToPath } from "node:url";
 
 import type { Adapter, TaskRequest, TaskRef, WorkspaceRef } from "../contracts/adapter.js";
-import type { Artifact, ExitKind } from "../contracts/core.js";
+import type { Artifact, ExitKind, Ref } from "../contracts/core.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, RulingOutcome } from "../contracts/decision.js";
 import {
   admit,
@@ -315,6 +315,8 @@ export class Controller {
   private readonly claimTtlMs: number;
   private readonly held = new Map<string, number>();
   private readonly yielded = new Map<string, string>();
+  /** Whether this controller has written down the graph and settings it runs with. */
+  private planRecorded = false;
 
   constructor(spec: EngagementSpec, deps: ControllerDeps) {
     this.spec = spec;
@@ -381,6 +383,10 @@ export class Controller {
    */
   async tick(): Promise<boolean> {
     if (!this.graph) await this.plan();
+    if (!this.planRecorded) {
+      this.planRecorded = true;
+      await this.recordPlan();
+    }
     let progressed = false;
     const states = await this.nodeStates();
     if (this.deps.upstream?.length) {
@@ -528,7 +534,7 @@ export class Controller {
    * a provider hold (em: `held`) does not refuse the dispatch. Run it while
    * the controller is stopped: the ledger has one writer.
    */
-  async reopen(nodeKey: string, reason: string, opts: { feedback?: string | null } = {}): Promise<void> {
+  async reopen(nodeKey: string, reason: string, opts: { feedback?: string | null; by?: string } = {}): Promise<void> {
     if (!this.graph) await this.plan();
     const node = this.graph.nodes.find((n) => n.key === nodeKey);
     if (!node) throw new Error(`reopen: "${nodeKey}" is not a node of this engagement`);
@@ -541,7 +547,7 @@ export class Controller {
     // cause was fixed elsewhere; what the retry must know) or clear it.
     if (opts.feedback === null) delete state.refs["lastCheckFailure"];
     else if (typeof opts.feedback === "string") state.refs["lastCheckFailure"] = `human note: ${opts.feedback}`;
-    await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason });
+    await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, by: this.human(opts.by) });
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
     this.log(`${nodeKey}: REOPENED by human: ${reason}`);
@@ -558,7 +564,7 @@ export class Controller {
    * to refuse. A new generation, as with `reopen`. The recorded failure stays
    * as it was. Run it while the controller is stopped.
    */
-  async retry(nodeKey: string, reason: string): Promise<string> {
+  async retry(nodeKey: string, reason: string, by?: string): Promise<string> {
     if (!this.graph) await this.plan();
     const node = this.graph.nodes.find((n) => n.key === nodeKey);
     if (!node) throw new Error(`retry: "${nodeKey}" is not a node of this engagement`);
@@ -572,7 +578,7 @@ export class Controller {
     }
     this.newGeneration(state);
     state.stepId = at;
-    await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, stepId: at });
+    await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, stepId: at, by: this.human(by) });
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
     this.log(`${nodeKey}: RETRY of ${at} by human: ${reason}`);
@@ -799,7 +805,7 @@ export class Controller {
       } else {
         await this.cancelLive(state);
         this.newGeneration(state);
-        await this.deps.ledger.append({ kind: "reopened", nodeKey: node.key, summary: why });
+        await this.deps.ledger.append({ kind: "reopened", nodeKey: node.key, summary: why, by: this.self() });
         await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
         this.log(`${node.key}: REOPENED (${why})`);
       }
@@ -1272,7 +1278,7 @@ export class Controller {
         produces: ["verdict"],
         ...(Object.keys(limits).length ? { limits } : {}),
       });
-      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: step.id, task: state.activeTask });
+      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: step.id, task: state.activeTask, ...this.runFacts(node, state, step.id, step.role, true) });
       this.log(`${node.key}: dispatched ${step.id} (${step.role}, rubrics ${step.rubrics.join(", ")}) round ${state.round}`);
       return;
     }
@@ -1280,12 +1286,13 @@ export class Controller {
     const status = await adapter.status(state.activeTask);
     if (status.state !== "exited") return;
     const result = status.result;
+    const judgeTask = state.activeTask;
     delete state.activeTask;
     for (const k of ["usd", "tokens", "wallClockMs"] as const) {
       const v = result.spend[k];
       if (v) state.spend[k] = (state.spend[k] ?? 0) + v;
     }
-    await this.deps.ledger.append({ kind: "exited", nodeKey: node.key, stepId: step.id, exit: result.exit, artifacts: result.artifacts });
+    await this.deps.ledger.append({ kind: "exited", nodeKey: node.key, stepId: step.id, exit: result.exit, artifacts: result.artifacts, ...this.exitFacts(node, state, step.id, judgeTask, result, result.exit) });
 
     let verdict: JudgeVerdict | null = null;
     let detail: string;
@@ -1369,6 +1376,7 @@ export class Controller {
         stepId: step.id,
         task: state.activeTask,
         ...(inputs ? { inputs } : {}),
+        ...this.runFacts(node, state, step.id, step.role, !!step.readOnly),
       });
       this.log(`${node.key}: dispatched ${step.id} (${step.role}) round ${state.round}`);
       return;
@@ -1378,6 +1386,7 @@ export class Controller {
     if (status.state !== "exited") return;
 
     const result = status.result;
+    const endedTask = state.activeTask;
     delete state.activeTask;
     for (const k of ["usd", "tokens", "wallClockMs"] as const) {
       const v = result.spend[k];
@@ -1424,6 +1433,7 @@ export class Controller {
       stepId: step.id,
       exit,
       artifacts: result.artifacts,
+      ...this.exitFacts(node, state, step.id, endedTask, result, exit),
     });
     this.log(`${node.key}: ${step.id} exited ${exit} (${result.artifacts.length} artifact(s))`);
     if (harvest && "records" in harvest) await this.recordDecisions(node, step, harvest);
@@ -1489,7 +1499,7 @@ export class Controller {
         ...(limits && Object.keys(limits).length ? { limits } : {}),
       });
       state.groupTasks[m.id] = { ref };
-      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref, ...(inputs ? { inputs } : {}) });
+      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref, ...(inputs ? { inputs } : {}), ...this.runFacts(node, state, m.id, m.role, !!m.readOnly) });
       this.log(`${node.key}: dispatched ${m.id} (${m.role}) ‖ group of ${members.length}`);
     }
 
@@ -1526,6 +1536,7 @@ export class Controller {
       entry.exit = exit;
       await this.deps.ledger.append({
         kind: "exited", nodeKey: node.key, stepId: m.id, exit, artifacts: result.artifacts,
+        ...this.exitFacts(node, state, m.id, entry.ref, result, exit),
       });
       this.log(`${node.key}: ${m.id} exited ${exit} (group member)`);
       if (harvest && "records" in harvest) await this.recordDecisions(node, m, harvest);
@@ -1794,7 +1805,13 @@ export class Controller {
               title: node.title ?? node.key,
               body: `${step.gate.summary}\n\nOpened by percheron for node \`${node.key}\` of engagement \`${this.spec.name}\` when it reached the gate \`${step.id}\`. Merging this pull request clears the gate.`,
             });
-            this.log(`${node.key}: opened ${state.refs["pr"]}`);
+            const url = state.refs["pr"]!;
+            const forge = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/.exec(url);
+            await this.deps.ledger.append({
+              kind: "pr-opened", nodeKey: node.key, stepId: step.id, url,
+              ...(forge ? { pullRequest: { kind: "pullRequest" as const, id: `github/${forge[1]}/${forge[2]}/pull/${forge[3]}` } } : {}),
+            });
+            this.log(`${node.key}: opened ${url}`);
           } catch (err) {
             await this.escalate(node, state, `gate ${step.id}: could not open the pull request for ${branch}: ${(err as Error).message}. Fix the cause, then \`percheron retry\`.`);
             return;
@@ -1952,6 +1969,88 @@ export class Controller {
   }
 
   /** Stable across controller crashes; distinct across reopen generations. */
+  /** What a `dispatched` event says about the run beyond its task: who it ran as and where in the node's life it fell. */
+  private runFacts(node: WorkNode, state: NodePipelineState, stepId: string, roleName: string, readOnly: boolean) {
+    const model = this.spec.roles[roleName]?.model;
+    return {
+      run: { kind: "run" as const, id: this.taskKey(node, state, stepId) },
+      role: roleName,
+      ...(model ? { model } : {}),
+      round: state.round,
+      generation: state.generation ?? 0,
+      ...(readOnly ? { readOnly: true } : {}),
+    };
+  }
+
+  /** What an `exited` event says beyond the exit: the dispatch it ends, what it cost, what the agent said, what it left. */
+  private exitFacts(node: WorkNode, state: NodePipelineState, stepId: string, task: TaskRef | undefined, result: { exit: ExitKind; spend: NodePipelineState["spend"]; summary?: string; commit?: Ref; violations?: string[] }, exit: ExitKind) {
+    const spend = Object.fromEntries(Object.entries(result.spend).filter(([, v]) => typeof v === "number" && v > 0));
+    return {
+      ...(task ? { task } : {}),
+      run: { kind: "run" as const, id: this.taskKey(node, state, stepId) },
+      ...(Object.keys(spend).length ? { spend } : {}),
+      ...(result.summary ? { summary: result.summary } : {}),
+      ...(result.commit ? { commit: result.commit } : {}),
+      ...(result.exit !== exit ? { reported: result.exit } : {}),
+      ...(result.violations?.length ? { violations: result.violations } : {}),
+    };
+  }
+
+  private human(name?: string): Ref {
+    return { kind: "actor", id: `human/${name ?? "operator"}` };
+  }
+
+  private self(): Ref {
+    return { kind: "actor", id: `controller/${this.claimId}` };
+  }
+
+  /**
+   * Write down the work graph and the settings this run uses, each only when
+   * it differs from what the ledger last recorded. A run that changes nothing
+   * adds nothing, so a loop that starts the controller every two minutes does
+   * not fill the log.
+   */
+  private async recordPlan(): Promise<void> {
+    const { createHash } = await import("node:crypto");
+    const hashOf = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 16);
+    const { events } = await this.deps.ledger.load();
+    let lastGraph: string | undefined;
+    let lastConfig: string | undefined;
+    for (const { event } of events) {
+      if (event.kind === "graph-derived") lastGraph = event.hash;
+      else if (event.kind === "configured") lastConfig = event.hash;
+    }
+
+    const nodes = this.graph.nodes.map((n) => ({
+      key: n.key,
+      dependsOn: [...n.dependsOn].sort(),
+      ...(n.title ? { title: n.title } : {}),
+      ...(n.tracking ? { tracking: n.tracking } : {}),
+      ...(n.orderingHint !== undefined ? { orderingHint: n.orderingHint } : {}),
+    }));
+    const graphHash = hashOf(nodes);
+    if (graphHash !== lastGraph) {
+      await this.deps.ledger.append({ kind: "graph-derived", derivedFrom: this.graph.derivedFrom, hash: graphHash, nodes });
+    }
+
+    const roles = Object.entries(this.spec.roles)
+      .map(([role, b]) => ({ role, adapter: b.adapter, ...(b.model ? { model: b.model } : {}) }))
+      .sort((a, b) => a.role.localeCompare(b.role));
+    const steps = this.spec.pipeline.steps.map((st) => ({ id: st.id, kind: st.kind, ...("role" in st && st.role ? { role: st.role } : {}) }));
+    const settings = {
+      ...(this.spec.engagement?.mode ? { mode: this.spec.engagement.mode } : {}),
+      roles,
+      steps,
+      guards: { ...this.spec.pipeline.guards } as Record<string, number>,
+      ...(this.spec.budgets ? { budgets: this.spec.budgets as Record<string, unknown> } : {}),
+      ...(this.spec.scheduling?.maxConcurrent !== undefined ? { maxConcurrent: this.spec.scheduling.maxConcurrent } : {}),
+    };
+    const configHash = hashOf(settings);
+    if (configHash !== lastConfig) {
+      await this.deps.ledger.append({ kind: "configured", hash: configHash, ...settings });
+    }
+  }
+
   private taskKey(node: WorkNode, state: NodePipelineState, stepId: string): string {
     const gen = state.generation ? `g${state.generation}` : "";
     return `${this.spec.name}/${node.key}/${stepId}/${gen}r${state.round}`;

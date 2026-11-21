@@ -5,8 +5,8 @@
  *   percheron validate <engagement.yaml> [--json]
  *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
  *   percheron status   <engagement.yaml> [--json]
- *   percheron reopen   <engagement.yaml> <node> --reason "<why>"
- *   percheron retry    <engagement.yaml> <node> --reason "<why>"
+ *   percheron reopen   <engagement.yaml> <node> --reason "<why>" [--by <name>]
+ *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
  *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
  *   percheron decisions <engagement.yaml> [--all] [--json] [--template]
@@ -47,8 +47,8 @@ const USAGE = [
   "  percheron validate <engagement.yaml> [--json]",
   "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   "  percheron status   <engagement.yaml> [--json]",
-  "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback]   (controller stopped)",
-  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\"   (escalated node goes back to the step it stopped at, no new agent task before it; controller stopped)",
+  "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback] [--by <name>]   (controller stopped)",
+  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--by <name>]   (escalated node goes back to the step it stopped at, no new agent task before it; controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
   "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
   "  percheron decisions <engagement.yaml> [--all] [--json] [--template]   (the review queue; --all includes ruled and superseded; --template prints a review file to fill in)",
@@ -186,7 +186,8 @@ async function reopen(file: string, args: string[]): Promise<number> {
   }
   const rt = await buildRuntime(file);
   const feedback = args.includes("--clear-feedback") ? null : flag(args, "--feedback");
-  await rt.controller.reopen(node, reason, feedback === undefined ? {} : { feedback });
+  const by = flag(args, "--by");
+  await rt.controller.reopen(node, reason, { ...(feedback === undefined ? {} : { feedback }), ...(by ? { by } : {}) });
   return 0;
 }
 
@@ -198,7 +199,7 @@ async function retry(file: string, args: string[]): Promise<number> {
     return 2;
   }
   const rt = await buildRuntime(file);
-  const at = await rt.controller.retry(node, reason);
+  const at = await rt.controller.retry(node, reason, flag(args, "--by"));
   process.stdout.write(`${rt.spec.name}: ${node} is back at ${at}; \`percheron run\` continues from there\n`);
   return 0;
 }

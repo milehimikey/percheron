@@ -725,7 +725,7 @@ test("escalateOn: a check that exits with a listed code escalates at once, spend
   code = 0; // the person fixed the cause
   assert.equal(await c.retry("n1", "signed in again"), "plan");
   const reopened = ledger.events.map((e) => e.event).filter((e) => e.kind === "reopened").at(-1);
-  assert.deepEqual(reopened, { kind: "reopened", nodeKey: "n1", summary: "signed in again", stepId: "plan" });
+  assert.deepEqual(reopened, { kind: "reopened", nodeKey: "n1", summary: "signed in again", stepId: "plan", by: { kind: "actor", id: "human/operator" } });
   for (let i = 0; i < 3; i++) { await c.tick(); await new Promise((r) => setTimeout(r, 5)); }
   assert.deepEqual((await c.summary()).done, ["n1"]);
   assert.equal(adapter.requests.length, 1, "retry starts no agent task");
@@ -832,4 +832,92 @@ test("a pr-merged gate with no pull request asks the adapter to open one; a refu
   assert.deepEqual(seen, ["https://github.com/acme/widgets/pull/7"], "the gate observes the pull request it opened");
   assert.deepEqual((await c.summary()).done, ["n1"]);
   assert.equal(asked.length, 2, "an existing pull request is not asked for again");
+  const opened = ledger.events.map((e) => e.event).filter((e) => e.kind === "pr-opened");
+  assert.deepEqual(opened, [{ kind: "pr-opened", nodeKey: "n1", stepId: "merge", url: "https://github.com/acme/widgets/pull/7", pullRequest: { kind: "pullRequest", id: "github/acme/widgets/pull/7" } }]);
+});
+
+test("a dispatch says who ran and where in the node's life; its exit names the same run, what it cost, what the agent said and the commit it left", async () => {
+  const s = spec(undefined);
+  s.roles["implementer"] = { adapter: "fake", model: "sonnet" };
+  const commit = { kind: "commit" as const, id: "github/acme/widgets/commit/abc", version: "abc" };
+  const adapter = new ScriptedAdapter([failed(0.4, ["max-turns: stopped"]), { ...done(0.6), summary: "did the thing", commit }]);
+  const { ledger } = await run(s, adapter);
+  const events = ledger.events.map((e) => e.event);
+  const dispatched = events.filter((e) => e.kind === "dispatched");
+  const exited = events.filter((e) => e.kind === "exited");
+  assert.deepEqual(
+    dispatched.map((d) => ({ run: d.run, role: d.role, model: d.model, round: d.round, generation: d.generation })),
+    [
+      { run: { kind: "run", id: "t/n1/implement/r0" }, role: "implementer", model: "sonnet", round: 0, generation: 0 },
+      { run: { kind: "run", id: "t/n1/implement/r1" }, role: "implementer", model: "sonnet", round: 1, generation: 0 },
+    ],
+  );
+  assert.deepEqual(exited[0], {
+    kind: "exited", nodeKey: "n1", stepId: "implement", exit: "failed", artifacts: [],
+    task: { adapterId: "fake", id: "1" }, run: { kind: "run", id: "t/n1/implement/r0" }, spend: { usd: 0.4 }, violations: ["max-turns: stopped"],
+  });
+  assert.deepEqual(exited[1], {
+    kind: "exited", nodeKey: "n1", stepId: "implement", exit: "done", artifacts: [{ kind: "report", ref: "/dev/null" }],
+    task: { adapterId: "fake", id: "2" }, run: { kind: "run", id: "t/n1/implement/r1" }, spend: { usd: 0.6 }, summary: "did the thing", commit,
+  });
+});
+
+test("an exit the controller demotes keeps what the adapter reported", async () => {
+  // The task says done and leaves no report: the controller's verdict is failed.
+  const adapter = new ScriptedAdapter([{ exit: "done", artifacts: [], spend: {} }, done(0.1)]);
+  const { ledger } = await run(spec(undefined), adapter);
+  const first = ledger.events.map((e) => e.event).find((e) => e.kind === "exited");
+  assert.ok(first && first.kind === "exited");
+  assert.equal(first.exit, "failed");
+  assert.equal(first.reported, "done");
+  assert.equal(first.spend, undefined, "nothing spent is not recorded as a spend of nothing");
+});
+
+test("the work graph and the settings are written down when a run starts, and again only when they change", async () => {
+  const graph = { nodes: [{ key: "a", dependsOn: [], title: "A", meta: {} }, { key: "b", dependsOn: ["a"], meta: {} }], derivedFrom: { id: "fake", version: "0" } };
+  const two: Provider<unknown> = { ...provider, deriveGraph: async () => structuredClone(graph) };
+  const ledger = new MemLedger();
+  const start = async (s: EngagementSpec) => {
+    const c = new Controller(s, { provider: two, adapters: { fake: new ScriptedAdapter([done(0.1), done(0.1)]) }, observers: {}, ledger, log: () => {} });
+    await c.plan();
+    await c.tick();
+    await c.tick();
+  };
+  const of = (kind: string) => ledger.events.map((e) => e.event).filter((e) => e.kind === kind);
+  await start(spec(undefined));
+  const derived = of("graph-derived");
+  assert.equal(derived.length, 1);
+  assert.ok(derived[0]!.kind === "graph-derived");
+  assert.deepEqual(derived[0].nodes, [{ key: "a", dependsOn: [], title: "A" }, { key: "b", dependsOn: ["a"] }]);
+  const configured = of("configured");
+  assert.equal(configured.length, 1);
+  assert.ok(configured[0]!.kind === "configured");
+  assert.deepEqual(configured[0].roles, [{ role: "implementer", adapter: "fake" }]);
+  assert.deepEqual(configured[0].steps, [{ id: "implement", kind: "agent", role: "implementer" }]);
+  assert.equal(ledger.kinds().indexOf("graph-derived") < ledger.kinds().indexOf("dispatched"), true, "the plan is on the record before any work is");
+
+  await start(spec(undefined));
+  assert.equal(of("graph-derived").length, 1, "the same graph is not written twice");
+  assert.equal(of("configured").length, 1, "nor the same settings");
+
+  const changed = spec(undefined);
+  changed.roles["implementer"] = { adapter: "fake", model: "opus" };
+  graph.nodes.push({ key: "c", dependsOn: ["b"], meta: {} });
+  await start(changed);
+  assert.equal(of("graph-derived").length, 2);
+  assert.equal(of("configured").length, 2);
+});
+
+test("a reopen names the person who did it", async () => {
+  const s = spec(undefined);
+  s.pipeline.guards = { maxRounds: 1, maxHops: 20 };
+  const adapter = new ScriptedAdapter([failed(0.1), failed(0.1), done(0.1)]);
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 6; i++) await c.tick();
+  assert.deepEqual((await c.summary()).escalated, ["n1"]);
+  await c.reopen("n1", "try again", { by: "mikey" });
+  const reopened = ledger.events.map((e) => e.event).filter((e) => e.kind === "reopened").at(-1);
+  assert.deepEqual(reopened, { kind: "reopened", nodeKey: "n1", summary: "try again", by: { kind: "actor", id: "human/mikey" } });
 });

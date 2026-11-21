@@ -510,6 +510,7 @@ export class LocalSubagentAdapter implements Adapter {
       spend: parsed.spend,
       transcriptRef: record.stdoutFile,
       ...(parsed.violations?.length ? { violations: parsed.violations } : {}),
+      ...(parsed.summary ? { summary: parsed.summary } : {}),
     };
   }
 

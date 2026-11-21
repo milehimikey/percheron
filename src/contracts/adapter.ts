@@ -27,6 +27,7 @@ import type {
   ExitKind,
 } from "./core.js";
 import type { InputManifest } from "./decision.js";
+import type { Ref } from "./core.js";
 import type { NodeContext } from "./provider.js";
 
 export interface AdapterInfo {
@@ -135,6 +136,18 @@ export interface TaskResult {
   spend: BudgetSpend;
   /** Pointer to the raw transcript/log for the evidence archive, if any. */
   transcriptRef?: string;
+  /**
+   * The one sentence the agent closed with, where the harness reports one.
+   * Bounded by the adapter. It is the agent's own account, recorded as such:
+   * the ledger keeps it for a person or a query to read, and nothing routes on it.
+   */
+  summary?: string;
+  /**
+   * The commit the task left on the node's branch, when the adapter knows it
+   * (kind `commit`). The id is the one a forge translator would give the same
+   * commit, `github/<owner>/<repo>/commit/<sha>`, so the two meet.
+   */
+  commit?: Ref;
   /**
    * Guarantee violations the ADAPTER detected and enforced, named for the
    * ledger and for loop feedback: a workspace escape (stray writes outside
