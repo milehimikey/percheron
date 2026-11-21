@@ -29,6 +29,12 @@ branch.
 - Never run the project's verification suite (the harness already validated green). Never background anything;
   never end your message waiting.
 
+- If your facts include `humanNote`, a person wrote it when they reopened this node or
+  refused its gate, and it is binding on you as it is on the implementer. Work that
+  follows the note is not at fault for following it. Where the note and a document
+  disagree, the note wins for this node: report the disagreement as a `model-gap` (the
+  document should be brought into line), never as a finding against the work.
+
 ## Severity (shared with the reviewer, so two readers of one constitution agree)
 - `blocker`: merging would break main or betray the spec: a scenario or invariant in the
   slice doc is not implemented or is implemented wrongly; the diff touches another slice,

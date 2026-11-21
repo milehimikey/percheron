@@ -230,6 +230,16 @@ export interface Adapter {
   openPullRequest?(nodeKey: string, request: { branch: string; base: string; title: string; body: string }): Promise<string>;
 
   /**
+   * Optional: bring the node's branch up to date with its base, with the
+   * adapter's own credential (the agent has none): fetch the base and merge
+   * it into the branch. A merge that conflicts is undone and the files named,
+   * with the fetched base left in place so the agent can merge it by hand.
+   * It is how a change made on the base after a node began (a corrected
+   * document, a ruling written down) reaches work already in progress.
+   */
+  updateBase?(nodeKey: string, request: { branch: string; base: string }): Promise<{ from: string; to: string; merged: boolean; conflicts?: string[] }>;
+
+  /**
    * The controller is about to exit on purpose (`percheron stop`, SIGTERM):
    * end what the controller's OWN process owns, which is running `exec`
    * commands (a check's gradle client, say), and nothing else. Agent tasks

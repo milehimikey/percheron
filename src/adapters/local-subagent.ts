@@ -72,7 +72,7 @@ import type {
   WorkspaceRef,
 } from "../contracts/adapter.js";
 import type { Artifact, ArtifactKind, ExitKind } from "../contracts/core.js";
-import { agentPrompt, headlessArgs, parseHeadlessResult } from "./headless.js";
+import { agentPrompt, headlessArgs, parseHeadlessResult, READ_ONLY_TOOLS } from "./headless.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -83,7 +83,7 @@ export interface LocalSubagentConfig {
   stateDir?: string;
   claudeBin?: string; // default "claude"
   defaultModel?: string;
-  /** Tool grants for readOnly tasks. Default: Read, Grep, Glob. */
+  /** Tool grants for readOnly tasks. Default: Read, Grep, Glob and the git commands that only look (`READ_ONLY_TOOLS`). */
   readOnlyTools?: string[];
   /** Tool grants for writing tasks. Default includes Bash (tests must run). */
   writeTools?: string[];
@@ -219,7 +219,7 @@ export class LocalSubagentAdapter implements Adapter {
     const prompt = agentPrompt(request, artifactsDir);
 
     const tools = request.readOnly
-      ? (this.cfg.readOnlyTools ?? ["Read", "Grep", "Glob"])
+      ? (this.cfg.readOnlyTools ?? READ_ONLY_TOOLS)
       : (this.cfg.writeTools ?? ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
     const model = request.model ?? this.cfg.defaultModel;
     const limits = request.limits;

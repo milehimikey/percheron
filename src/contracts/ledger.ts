@@ -43,6 +43,12 @@ export interface NodePipelineState {
   /** Parallel-group tasks, keyed by member step id (reviewer ‖ critic). */
   groupTasks?: Record<string, { ref: TaskRef; exit?: string }>;
   spend: BudgetSpend;
+  /**
+   * Put back at a step by `percheron retry` and not yet let through: it takes
+   * a place under `scheduling.maxConcurrent` like any node that starts, and
+   * waits its turn when the places are taken.
+   */
+  waiting?: boolean;
   /** Set when parked at a human gate (G3) — cleared only by observed fact. */
   parked?: { gateStepId: string; since: string };
   /** External refs harvested from steps (pr URL, branch) — fed to provider transitions. */
@@ -165,6 +171,13 @@ export type LedgerEvent =
       budgets?: Record<string, unknown>;
       maxConcurrent?: number;
     }
+  /**
+   * At a reopen, the adapter brought the node's branch up to date with its
+   * base: `from` and `to` are the branch's commit before and after. When the
+   * merge conflicted it was undone (`merged: false`, `to` equals `from`) and
+   * the files are named, for the agent to do by hand.
+   */
+  | { kind: "base-updated"; nodeKey: string; base: string; from: string; to: string; merged: boolean; conflicts?: string[] }
   /** The adapter opened the pull request a gate waits on. */
   | { kind: "pr-opened"; nodeKey: string; stepId: string; url: string; pullRequest?: Ref };
 

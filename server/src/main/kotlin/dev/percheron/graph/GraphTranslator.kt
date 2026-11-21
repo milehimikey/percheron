@@ -296,6 +296,10 @@ class GraphTranslator {
             }
             "ruled" -> props["summary"] = ev["ruling"]?.text("reason")
             "pr-opened" -> props["summary"] = ev.text("url")
+            "base-updated" ->
+                props["summary"] =
+                    if (ev["merged"]?.asBoolean() == true) "${ev.text("base")} merged: ${ev.text("from")?.take(12)} -> ${ev.text("to")?.take(12)}"
+                    else "${ev.text("base")} conflicts in: ${ev["conflicts"]?.joinToString(", ") { it.asText() } ?: ""}"
             "graph-derived" -> props["summary"] = "${ev["nodes"]?.size() ?: 0} node(s), ${ev.text("hash")}"
             "configured" -> props["summary"] = ev.text("hash")
             "rule-retired" -> props["summary"] = ev.text("reason")

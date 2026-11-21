@@ -290,7 +290,7 @@ test("reopen: a human un-escalates a node; it re-enters at round 0 with its fail
   assert.equal(adapter.requests[2]?.idempotencyKey, "t/n1/implement/g1r0", "a reopened round 0 must be a NEW idempotency key");
   assert.equal(adapter.requests[2]?.context.facts["lastValidateFailure"], undefined, "scripted failures carry no check feedback");
   assert.deepEqual((await c.summary()).done, ["n1"]);
-  await assert.rejects(c.reopen("n1", "again"), /not escalated/);
+  await assert.rejects(c.reopen("n1", "again"), /is done; there is nothing to reopen/);
 });
 
 test("failureExcerpt: a WARN storm does not bury the one real assertion", async () => {
@@ -1060,4 +1060,145 @@ test("a graph that cannot answer stops nothing: the task is dispatched without t
   assert.deepEqual((await c.summary()).done, ["n1"]);
   assert.equal(adapter.requests[0]!.inputs, undefined);
   assert.equal(lines.filter((l) => l.startsWith("precedents:")).length, 1);
+});
+
+
+/** Review and critique as a parallel group after implement, the shape the cloud rerun ran. */
+function pipelineWithReview(): EngagementSpec {
+  const s = spec(undefined);
+  s.roles = { implementer: { adapter: "fake" }, reviewer: { adapter: "fake" }, critic: { adapter: "fake" } };
+  const on = { done: "node-done" as const, failed: "implement", blocked: "escalate" as const };
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "i.md", produces: ["report"], on: { done: "review", failed: "implement", blocked: "escalate" } },
+    { id: "review", kind: "agent", role: "reviewer", contractRef: "r.md", produces: ["report"], readOnly: true, parallelWith: ["critique"], on },
+    { id: "critique", kind: "agent", role: "critic", contractRef: "c.md", produces: ["report"], readOnly: true, parallelWith: ["review"], on },
+  ];
+  return s;
+}
+
+test("a note given at reopen reaches every role that works on or judges the node, not only the one that redoes the work", async () => {
+  // implement, then review and critique both fail, twice over: the node escalates on review->implement.
+  const adapter = new ScriptedAdapter([done(0.1), failed(0.1), failed(0.1), done(0.1), done(0.1), done(0.1)]);
+  const s = pipelineWithReview();
+  s.pipeline.guards = { maxRounds: 0 + 1, maxHops: 20, noProgress: "off" };
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 4; i++) await c.tick();
+  // Stop it where it stands (implement is under way again) and say something to the work.
+  assert.equal((await c.summary()).done.length, 0);
+  await c.reopen("n1", "owner ruling", { feedback: "sign-in is checked first, then input, then ownership", by: "mikey" });
+  for (let i = 0; i < 6; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  const after = adapter.requests.slice(-3);
+  assert.deepEqual(after.map((r) => r.role).sort(), ["critic", "implementer", "reviewer"]);
+  for (const r of after) assert.equal(r.context.facts["humanNote"], "sign-in is checked first, then input, then ownership", `${r.role} was told`);
+  assert.equal(adapter.requests[0]!.context.facts["humanNote"], undefined, "nobody was told before it was said");
+});
+
+test("reopen: a node that is under way can be reopened, and what was running on it is cancelled; a node that has not started cannot", async () => {
+  class Slow extends ScriptedAdapter {
+    cancelled: string[] = [];
+    override async status(ref: TaskRef): Promise<TaskStatus> {
+      return this.requests.length < 2 ? { state: "running" } : super.status(ref);
+    }
+    override async cancel(ref?: TaskRef) {
+      if (ref) this.cancelled.push(ref.id);
+    }
+  }
+  const adapter = new Slow([done(0.1), done(0.1)]);
+  const ledger = new MemLedger();
+  const c = new Controller(spec(undefined), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  await assert.rejects(c.reopen("n1", "too early"), /has not started; there is nothing to reopen/);
+  await c.tick();
+  await c.tick();
+  assert.equal(ledger.nodes.get("n1")!.activeTask?.id, "1", "the first task is still running");
+  await c.reopen("n1", "the owner has something to say", { feedback: "do it the other way" });
+  assert.deepEqual(adapter.cancelled, ["1"]);
+  assert.equal(ledger.nodes.get("n1")!.generation, 1);
+  for (let i = 0; i < 4; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.equal(adapter.requests[1]!.context.facts["humanNote"], "do it the other way");
+});
+
+test("reopen --update-base: the adapter merges the base first; a conflict is left for the agent by name; an adapter that cannot is refused and nothing changes", async () => {
+  const withBranch: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", dependsOn: [], meta: { branch: "work/n1", base: "trunk" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  type Based = ScriptedAdapter & { updateBase?: NonNullable<Adapter["updateBase"]> };
+  const s = spec(undefined);
+  s.pipeline.guards = { maxRounds: 1, maxHops: 20, noProgress: "off" };
+  const escalated = async (adapter: Based) => {
+    const ledger = new MemLedger();
+    const c = new Controller(s, { provider: withBranch, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+    await c.plan();
+    for (let i = 0; i < 6; i++) await c.tick();
+    assert.deepEqual((await c.summary()).escalated, ["n1"]);
+    return { c, ledger };
+  };
+
+  const plain: Based = new ScriptedAdapter([failed(0.1), failed(0.1)]);
+  const refused = await escalated(plain);
+  await assert.rejects(refused.c.reopen("n1", "base moved", { updateBase: true }), /the fake adapter cannot bring a base into a branch/);
+  assert.equal(refused.ledger.nodes.get("n1")!.terminal, "escalated", "a refusal leaves the node as it was");
+
+  const merging: Based = new ScriptedAdapter([failed(0.1), failed(0.1), done(0.1)]);
+  const asked: Array<{ branch: string; base: string }> = [];
+  merging.updateBase = async (_k, r) => { asked.push(r); return { from: "a".repeat(40), to: "b".repeat(40), merged: true }; };
+  const ok = await escalated(merging);
+  await ok.c.reopen("n1", "the document was corrected on the base", { updateBase: true });
+  assert.deepEqual(asked, [{ branch: "work/n1", base: "trunk" }]);
+  const kinds = ok.ledger.kinds();
+  assert.equal(kinds.indexOf("base-updated") < kinds.lastIndexOf("reopened"), true);
+  assert.deepEqual(ok.ledger.events.map((e) => e.event).find((e) => e.kind === "base-updated"), { kind: "base-updated", nodeKey: "n1", base: "trunk", from: "a".repeat(40), to: "b".repeat(40), merged: true });
+
+  const conflicting: Based = new ScriptedAdapter([failed(0.1), failed(0.1), done(0.1)]);
+  conflicting.updateBase = async () => ({ from: "a".repeat(40), to: "a".repeat(40), merged: false, conflicts: ["slices/n1.md"] });
+  const hard = await escalated(conflicting);
+  await hard.c.reopen("n1", "the document was corrected on the base", { updateBase: true });
+  await hard.c.tick();
+  await hard.c.tick();
+  assert.match(conflicting.requests.at(-1)!.context.facts["lastValidateFailure"] ?? "", /merging it into your branch conflicts in: slices\/n1\.md\. Run `git merge origin\/trunk`/);
+});
+
+test("retry: a node put back at a step takes a place under maxConcurrent, and waits when the places are taken", async () => {
+  const three: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: ["a", "b", "c"].map((key) => ({ key, dependsOn: [], meta: {} })), derivedFrom: { id: "fake", version: "0" } }) };
+  class Checks extends ScriptedAdapter {
+    running = 0;
+    most = 0;
+    release: Array<() => void> = [];
+    pass = false;
+    override async exec(_ws: WorkspaceRef, command: string[]) {
+      if (command[0] !== "check") return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
+      if (!this.pass) return { exitCode: 78, stdout: "", stderr: "no session", durationMs: 0 };
+      this.running += 1;
+      this.most = Math.max(this.most, this.running);
+      await new Promise<void>((r) => this.release.push(r));
+      this.running -= 1;
+      return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
+    }
+  }
+  const adapter = new Checks([done(0.1), done(0.1), done(0.1)]);
+  const s = spec(undefined);
+  s.scheduling = { maxConcurrent: 2 };
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "i.md", produces: ["report"], on: { done: "validate", failed: "escalate" } },
+    { id: "validate", kind: "check", run: [["check"]], escalateOn: [78], on: { done: "node-done", failed: "implement" } },
+  ];
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider: three, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 12; i++) { await c.tick(); await new Promise((r) => setTimeout(r, 2)); }
+  assert.deepEqual((await c.summary()).escalated.sort(), ["a", "b", "c"], "the check could not run for any of them");
+  adapter.pass = true;
+  for (const k of ["a", "b", "c"]) await c.retry(k, "signed in again");
+  for (let i = 0; i < 4; i++) { await c.tick(); await new Promise((r) => setTimeout(r, 2)); }
+  assert.equal(adapter.most, 2, "three were put back; two run at once");
+  assert.equal([...ledger.nodes.values()].filter((n) => n.waiting).length, 1);
+  while (adapter.release.length || (await c.summary()).done.length < 3) {
+    adapter.release.splice(0).forEach((r) => r());
+    await new Promise((r) => setTimeout(r, 2));
+    await c.tick();
+  }
+  assert.equal(adapter.most, 2);
+  assert.deepEqual((await c.summary()).done.sort(), ["a", "b", "c"]);
 });

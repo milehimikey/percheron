@@ -142,10 +142,47 @@ test("sandbox: the wall clock is enforced from outside, and a read-only task pus
   }
   const ws3 = await adapter.provisionWorkspace("n3", { branch: "t/n3", base: "main" });
   try {
+    // The stand-in agent commits whatever it is asked: as a read-only task that is a violation, named, and undone.
+    const before = (await adapter.exec(ws3, ["git", "rev-parse", "HEAD"])).stdout;
     const ro = await settle(await adapter.createTask(request("n3", "ro", { readOnly: true })));
-    assert.equal(ro.result.exit, "done");
+    assert.equal(ro.result.exit, "failed");
+    assert.match(ro.result.violations![0]!, /^read-only-write: a read-only task changed the repository: committed [0-9a-f]{12}/);
+    assert.equal((await adapter.exec(ws3, ["git", "rev-parse", "HEAD"])).stdout, before, "the repository is as the task found it");
+    assert.equal((await adapter.exec(ws3, ["git", "status", "--porcelain"])).stdout, "");
     assert.throws(() => sh("git", ["--git-dir", origin, "rev-parse", "--verify", "-q", "t/n3"]), "nothing was pushed for a read-only task");
   } finally {
     await adapter.releaseWorkspace(ws3);
+  }
+});
+
+test("sandbox: updateBase merges a base that moved into the node's branch and pushes it; a conflict is undone and named", { skip: !on }, async () => {
+  const { adapter, origin, request, settle } = await fixture();
+  const ws = await adapter.provisionWorkspace("n4", { branch: "t/n4", base: "main" });
+  const moveBase = async (file: string, content: string) => {
+    const dir = await mkdtemp(join(tmpdir(), "percheron-base-"));
+    sh("git", ["clone", "-q", origin, dir]);
+    await writeFile(join(dir, file), content);
+    sh("git", ["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], dir);
+    sh("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", `base: ${file}`], dir);
+    sh("git", ["push", "-q", "origin", "main"], dir);
+  };
+  try {
+    await settle(await adapter.createTask(request("n4", "k1"))); // the agent's commit: agent.txt
+    await moveBase("ruling.md", "the order of checks\n");
+    const merged = await adapter.updateBase("n4", { branch: "t/n4", base: "main" });
+    assert.equal(merged.merged, true);
+    assert.notEqual(merged.to, merged.from);
+    assert.equal((await adapter.exec(ws, ["cat", "ruling.md"])).stdout, "the order of checks\n", "the base's change is in the workspace");
+    assert.equal(sh("git", ["--git-dir", origin, "rev-parse", "t/n4"]).trim(), merged.to, "and on the pushed branch");
+    assert.deepEqual(await adapter.updateBase("n4", { branch: "t/n4", base: "main" }), { from: merged.to, to: merged.to, merged: true }, "nothing new on the base: nothing to do");
+
+    await moveBase("agent.txt", "the base says otherwise\n");
+    const clash = await adapter.updateBase("n4", { branch: "t/n4", base: "main" });
+    assert.deepEqual(clash, { from: merged.to, to: merged.to, merged: false, conflicts: ["agent.txt"] });
+    assert.equal((await adapter.exec(ws, ["git", "status", "--porcelain"])).stdout, "", "the failed merge was undone");
+    assert.equal((await adapter.exec(ws, ["git", "rev-parse", "--verify", "-q", "origin/main"])).exitCode, 0, "the fetched base is there for the agent to merge by hand");
+    await assert.rejects(adapter.updateBase("n4", { branch: "t/other", base: "main" }), /is on "t\/n4", not on its branch "t\/other"/);
+  } finally {
+    await adapter.releaseWorkspace(ws);
   }
 });

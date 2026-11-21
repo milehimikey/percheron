@@ -19,6 +19,12 @@ or is dropped; `NO FINDINGS` is valid; never run the verification suite; never b
 never end your message waiting. Where the code goes beyond the doc and you judge it right,
 that is a `model-gap` finding, not silence. You make one check the reviewer does not:
 
+- If your facts include `humanNote`, a person wrote it when they reopened this node or
+  refused its gate, and it is binding on you as it is on the implementer. Work that
+  follows the note is not at fault for following it. Where the note and a document
+  disagree, the note wins for this node: report the disagreement as a `model-gap` (the
+  document should be brought into line), never as a finding against the work.
+
 ## Sibling comparison (yours alone)
 Before you write findings, read the nearest implemented slice of the same shape (a state
 view for a state view, a state change for a state change, a translation for a translation):

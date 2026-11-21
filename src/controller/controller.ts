@@ -421,6 +421,11 @@ export class Controller {
         }
       }
       const before = JSON.stringify(state);
+      // A node a person put back at a step takes a place like one that starts: it waits when the places are taken.
+      if (state.waiting) {
+        if (this.activeNodes(states) >= (this.spec.scheduling?.maxConcurrent ?? 4)) continue;
+        delete state.waiting;
+      }
       await this.advance(node, state, states);
       if (JSON.stringify(state) !== before) {
         await this.deps.ledger.setNodeState(state);
@@ -534,6 +539,18 @@ export class Controller {
     }
   }
 
+  /** Ask the adapter that writes the node's work to merge the base into its branch. Throws when it cannot be asked. */
+  private async updateBase(node: WorkNode, state: NodePipelineState): Promise<{ base: string; from: string; to: string; merged: boolean; conflicts?: string[] }> {
+    const branch = state.refs["branch"];
+    if (!branch) throw new Error(`reopen: "${node.key}" has no branch yet; there is nothing to bring the base into`);
+    const base = state.refs["base"] ?? "main";
+    const entry = this.steps.get(this.spec.pipeline.entry);
+    const role = entry && "role" in entry ? this.spec.roles[entry.role] : undefined;
+    const adapter = role ? this.adapter(role.adapter) : this.anyAdapter();
+    if (!adapter.updateBase) throw new Error(`reopen: the ${adapter.info().id} adapter cannot bring a base into a branch; merge ${base} into ${branch} by hand, then reopen without --update-base`);
+    return { base, ...(await adapter.updateBase(node.key, { branch, base })) };
+  }
+
   /**
    * Operator action: a human reopens an ESCALATED node with a recorded reason.
    * The node re-enters the pipeline at the entry step on the next tick, at
@@ -543,20 +560,49 @@ export class Controller {
    * The provider's business state is moved to `transitions.onReopen` first so
    * a provider hold (em: `held`) does not refuse the dispatch. Run it while
    * the controller is stopped: the ledger has one writer.
+   *
+   * A node that is under way and not escalated can be reopened too: a person
+   * who stopped the controller to say something to the work has to be able to
+   * say it. Any task still running on it is cancelled first. A node that is
+   * done, or has not started, has nothing to reopen.
+   *
+   * `feedback` reaches every agent that works on or judges the node from here
+   * on, not only the one that redoes the work: a ruling the reviewer has not
+   * seen is a defect to the reviewer. `updateBase` first brings the node's
+   * branch up to date with its base, so a document corrected on the base is
+   * what every role reads.
    */
-  async reopen(nodeKey: string, reason: string, opts: { feedback?: string | null; by?: string } = {}): Promise<void> {
+  async reopen(nodeKey: string, reason: string, opts: { feedback?: string | null; by?: string; updateBase?: boolean } = {}): Promise<void> {
     if (!this.graph) await this.plan();
     const node = this.graph.nodes.find((n) => n.key === nodeKey);
     if (!node) throw new Error(`reopen: "${nodeKey}" is not a node of this engagement`);
     const state = (await this.nodeStates()).get(nodeKey);
-    if (!state || state.terminal !== "escalated") {
-      throw new Error(`reopen: "${nodeKey}" is not escalated (${state?.terminal ?? state?.stepId ?? "never started"})`);
+    if (!state || state.terminal === "done" || (!state.terminal && state.stepId === null && !state.parked)) {
+      throw new Error(`reopen: "${nodeKey}" ${state?.terminal === "done" ? "is done" : "has not started"}; there is nothing to reopen`);
     }
+    if (state.terminal !== "escalated") await this.cancelLive(state);
+    // Before anything is recorded: if the base cannot be brought in, the node is left exactly as it was.
+    const based = opts.updateBase ? await this.updateBase(node, state) : undefined;
     this.newGeneration(state);
     // The human may replace the recorded failure with their own context (the
     // cause was fixed elsewhere; what the retry must know) or clear it.
-    if (opts.feedback === null) delete state.refs["lastCheckFailure"];
-    else if (typeof opts.feedback === "string") state.refs["lastCheckFailure"] = `human note: ${opts.feedback}`;
+    if (opts.feedback === null) {
+      delete state.refs["lastCheckFailure"];
+      delete state.refs["humanNote"];
+    } else if (typeof opts.feedback === "string") {
+      state.refs["lastCheckFailure"] = `human note: ${opts.feedback}`;
+      state.refs["humanNote"] = opts.feedback;
+    }
+    if (based) {
+      await this.deps.ledger.append({ kind: "base-updated", nodeKey, ...based });
+      if (!based.merged) {
+        const note =
+          `The base branch ${based.base} has moved, and merging it into your branch conflicts in: ${based.conflicts?.join(", ") || "(files not named)"}. ` +
+          `Run \`git merge origin/${based.base}\`, resolve the conflicts so that both the base's changes and your work stand, and commit, before anything else.`;
+        state.refs["lastCheckFailure"] = state.refs["lastCheckFailure"] ? `${state.refs["lastCheckFailure"]}\n${note}` : note;
+      }
+      this.log(`${nodeKey}: base ${based.base} ${based.merged ? (based.from === based.to ? "was already in the branch" : `merged (${based.from.slice(0, 12)} -> ${based.to.slice(0, 12)})`) : `conflicts in ${based.conflicts?.length ?? 0} file(s); left for the agent`}`);
+    }
     await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, by: this.human(opts.by) });
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
@@ -588,6 +634,7 @@ export class Controller {
     }
     this.newGeneration(state);
     state.stepId = at;
+    state.waiting = true;
     await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, stepId: at, by: this.human(by) });
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
@@ -615,7 +662,10 @@ export class Controller {
     if (!step || step.kind !== "human") throw new Error(`reject: gate step "${state.parked.gateStepId}" is not a human step`);
     const gateStepId = state.parked.gateStepId;
     delete state.parked;
-    if (typeof opts.feedback === "string") state.refs["lastCheckFailure"] = `human note: ${opts.feedback}`;
+    if (typeof opts.feedback === "string") {
+      state.refs["lastCheckFailure"] = `human note: ${opts.feedback}`;
+      state.refs["humanNote"] = opts.feedback;
+    }
     await this.deps.ledger.append({ kind: "gate-rejected", nodeKey, stepId: gateStepId, summary: reason });
     this.log(`${nodeKey}: gate ${gateStepId} REJECTED by human: ${reason}`);
     await this.route(node, state, gateStepId, step.on["failed"] ?? "escalate");
@@ -689,6 +739,7 @@ export class Controller {
     state.stepId = null;
     state.round = 0;
     delete state.rounds;
+    delete state.waiting;
     delete state.loopbacks; // a person has looked: the same workspace is now a fresh start, not a lack of progress
     state.generation = (state.generation ?? 0) + 1;
     state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
@@ -1302,6 +1353,7 @@ export class Controller {
       });
       const context: NodeContext = await this.deps.provider.nodeContext(this.providerConfig, node);
       context.briefRefs = [...this.specBriefs(), ...context.briefRefs, ...step.rubricRefs];
+      this.humanNote(state, context);
       context.facts["rubrics"] = step.rubrics.join(",");
       state.activeTask = await adapter.createTask({
         idempotencyKey: this.taskKey(node, state, step.id),
@@ -1383,6 +1435,7 @@ export class Controller {
       // round number says (a reopened node restarts at round 0 WITH its history).
       const lastFail = state.refs["lastCheckFailure"];
       if (lastFail) context.facts["lastValidateFailure"] = lastFail;
+      this.humanNote(state, context);
       // Work sent back because an earlier engagement changed is redone on that engagement's new result.
       const { pinned, tip } = lastFail?.includes(UPSTREAM_CHANGED) ? await this.pinBase(adapter, ws, state) : {};
       if (lastFail && pinned && tip && pinned !== tip) {
@@ -1520,6 +1573,7 @@ export class Controller {
       });
       const context = await this.deps.provider.nodeContext(this.providerConfig, node);
       context.briefRefs = [...this.specBriefs(), ...context.briefRefs];
+      this.humanNote(state, context);
       this.decisionBrief(m, context);
       const inputs = await this.decisionInputs(node, state, m.id, adapter, context);
       const ref = await adapter.createTask({
@@ -2189,18 +2243,28 @@ export class Controller {
     // Cap counts STARTED, live, unparked nodes — not active tasks: a node
     // enters the pipeline one tick before its first task exists (wave-1
     // benchmark bug: three dispatched under a cap of two).
-    const cap = this.spec.scheduling?.maxConcurrent ?? 4;
-    let active = 0;
-    for (const s of states.values()) {
-      if (s.stepId !== null && !s.terminal && !s.parked) active += 1;
-    }
-    if (active >= cap) return false;
+    if (this.activeNodes(states) >= (this.spec.scheduling?.maxConcurrent ?? 4)) return false;
     const readiness = await this.deps.provider.readiness(this.providerConfig, node.key);
     if (!readiness.ready) {
       this.log(`${node.key}: not ready (${readiness.blockedBy.join(", ")})`);
       return false;
     }
     return true;
+  }
+
+  /** Nodes that hold a place under `maxConcurrent`: started, live, not parked, and not still waiting for a place. */
+  private activeNodes(states: Map<string, NodePipelineState>): number {
+    let active = 0;
+    for (const s of states.values()) {
+      if (s.stepId !== null && !s.terminal && !s.parked && !s.waiting) active += 1;
+    }
+    return active;
+  }
+
+  /** A person's note, given when the node was reopened or its gate refused, goes to every agent that works on or judges the node. */
+  private humanNote(state: NodePipelineState, context: NodeContext): void {
+    const note = state.refs["humanNote"];
+    if (note) context.facts["humanNote"] = note;
   }
 
   private async transitionBusiness(

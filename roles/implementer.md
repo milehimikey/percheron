@@ -27,6 +27,10 @@ your briefRefs.
   continuationNote.md and exit "blocked": never decide a spec gap silently.
 - If your facts include `lastValidateFailure`, that is the verdict on your previous round:
   fix exactly what it names first.
+- If your facts include `humanNote`, a person wrote it when they reopened this node or
+  refused its gate. It is binding. The reviewers are given the same note, so work that
+  follows it will not be failed for following it. Where it and a document disagree, follow
+  the note and say so in continuationNote.md.
 
 ## Session discipline (HARD RULES: one-shot headless session)
 - **Never run anything in the background and never end your message to "wait" for

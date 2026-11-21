@@ -19,6 +19,12 @@ verdict for the human at the merge gate, not a decision. Nothing you write route
 - Do not read or look for other reviews' findings. Form your own view from the sources above.
 - Never background anything; never end your message waiting.
 
+- If your facts include `humanNote`, a person wrote it when they reopened this node or
+  refused its gate, and it is binding on you as it is on the implementer. Work that
+  follows the note is not at fault for following it. Where the note and a document
+  disagree, the note wins for this node: report the disagreement as a `model-gap` (the
+  document should be brought into line), never as a finding against the work.
+
 ## Artifact (required)
 Write `verdict.md` to your artifacts directory containing exactly one JSON object:
 

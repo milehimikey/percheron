@@ -28,7 +28,7 @@ import { basename, isAbsolute, join } from "node:path";
 
 import type { Adapter, AdapterInfo, ExecResult, TaskRef, TaskRequest, TaskResult, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
 import type { Artifact, ArtifactKind, ExitKind } from "../contracts/core.js";
-import { agentPrompt, headlessArgs, parseHeadlessResult } from "./headless.js";
+import { agentPrompt, headlessArgs, parseHeadlessResult, READ_ONLY_TOOLS } from "./headless.js";
 
 export interface SandboxExecOptions {
   cwd?: string;
@@ -102,6 +102,9 @@ interface TaskRecord {
   limits?: TaskRequest["limits"];
   deadlineAt?: string;
   killedFor?: "timeout";
+  /** For a read-only task: the commit and `git status --porcelain` of the repository when it began, to compare when it ends. */
+  statusBefore?: string;
+  headBefore?: string;
   result?: TaskResult;
 }
 
@@ -231,7 +234,7 @@ export class SandboxAdapter implements Adapter {
       contractRef: await this.carry(nodeKey, request.contractRef),
       context: { ...request.context, briefRefs: await Promise.all(request.context.briefRefs.map((r) => this.carry(nodeKey, r))) },
     };
-    const tools = request.readOnly ? (this.cfg.readOnlyTools ?? ["Read", "Grep", "Glob"]) : (this.cfg.writeTools ?? ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
+    const tools = request.readOnly ? (this.cfg.readOnlyTools ?? READ_ONLY_TOOLS) : (this.cfg.writeTools ?? ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
     const model = request.model ?? this.cfg.defaultModel;
     const args = headlessArgs(carried, { prompt: agentPrompt(carried, artifactsDir), tools, artifactsDir, ...(model ? { model } : {}) });
 
@@ -248,6 +251,16 @@ export class SandboxAdapter implements Adapter {
       ...(request.limits ? { limits: request.limits } : {}),
       ...(request.limits?.timeoutMs !== undefined ? { deadlineAt: new Date(startedAt.getTime() + request.limits.timeoutMs).toISOString() } : {}),
     };
+    // A read-only task may run the git commands that only look. What it must not do is checked, not trusted:
+    // the repository's status is noted now and compared when the task ends.
+    if (request.readOnly) {
+      const status = await this.sh(nodeKey, `cd ${WORK} && git status --porcelain`);
+      const head = await this.sh(nodeKey, `cd ${WORK} && git rev-parse HEAD`);
+      if (status.exitCode === 0 && head.exitCode === 0) {
+        record.statusBefore = status.stdout;
+        record.headBefore = head.stdout.trim();
+      }
+    }
     // The record goes first: a controller that dies after this line and before the launch finds
     // a task with no process and reports it failed, which is true, instead of launching it twice.
     await this.writeRecord(record);
@@ -312,6 +325,21 @@ export class SandboxAdapter implements Adapter {
 
     // Delivery is the adapter's: what the agent committed is pushed with a credential the agent never held.
     const violations = [...(result.violations ?? [])];
+    if (record.readOnly && record.statusBefore !== undefined && record.headBefore) {
+      const status = await this.sh(nodeKey, `cd ${WORK} && git status --porcelain`);
+      const head = (await this.sh(nodeKey, `cd ${WORK} && git rev-parse HEAD`)).stdout.trim();
+      const committed = head !== "" && head !== record.headBefore;
+      if (committed || (status.exitCode === 0 && status.stdout !== record.statusBefore)) {
+        const before = record.statusBefore.split("\n");
+        const changed = status.stdout.split("\n").filter((l) => l && !before.includes(l)).slice(0, 10);
+        violations.push(
+          `read-only-write: a read-only task changed the repository: ${[...(committed ? [`committed ${head.slice(0, 12)}`] : []), ...changed].join("; ") || "status differs"}`,
+        );
+        // The repository was clean when the task began, so what is there now beyond that commit is the task's: put it back.
+        // Where it was not clean, nothing is undone: the adapter cannot tell the task's changes from the ones before it.
+        if (record.statusBefore.trim() === "") await this.sh(nodeKey, `cd ${WORK} && git reset -q --hard ${record.headBefore} && git clean -q -fd`);
+      }
+    }
     if (!record.readOnly) {
       const pushed = await this.git(nodeKey, ["push", "--quiet", "origin", "HEAD"], WORK);
       if (pushed.exitCode !== 0) violations.push(`push-failed: the node's branch could not be pushed: ${pushed.stderr.trim().slice(0, 300)}`);
@@ -327,6 +355,30 @@ export class SandboxAdapter implements Adapter {
     record.result = final;
     await this.writeRecord(record);
     return { state: "exited", result: final };
+  }
+
+  async updateBase(nodeKey: string, request: { branch: string; base: string }): Promise<{ from: string; to: string; merged: boolean; conflicts?: string[] }> {
+    await this.cfg.driver.ensure(this.name(nodeKey), { image: this.cfg.image });
+    const head = async () => (await this.sh(nodeKey, `cd ${WORK} && git rev-parse HEAD`)).stdout.trim();
+    const on = (await this.sh(nodeKey, `cd ${WORK} && git rev-parse --abbrev-ref HEAD`)).stdout.trim();
+    if (on !== request.branch) throw new Error(`sandbox: ${nodeKey} is on "${on}", not on its branch "${request.branch}"`);
+    const dirty = (await this.sh(nodeKey, `cd ${WORK} && git status --porcelain`)).stdout.trim();
+    if (dirty) throw new Error(`sandbox: ${nodeKey} has uncommitted changes; the base is not merged over them:\n${dirty.split("\n").slice(0, 10).join("\n")}`);
+    const fetched = await this.git(nodeKey, ["fetch", "--quiet", "origin", request.base], WORK);
+    if (fetched.exitCode !== 0) throw new Error(`sandbox: could not fetch ${request.base} for ${nodeKey}: ${fetched.stderr.trim().slice(0, 300)}`);
+    const from = await head();
+    const merge = await this.cfg.driver.exec(this.name(nodeKey), ["git", "merge", "--no-edit", "--quiet", `origin/${request.base}`], { cwd: WORK });
+    if (merge.exitCode !== 0) {
+      const conflicts = (await this.sh(nodeKey, `cd ${WORK} && git diff --name-only --diff-filter=U`)).stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+      await this.sh(nodeKey, `cd ${WORK} && git merge --abort`);
+      return { from, to: from, merged: false, conflicts };
+    }
+    const to = await head();
+    if (to !== from) {
+      const pushed = await this.git(nodeKey, ["push", "--quiet", "origin", "HEAD"], WORK);
+      if (pushed.exitCode !== 0) throw new Error(`sandbox: merged ${request.base} into ${request.branch} but could not push it: ${pushed.stderr.trim().slice(0, 300)}`);
+    }
+    return { from, to, merged: true };
   }
 
   async cancel(ref: TaskRef): Promise<void> {

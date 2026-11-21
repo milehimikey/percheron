@@ -230,7 +230,7 @@ A mapping of adapter id to its config. Two adapters ship.
 | `defaultModel` | Model for roles that bind none. |
 | `maxConcurrentTasks` | Honest ceiling the adapter reports. Default 4. |
 | `confine` | Boolean. Workspace confinement on or off. Default on. |
-| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob`. |
+| `readOnlyTools` | Tool list for read-only tasks. Default `Read`, `Grep`, `Glob` and the git commands that only look: `git diff`, `git log`, `git show`, `git status`, `git merge-base`, `git rev-parse`, `git ls-files`, each as a prefix rule (`Bash(git diff:*)`). The sandbox adapter also checks: a read-only task that leaves the repository on another commit or with other uncommitted changes fails with `read-only-write`, and a repository that was clean is put back as it was. |
 | `writeTools` | Tool list for writing tasks. Default `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. |
 
 `sandbox` gives each node its own sandbox. The repository is cloned inside it, the agent

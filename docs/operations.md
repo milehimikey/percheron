@@ -203,12 +203,35 @@ cause in the provider's world, or accept that this run will not build it.
 
 All four are run with the controller stopped.
 
-`percheron reopen <spec> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback]`
-takes an escalated node back to the entry step in a new generation. Rounds and hops start
-at zero. By default the last recorded failure rides along as feedback; `--feedback`
-replaces it with your note, prefixed "human note:"; `--clear-feedback` removes it. The
-provider's state moves to `onReopen` first so a provider hold does not refuse the dispatch.
-The reason is recorded in the event log.
+`percheron reopen <spec> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--by <name>]`
+takes a node back to the entry step in a new generation. Rounds and hops start at zero.
+The provider's state moves to `onReopen` first so a provider hold does not refuse the
+dispatch. The reason is recorded in the event log.
+
+- **Which nodes.** An escalated node, or one that is under way: stop the controller, then
+  reopen it. A task still running on it is cancelled first. A node that is done or has not
+  started has nothing to reopen.
+- **`--feedback`.** By default the last recorded failure rides along to the agent that
+  redoes the work. `--feedback` replaces it with your note, prefixed "human note:", and
+  also hands the note, as the fact `humanNote`, to every agent that works on or judges
+  the node from then on: implementer, reviewer, critic, verifier, judge. Their contracts
+  say the note is binding and that work following it is not at fault for following it. A
+  ruling only the implementer has seen is a defect to the reviewer, and the node goes
+  round in circles. `--clear-feedback` removes both.
+- **`--update-base`.** First brings the node's branch up to date with its base: the
+  adapter fetches the base with its own credential, merges it into the branch and pushes.
+  Use it when something the work is judged against changed on the base after the node
+  began, such as a corrected document. If the merge conflicts it is undone, the files are
+  named, and the agent is told to merge `origin/<base>` by hand before anything else. The
+  event `base-updated` records the branch's commit before and after. If the adapter cannot
+  do it (today only the sandbox adapter can), the reopen is refused and nothing changes.
+
+A note changes what the agents are told. It does not change the documents: where your
+note and a document disagree, also correct the document on the base and use
+`--update-base`, or the next node that reads it meets the same question.
+
+A node put back by `retry` takes a place under `scheduling.maxConcurrent` like a node that
+starts. Put five back with three places and two wait their turn.
 
 `percheron retry <spec> <node> --reason "<what was fixed>"` puts an escalated node back on
 the step it stopped at, in a new generation. Nothing before that step runs again: no agent

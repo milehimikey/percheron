@@ -5,7 +5,7 @@
  *   percheron validate <engagement.yaml> [--json]
  *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
  *   percheron status   <engagement.yaml> [--json]
- *   percheron reopen   <engagement.yaml> <node> --reason "<why>" [--by <name>]
+ *   percheron reopen   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--by <name>]
  *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
  *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
@@ -49,7 +49,7 @@ const USAGE = [
   "  percheron validate <engagement.yaml> [--json]",
   "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   "  percheron status   <engagement.yaml> [--json]",
-  "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\" | --clear-feedback] [--by <name>]   (controller stopped)",
+  "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--by <name>]   (any node under way or escalated; controller stopped)",
   "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--by <name>]   (escalated node goes back to the step it stopped at, no new agent task before it; controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
   "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
@@ -225,7 +225,7 @@ async function reopen(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file);
   const feedback = args.includes("--clear-feedback") ? null : flag(args, "--feedback");
   const by = flag(args, "--by");
-  await rt.controller.reopen(node, reason, { ...(feedback === undefined ? {} : { feedback }), ...(by ? { by } : {}) });
+  await rt.controller.reopen(node, reason, { ...(feedback === undefined ? {} : { feedback }), ...(by ? { by } : {}), ...(args.includes("--update-base") ? { updateBase: true } : {}) });
   return 0;
 }
 

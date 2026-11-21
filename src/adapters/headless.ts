@@ -72,6 +72,25 @@ export function agentPrompt(request: TaskRequest, artifactsDir: string): string 
   return lines.filter((l) => l !== "").join("\n");
 }
 
+/**
+ * What a read-only task may use by default: reading, searching, and the git
+ * commands that only look. A reviewer's contract tells it to read the diff;
+ * without these it cannot, and says so instead of reviewing (cloud rerun,
+ * 2026-11-18). Each is a prefix rule: `git diff` and what follows it, nothing else.
+ */
+export const READ_ONLY_TOOLS = [
+  "Read",
+  "Grep",
+  "Glob",
+  "Bash(git diff:*)",
+  "Bash(git log:*)",
+  "Bash(git show:*)",
+  "Bash(git status:*)",
+  "Bash(git merge-base:*)",
+  "Bash(git rev-parse:*)",
+  "Bash(git ls-files:*)",
+];
+
 /** The headless flags for one task, after the binary name. */
 export function headlessArgs(request: TaskRequest, opts: { prompt: string; tools: string[]; model?: string; artifactsDir: string }): string[] {
   const limits = request.limits;

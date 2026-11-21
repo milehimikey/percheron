@@ -32,6 +32,12 @@ says what was ruled passes, however you would have decided.
   finding with no citation is dropped.
 - Do not background anything, and do not end your message waiting.
 
+- If your facts include `humanNote`, a person wrote it when they reopened this node or
+  refused its gate, and it is binding on you as it is on the implementer. Work that
+  follows the note is not at fault for following it. Where the note and a document
+  disagree, the note wins for this node: report the disagreement as a `model-gap` (the
+  document should be brought into line), never as a finding against the work.
+
 ## Artifact
 Write `findings.md`:
 - one line per problem: `- [blocker] <what the doc says> but <what stands> (cite: <doc path>:<line>; <decision id>)`
