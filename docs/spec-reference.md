@@ -56,6 +56,7 @@ Relative paths resolve against the directory the spec file is in.
 | `code` | no | Path to the code repository for em's foundation check. Omitted means the foundation is not checked. |
 | `emBin` | no | The em binary. Default `em` on `PATH`. |
 | `branchPrefix` | no | A branch name fragment such as `percheron/`. Nodes then build on `<prefix><key>` instead of em's `impl/<key>`. Letters, digits, `.`, `_`, `-`, `/` only. |
+| `base` | no | The branch every node is cut from and merged into. Default: em's own, which is always `main`. Name a feature branch here to keep the slices off `main` until the whole feature is merged. |
 
 ### work.config for the workplan provider
 

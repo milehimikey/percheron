@@ -48,6 +48,13 @@ export interface EmConfig {
    * transition, so `em engagement plan` reports the real one from then on.
    */
   branchPrefix?: string;
+  /**
+   * The branch every node is cut from and merged into, instead of em's
+   * `main`. em plans every slice on main (MIL-280) and its plan does not
+   * report a base its Ledger records, so a feature branch has to be named
+   * here. Written to em's Ledger with the first transition, like the branch.
+   */
+  base?: string;
 }
 
 /** The branch a node builds on: em's plan value unless `branchPrefix` overrides it. */
@@ -132,11 +139,13 @@ async function emRun(config: EmConfig, args: string[]): Promise<void> {
 /**
  * The slice's document, as it stands now: `<model>/<slice>` at the hash of
  * its content, belonging to the model. Empty when the slice has no document
- * yet. The model's name is the model file's, without its extension.
+ * yet. The model's name is the model file's, without its extension. The
+ * document is `slices/<slice>.md` beside the model unless `docPath` says
+ * otherwise (see `docPaths`).
  */
-export async function sliceSpecs(modelFile: string, sliceKey: string): Promise<SpecDoc[]> {
+export async function sliceSpecs(modelFile: string, sliceKey: string, docPath?: string): Promise<SpecDoc[]> {
   const model = basename(modelFile).replace(/\.[^.]+$/, "");
-  const path = join("slices", `${sliceKey}.md`);
+  const path = docPath ?? join("slices", `${sliceKey}.md`);
   let content: string;
   try {
     content = await readFile(join(dirname(modelFile), path), "utf8");
@@ -152,6 +161,44 @@ export async function sliceSpecs(modelFile: string, sliceKey: string): Promise<S
       partOf: { kind: "spec", id: model },
     },
   ];
+}
+
+/**
+ * Where each slice's document is, relative to the model's directory, read
+ * from `em export`. A model split into storyline files keeps each slice's
+ * document beside its storyline's file (`<storyline>/slices/<slice>.md`), not
+ * beside the root model, and the export is the only surface that says which
+ * storyline a slice is declared in. Slices with no document are left out.
+ */
+export function docPaths(exported: Record<string, unknown>): Map<string, string> {
+  const model = (exported["model"] ?? {}) as Record<string, unknown>;
+  const storylineDir = new Map<string, string>();
+  for (const st of (model["storylines"] as Array<Record<string, unknown>> | undefined) ?? []) {
+    if (typeof st["name"] === "string" && typeof st["file"] === "string") {
+      storylineDir.set(st["name"], dirname(st["file"]));
+    }
+  }
+  const out = new Map<string, string>();
+  for (const s of (model["slices"] as Array<Record<string, unknown>> | undefined) ?? []) {
+    const doc = s["doc"] as Record<string, unknown> | undefined;
+    if (typeof s["key"] !== "string" || !doc || doc["found"] !== true || typeof doc["path"] !== "string") continue;
+    const dir = typeof s["storyline"] === "string" ? storylineDir.get(s["storyline"]) : undefined;
+    out.set(s["key"], dir && dir !== "." ? join(dir, doc["path"]) : doc["path"]);
+  }
+  return out;
+}
+
+/**
+ * The business state a node starts from. em infers `merged` for any slice
+ * whose document records a shipped version, also when a later version of that
+ * document has been ratified and is waiting to be built. Adopting that would
+ * finish the node without building the new version, so an inferred `merged`
+ * on a `ready-to-implement` document is not a state: the node starts fresh.
+ * A state the engagement's own Ledger records is always kept.
+ */
+export function startingState(slice: { state?: string | null; stateInferred?: boolean; docStatus?: string }): string | null {
+  if (slice.state === "merged" && slice.stateInferred === true && slice.docStatus === "ready-to-implement") return null;
+  return slice.state ?? null;
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -204,9 +251,15 @@ export class EmProvider implements Provider<EmConfig> {
         "em provider config: `branchPrefix` must be a branch-name fragment such as `percheron/` (letters, digits, `.`, `_`, `-`, `/`)",
       );
     }
+    if (c.base !== undefined && !(typeof c.base === "string" && /^[\w./-]+$/.test(c.base))) {
+      throw new Error(
+        "em provider config: `base` must be a branch name such as `feature/maintenance` (letters, digits, `.`, `_`, `-`, `/`)",
+      );
+    }
     return {
       model: c.model,
       engagement: c.engagement,
+      ...(typeof c.base === "string" ? { base: c.base } : {}),
       ...(typeof c.code === "string" ? { code: c.code } : {}),
       ...(typeof c.emBin === "string" ? { emBin: c.emBin } : {}),
       ...(typeof c.branchPrefix === "string" ? { branchPrefix: c.branchPrefix } : {}),
@@ -260,8 +313,9 @@ export class EmProvider implements Provider<EmConfig> {
   async deriveGraph(config: EmConfig): Promise<WorkGraph> {
     const plan = await this.plan(config);
     const slices = (plan["slices"] as unknown as PlanSlice[]) ?? [];
+    const docs = await this.docs(config);
     const specs = new Map<string, SpecDoc[]>();
-    for (const s of slices) specs.set(s.key, await sliceSpecs(config.model, s.key));
+    for (const s of slices) specs.set(s.key, await sliceSpecs(config.model, s.key, docs.get(s.key)));
     const nodes: WorkNode[] = slices.map((s) => ({
       key: s.key,
       dependsOn: s.upstreams ?? [],
@@ -273,8 +327,8 @@ export class EmProvider implements Provider<EmConfig> {
           pattern: s.pattern,
           docStatus: s.docStatus,
           branch: resolveBranch(config, s),
-          base: s.base,
-          state: s.state,
+          base: config.base ?? s.base,
+          state: startingState(s),
           held: s.held,
         }).flatMap(([k, v]) => (v == null ? [] : [[k, String(v)]])),
       ),
@@ -307,7 +361,7 @@ export class EmProvider implements Provider<EmConfig> {
   async nodeContext(config: EmConfig, node: WorkNode): Promise<NodeContext> {
     const modelDir = dirname(config.model);
     const briefRefs: string[] = [];
-    const sliceDoc = join(modelDir, "slices", `${node.key}.md`);
+    const sliceDoc = join(modelDir, node.specs?.[0]?.path ?? join("slices", `${node.key}.md`));
     if (await exists(sliceDoc)) briefRefs.push(sliceDoc);
     const constitution = join(modelDir, "constitution.md");
     if (await exists(constitution)) briefRefs.push(constitution);
@@ -351,6 +405,15 @@ export class EmProvider implements Provider<EmConfig> {
     if (refs["base"]) args.push("--base", refs["base"]);
     if (refs["pr"]) args.push("--pr", refs["pr"]);
     await emRun(config, args); // idempotent: em no-ops an unchanged state
+  }
+
+  /** Document paths from `em export`; empty (the `slices/<key>.md` default applies) when the export cannot be read. */
+  private async docs(config: EmConfig): Promise<Map<string, string>> {
+    try {
+      return docPaths(await emJson(config, ["export", config.model]));
+    } catch {
+      return new Map();
+    }
   }
 
   private async plan(config: EmConfig): Promise<Record<string, unknown>> {
