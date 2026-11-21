@@ -50,6 +50,7 @@ import type {
   StepSpec,
 } from "./spec.js";
 import { isBuiltInGate } from "./spec.js";
+import { SYMBOL_LANGUAGES } from "../symbols.js";
 
 export const SUPPORTED_SPEC_MAJORS = ["0"] as const;
 const RESERVED_TARGETS = ["node-done", "escalate"] as const;
@@ -165,7 +166,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "upstream", "ledger", "roles", "adapters", "observers", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "symbols", "upstream", "ledger", "roles", "adapters", "observers", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -283,6 +284,22 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
         ctx.warn("policy.budgets.total", "engagement-wide totals are not enforced by this controller version", "Keep it for intent, or remove it; per-node and per-task caps are the enforced ones.");
       }
       if (!Object.keys(budgets).length) budgets = undefined;
+    }
+  }
+
+  // --- symbols ---
+  let symbols: EngagementSpec["symbols"];
+  const sym = doc["symbols"];
+  if (sym !== undefined && ctx.only("symbols", sym, ["languages", "max"], ["languages"])) {
+    const langs = sym["languages"];
+    const max = sym["max"];
+    const known = Object.keys(SYMBOL_LANGUAGES);
+    if (!Array.isArray(langs) || langs.length === 0 || !langs.every((l) => isStr(l) && known.includes(l))) {
+      ctx.error("symbols.languages", `must be a non-empty list from: ${known.join(", ")}`, "For example `languages: [kotlin]`.");
+    } else if (max !== undefined && !(typeof max === "number" && Number.isInteger(max) && max > 0)) {
+      ctx.error("symbols.max", "must be a whole number above zero", "It bounds the symbols recorded for one node; the default is 300.");
+    } else {
+      symbols = { languages: langs as string[], ...(max !== undefined ? { max: max as number } : {}) };
     }
   }
 
@@ -523,6 +540,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(scheduling && Object.keys(scheduling).length ? { scheduling } : {}),
     ...(budgets ? { budgets } : {}),
     ...(decisions && Object.keys(decisions).length ? { decisions } : {}),
+    ...(symbols ? { symbols } : {}),
     ...(upstream?.length ? { upstream } : {}),
     ...(ledger ? { ledger } : {}),
   };

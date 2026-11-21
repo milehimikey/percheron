@@ -80,6 +80,7 @@ import type {
   JudgeStepSpec,
 } from "./spec.js";
 import { isBuiltInGate } from "./spec.js";
+import { SYMBOL_LANGUAGES, changedLines, kotlinDeclarations, touchedDeclarations } from "../symbols.js";
 
 /** The acceptance a person gives by name with `percheron accept`; see `HumanStepSpec`. */
 const SIGN_OFF = "sign-off";
@@ -2043,6 +2044,7 @@ export class Controller {
       state.terminal = "done";
       state.stepId = null;
       this.log(`${node.key}: DONE`);
+      await this.recordSymbols(node, state);
       await this.releaseWorkspaces(node);
       return;
     }
@@ -2231,6 +2233,8 @@ export class Controller {
   /** What an `exited` event says beyond the exit: the dispatch it ends, what it cost, what the agent said, what it left. */
   private exitFacts(node: WorkNode, state: NodePipelineState, stepId: string, task: TaskRef | undefined, result: { exit: ExitKind; spend: NodePipelineState["spend"]; summary?: string; commit?: Ref; violations?: string[] }, exit: ExitKind) {
     const spend = Object.fromEntries(Object.entries(result.spend).filter(([, v]) => typeof v === "number" && v > 0));
+    // Kept with the node, so what is recorded about the finished work later can name the commit by the same id.
+    if (result.commit) state.refs["commit"] = result.commit.id;
     return {
       ...(task ? { task } : {}),
       run: { kind: "run" as const, id: this.taskKey(node, state, stepId) },
@@ -2240,6 +2244,69 @@ export class Controller {
       ...(result.exit !== exit ? { reported: result.exit } : {}),
       ...(result.violations?.length ? { violations: result.violations } : {}),
     };
+  }
+
+  /**
+   * With `symbols` in the spec: when a node is done, record the declarations
+   * its change touched, read from the files as they stand on its branch.
+   * Whatever goes wrong here is logged and the node is done all the same:
+   * this describes the work, it does not judge it.
+   */
+  private async recordSymbols(node: WorkNode, state: NodePipelineState): Promise<void> {
+    const cfg = this.spec.symbols;
+    if (!cfg?.languages.length) return;
+    try {
+      const writer = this.spec.pipeline.steps.find((s) => s.kind === "agent" && !s.readOnly);
+      const role = writer && writer.kind === "agent" ? this.spec.roles[writer.role] : undefined;
+      if (!role) return;
+      const adapter = this.adapter(role.adapter);
+      const ws = await adapter.provisionWorkspace(node.key, {
+        ...(state.refs["branch"] ? { branch: state.refs["branch"] } : {}),
+        ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
+      });
+      const base = state.refs["base"] ?? "main";
+      const head = (await adapter.exec(ws, ["git", "rev-parse", "HEAD"], { timeoutMs: 30_000 })).stdout.trim();
+      // The commit under the id the adapter gave it, when that is the commit the branch is on.
+      const known = state.refs["commit"];
+      const commit: Ref | undefined = known && /^[0-9a-f]{40}$/.test(head) && known.endsWith(head) ? { kind: "commit", id: known, version: head } : undefined;
+      const repoId = commit && /\/commit\/[0-9a-f]{40}$/.test(commit.id) ? commit.id.replace(/\/commit\/[0-9a-f]{40}$/, "") : undefined;
+      const max = cfg.max ?? 300;
+      for (const language of cfg.languages) {
+        const endings = SYMBOL_LANGUAGES[language] ?? [];
+        const diff = await adapter.exec(ws, ["git", "diff", "--unified=0", "--merge-base", base, "--", ...endings.map((e) => `*${e}`)], { timeoutMs: 60_000 });
+        if (diff.exitCode !== 0) {
+          this.log(`${node.key}: symbols not recorded: git diff against ${base} exited ${diff.exitCode}`);
+          return;
+        }
+        const files = changedLines(diff.stdout);
+        const symbols: Array<{ ref: Ref; name: string; kind: string; path: string; lines: [number, number]; within?: Ref }> = [];
+        const partial: string[] = [];
+        let omitted = 0;
+        const refOf = (id: string): Ref => ({ kind: "symbol", id: repoId ? `${repoId}/${id}` : id });
+        for (const [path, ranges] of files) {
+          const shown = await adapter.exec(ws, ["git", "show", `HEAD:${path}`], { timeoutMs: 30_000 });
+          if (shown.exitCode !== 0) continue;
+          const read = await kotlinDeclarations(shown.stdout, path);
+          if (read.partial) partial.push(path);
+          for (const d of touchedDeclarations(read.declarations, ranges)) {
+            if (symbols.length >= max) { omitted += 1; continue; }
+            symbols.push({ ref: refOf(d.id), name: d.name, kind: d.kind, path, lines: d.lines, ...(d.within ? { within: refOf(d.within) } : {}) });
+          }
+        }
+        if (files.size === 0) continue;
+        await this.deps.ledger.append({
+          kind: "symbols-touched", nodeKey: node.key, language, base,
+          ...(commit ? { commit } : {}),
+          ...(repoId ? { repo: { kind: "repo" as const, id: repoId } } : {}),
+          files: files.size, symbols,
+          ...(partial.length ? { partial } : {}),
+          ...(omitted ? { omitted } : {}),
+        });
+        this.log(`${node.key}: ${symbols.length} ${language} symbol(s) touched in ${files.size} file(s)${omitted ? `, ${omitted} more not listed` : ""}`);
+      }
+    } catch (e) {
+      this.log(`${node.key}: symbols not recorded: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   private human(name?: string): Ref {

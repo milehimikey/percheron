@@ -215,6 +215,7 @@ class GraphTranslator {
                     edge(Labels.WORK, work, "produced", Labels.PULL_REQUEST, pr, e, out)
                 }
             }
+            "symbols-touched" -> if (work != null) symbolsTouched(e, work, out)
             "graph-derived" -> ev["nodes"]?.forEach { n ->
                 val key = n.text("key") ?: return@forEach
                 work(engagement, key, out)
@@ -301,6 +302,7 @@ class GraphTranslator {
                     if (ev["merged"]?.asBoolean() == true) "${ev.text("base")} merged: ${ev.text("from")?.take(12)} -> ${ev.text("to")?.take(12)}"
                     else "${ev.text("base")} conflicts in: ${ev["conflicts"]?.joinToString(", ") { it.asText() } ?: ""}"
             "graph-derived" -> props["summary"] = "${ev["nodes"]?.size() ?: 0} node(s), ${ev.text("hash")}"
+            "symbols-touched" -> props["summary"] = "${ev["symbols"]?.size() ?: 0} ${ev.text("language")} symbol(s) in ${ev.long("files") ?: 0} file(s)"
             "configured" -> props["summary"] = ev.text("hash")
             "rule-retired" -> props["summary"] = ev.text("reason")
         }
@@ -562,6 +564,42 @@ class GraphTranslator {
     }
 
     // ---- facts from outside systems ----
+
+    /**
+     * The code a finished node's change touched. A symbol is one node however often it is touched: the edge
+     * from the work says when and at which commit, so "what else changed this" is one hop.
+     */
+    private fun symbolsTouched(e: Stored, work: String, out: MutableList<Write>) {
+        val ev = e.payload
+        val language = ev.text("language")
+        val repo = ev["repo"]?.text("id")
+        if (repo != null) node(Labels.REPO, repo, mapOf("name" to repo.removePrefix("github/")), out)
+        val commit = ev["commit"]?.text("id")
+        if (commit != null) {
+            node(Labels.COMMIT, commit, mapOf("sha" to ev["commit"]?.text("version")), out)
+            if (repo != null) edge(Labels.COMMIT, commit, "part_of", Labels.REPO, repo, e, out)
+        }
+        val sha = ev["commit"]?.text("version")
+        ev["symbols"]?.forEach { s ->
+            val key = s["ref"]?.text("id") ?: return@forEach
+            val lines = s["lines"]?.takeIf { it.isArray && it.size() == 2 }
+            node(
+                Labels.CODE_SYMBOL, key,
+                mapOf(
+                    "name" to s.text("name"), "kind" to s.text("kind"), "language" to language, "path" to s.text("path"),
+                    "startLine" to lines?.get(0)?.asLong(), "endLine" to lines?.get(1)?.asLong(), "seenAt" to e.at.toString(),
+                ),
+                out,
+            )
+            edge(Labels.WORK, work, "touched", Labels.CODE_SYMBOL, key, e, out, mapOf("commit" to sha, "lastAt" to e.at.toString()))
+            if (commit != null) edge(Labels.COMMIT, commit, "touches", Labels.CODE_SYMBOL, key, e, out)
+            if (repo != null) edge(Labels.CODE_SYMBOL, key, "part_of", Labels.REPO, repo, e, out)
+            s["within"]?.text("id")?.let { owner ->
+                node(Labels.CODE_SYMBOL, owner, mapOf("language" to language), out)
+                edge(Labels.CODE_SYMBOL, key, "within", Labels.CODE_SYMBOL, owner, e, out)
+            }
+        }
+    }
 
     private fun fact(e: Stored, out: MutableList<Write>) {
         val ev = e.payload

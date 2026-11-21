@@ -96,7 +96,9 @@ Two layers are written.
 - **The things.** `Engagement`, `Work`, `Run` (one dispatch of a step), `Evidence` (a check
   result, a verdict, an artifact a run left), `Decision`, `Ruling`, `Rule`, `Source`,
   `Actor`, `PullRequest`, `Commit`, `Repo`, and `Spec` (a design document, keyed
-  `<model>/<name>`; it keeps the content hash of each version it has been seen at).
+  `<model>/<name>`; it keeps the content hash of each version it has been seen at), and
+  `CodeSymbol` (a class, object, function or property, keyed by repository, package and
+  name; one node however often it is touched).
 
 | Edge | From, to | Written from |
 |---|---|---|
@@ -110,6 +112,10 @@ Two layers are written.
 | `implements` | Work to Spec, with the version of the document the work was planned against | `graph-derived` |
 | `part_of` | Spec to the Spec it belongs to (a slice's document to its model) | `graph-derived` |
 | `cites` | Decision to Spec, with the lines cited, when a citation `path:line` names a known document's path | `decided` |
+| `touched` | Work to CodeSymbol, with the commit | `symbols-touched` |
+| `touches` | Commit to CodeSymbol | `symbols-touched` |
+| `within` | CodeSymbol to the CodeSymbol it is written inside | `symbols-touched` |
+| `part_of` | CodeSymbol to Repo | `symbols-touched` |
 | `evidences` | Evidence to Work | `check`, `judged`, `exited` |
 | `rules_on`, `by` | Ruling to Decision; Ruling or Rule to Actor | `ruled`, `rule-ratified`, `rule-retired` |
 | `concerns`, `cites`, `supersedes`, `applies` | Decision to what it names | `decided` |

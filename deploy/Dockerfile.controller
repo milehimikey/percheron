@@ -22,6 +22,7 @@ WORKDIR /opt/percheron
 COPY --from=build /src/package.json ./
 COPY --from=build /src/node_modules ./node_modules
 COPY --from=build /src/dist ./dist
+COPY vendor ./vendor
 COPY roles ./roles
 COPY rubrics ./rubrics
 COPY examples ./examples

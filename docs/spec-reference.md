@@ -22,6 +22,7 @@ Relative paths resolve against the directory the spec file is in.
 | `policy` | no | See below |
 | `scheduling` | no | See below |
 | `decisions` | no | See below |
+| `symbols` | no | See below |
 | `upstream` | no | See below |
 | `ledger` | no | See below |
 | `roles` | yes | See below |
@@ -132,6 +133,26 @@ finished nodes should stay finished.
 
 Keep the list short and stable. Rates and precedent are counted per class, so a class that
 changes meaning makes its history useless.
+
+## symbols
+
+Records the code each finished node touched, by name. Off when absent.
+
+```yaml
+symbols:
+  languages: [kotlin]
+```
+
+| Key | Required | Rule |
+|---|---|---|
+| `languages` | yes | A non-empty list. `kotlin` is the only language so far. |
+| `max` | no | A whole number above zero: the most symbols recorded for one node. Default 300. The rest are counted in the event, not listed. |
+
+When a node is done, the controller compares its branch with where it left its base, reads
+each changed file of a listed language as it stands on the branch, and writes one
+`symbols-touched` event naming the declarations whose own lines changed: classes, objects,
+functions and properties. A changed function body is the function's change, not also its
+class's. See [operations](operations.md#the-code-a-node-touched).
 
 ## ledger
 

@@ -115,6 +115,16 @@ object GraphQuestions {
                 """,
             ),
             Question(
+                "symbols", "The code this engagement's work touched, by name, and what else touched the same code: other work items, in any engagement.", emptyList(),
+                """
+                MATCH (w:Work {engagement: ${'$'}engagement})-[t:touched]->(s:CodeSymbol)
+                OPTIONAL MATCH (other:Work)-[:touched]->(s) WHERE other <> w
+                RETURN w.node AS node, s.kind AS kind, s.name AS name, s.path AS path, substring(coalesce(t.commit, ''), 0, 12) AS commit,
+                       s.startLine AS line, collect(DISTINCT other.key) AS alsoTouchedBy, s.key AS symbol
+                ORDER BY node, path, line
+                """,
+            ),
+            Question(
                 "standing-rules", "Standing rules a person ratified in other engagements and has not retired: what a new run is handed as precedent.", emptyList(),
                 """
                 MATCH (r:Rule)

@@ -218,6 +218,7 @@ name, and `percheron graph <spec> <question>` asks one about this engagement:
 | `decisions` | decisions by class: made, confirmed, overruled, waiting |
 | `rulings --class <class>` | what a person ruled on that class of question, in every engagement |
 | `specs` | the design documents the work carries out: the version planned against, how the work ended, decisions that cite the document |
+| `symbols` | the code this engagement's work touched, by name, and the other work items (in any engagement) that touched the same code |
 | `standing-rules` | standing rules in force in other engagements: what a new run here is handed as precedent |
 
 `--json` gives the rows with `position` and `head`: the last event the graph had read and
@@ -225,6 +226,30 @@ the last one the store held. The graph is built from the ledger and can be behin
 command says so when it is. Nothing the controller decides depends on the graph, so a
 graph that is down or behind never stops a run. The command needs `PERCHERON_LEDGER_TOKEN`
 if the service has one, and no adapter credentials.
+
+## The code a node touched
+
+With `symbols` in the spec, a finished node gets one more line in the log and one more
+event in the ledger:
+
+```
+[percheron 18:40:02] my-account: 14 kotlin symbol(s) touched in 3 file(s)
+```
+
+Each symbol has an id that is the same on every run: the repository, the package, the
+enclosing classes and the name, for example
+`github/acme/shed/com/shed/account/Account#close().`. A function carries its parameter
+types as written (`on(ToolAdded).`), so event handlers that share a name are separate
+symbols. In the graph a symbol is one `CodeSymbol` however often it is touched, so
+`percheron graph <spec> symbols` can say which other work changed the same function, and
+a pull request leads to the code it changed.
+
+What this is not: it reads the text of the changed files, not the compiled program. It
+needs no build and works on a branch that does not compile. It does not know who calls a
+function, and a function whose parameter types change is a new symbol. A file the parser
+could not fully read is named under `partial` in the event; what was read from it is still
+recorded. Deleted declarations are not recorded. Nothing routes on any of this: if the
+symbols cannot be read, the log says why and the node is done all the same.
 
 ## What a node's end states mean
 

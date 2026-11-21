@@ -1286,3 +1286,68 @@ test("retry: a node put back at a step takes a place under maxConcurrent, and wa
   assert.equal(adapter.most, 2);
   assert.deepEqual((await c.summary()).done.sort(), ["a", "b", "c"]);
 });
+
+/** A workspace with one Kotlin file changed on its branch. */
+class KotlinAdapter extends ScriptedAdapter {
+  head = "f".repeat(40);
+  source = "package shed\n\nclass Door {\n    fun open() {\n        println(1)\n    }\n\n    fun close() {}\n}\n";
+  asked: string[][] = [];
+  override async exec(_ws: WorkspaceRef, command: string[]) {
+    this.asked.push(command);
+    const line = command.join(" ");
+    const out = line === "git rev-parse HEAD" ? `${this.head}\n`
+      : line.startsWith("git diff --unified=0") ? "--- a/src/Door.kt\n+++ b/src/Door.kt\n@@ -5 +5 @@\n"
+      : line === "git show HEAD:src/Door.kt" ? this.source
+      : "";
+    return { exitCode: 0, stdout: out, stderr: "", durationMs: 0 };
+  }
+}
+
+test("symbols: a finished node's touched declarations are recorded, under the commit and repository the adapter named", async () => {
+  const s = spec(undefined);
+  s.pipeline.guards = { maxRounds: 5, maxHops: 20, noProgress: "off" };
+  s.symbols = { languages: ["kotlin"] };
+  const adapter = new KotlinAdapter([{ ...done(0.1), commit: { kind: "commit", id: `github/o/r/commit/${"f".repeat(40)}`, version: "f".repeat(40) } }]);
+  const { ledger, summary } = await run(s, adapter);
+  assert.deepEqual(summary.done, ["n1"]);
+  const event = ledger.events.map((e) => e.event).find((e) => e.kind === "symbols-touched");
+  assert.ok(event && event.kind === "symbols-touched");
+  assert.deepEqual(event, {
+    kind: "symbols-touched", nodeKey: "n1", language: "kotlin", base: "main",
+    commit: { kind: "commit", id: `github/o/r/commit/${"f".repeat(40)}`, version: "f".repeat(40) },
+    repo: { kind: "repo", id: "github/o/r" },
+    files: 1,
+    symbols: [{ ref: { kind: "symbol", id: "github/o/r/shed/Door#open()." }, name: "open", kind: "function", path: "src/Door.kt", lines: [4, 6], within: { kind: "symbol", id: "github/o/r/shed/Door#" } }],
+  });
+  assert.ok(adapter.asked.some((c) => c.join(" ") === "git diff --unified=0 --merge-base main -- *.kt"));
+});
+
+test("symbols: nothing is asked or recorded without the setting; over the limit the rest are counted; a failure does not stop the node", async () => {
+  const plain = new KotlinAdapter([done(0.1)]);
+  const off = spec(undefined);
+  off.pipeline.guards = { maxRounds: 5, maxHops: 20, noProgress: "off" };
+  const r1 = await run(off, plain);
+  assert.equal(r1.ledger.events.some((e) => e.event.kind === "symbols-touched"), false);
+  assert.equal(plain.asked.length, 0);
+
+  const capped = spec(undefined);
+  capped.pipeline.guards = off.pipeline.guards;
+  capped.symbols = { languages: ["kotlin"], max: 1 };
+  const wide = new KotlinAdapter([done(0.1)]);
+  const exec = wide.exec.bind(wide);
+  wide.exec = async (ws, command) => command[1] === "diff" ? { exitCode: 0, stdout: "+++ b/src/Door.kt\n@@ -0,0 +1,9 @@\n", stderr: "", durationMs: 0 } : exec(ws, command);
+  const r2 = await run(capped, wide);
+  const event = r2.ledger.events.map((e) => e.event).find((e) => e.kind === "symbols-touched");
+  assert.ok(event && event.kind === "symbols-touched");
+  assert.equal(event.symbols.length, 1);
+  assert.equal(event.omitted, 2);
+  assert.equal(event.commit, undefined, "no commit was named by the adapter");
+  assert.equal(event.symbols[0]!.ref.id, "shed/Door#");
+
+  const broken = new KotlinAdapter([done(0.1)]);
+  broken.exec = async () => { throw new Error("the sandbox is gone"); };
+  const on = spec(undefined);
+  on.pipeline.guards = off.pipeline.guards;
+  on.symbols = { languages: ["kotlin"] };
+  assert.deepEqual((await run(on, broken)).summary.done, ["n1"]);
+});

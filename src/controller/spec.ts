@@ -208,6 +208,12 @@ export interface EngagementSpec {
     fromGraph?: "standing" | "off";
   };
   /**
+   * Record the code each finished node touched, by name, for the languages
+   * listed (`kotlin`). Off when absent. `max` bounds the symbols recorded for
+   * one node (default 300); the rest are counted, not listed.
+   */
+  symbols?: { languages: string[]; max?: number };
+  /**
    * Earlier engagements this one builds on, in the order given. `spec` is the
    * absolute path of the earlier engagement's spec file. See `UpstreamSource`
    * for `decisions` and `wait`.

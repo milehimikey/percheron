@@ -186,7 +186,26 @@ export type LedgerEvent =
    */
   | { kind: "base-updated"; nodeKey: string; base: string; from: string; to: string; merged: boolean; conflicts?: string[] }
   /** The adapter opened the pull request a gate waits on. */
-  | { kind: "pr-opened"; nodeKey: string; stepId: string; url: string; pullRequest?: Ref };
+  | { kind: "pr-opened"; nodeKey: string; stepId: string; url: string; pullRequest?: Ref }
+  /**
+   * The code a finished node's change touched, by name: the declarations whose
+   * own lines differ between the node's branch and where it left its base.
+   * Read from syntax (see `src/symbols.ts`), so it is `observed`, and it says
+   * what was changed, not who uses it. `partial` names files the parser could
+   * not fully read; `omitted` counts symbols left out over the spec's limit.
+   */
+  | {
+      kind: "symbols-touched";
+      nodeKey: string;
+      language: string;
+      base: string;
+      commit?: Ref;
+      repo?: Ref;
+      files: number;
+      symbols: Array<{ ref: Ref; name: string; kind: string; path: string; lines: [number, number]; within?: Ref }>;
+      partial?: string[];
+      omitted?: number;
+    };
 
 export interface LedgerEventRecord {
   at: string; // ISO timestamp

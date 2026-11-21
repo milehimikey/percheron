@@ -330,6 +330,28 @@ class GraphProjectionTest {
     }
 
     @Test
+    fun `the code a node touched is in the graph by name, one node per symbol, and a pull request leads to it`() {
+        fun touched(node: String, sha: String) =
+            ev("""{"kind":"symbols-touched","nodeKey":"$node","language":"kotlin","base":"main","commit":{"kind":"commit","id":"github/acme/shed/commit/$sha","version":"$sha"},"repo":{"kind":"repo","id":"github/acme/shed"},"files":1,"symbols":[{"ref":{"kind":"symbol","id":"github/acme/shed/shed/Door#open()."},"name":"open","kind":"function","path":"src/Door.kt","lines":[4,6],"within":{"kind":"symbol","id":"github/acme/shed/shed/Door#"}}]}""")
+        project(story + listOf(touched("my-account", "abc")))
+        val symbol = one("MATCH (:PullRequest {state: 'merged'})<-[:produced]-(w:Work)-[t:touched]->(s:CodeSymbol)-[:within]->(o:CodeSymbol) RETURN s.name AS name, s.kind AS kind, s.path AS path, s.startLine AS line, t.commit AS commit, t.basis AS basis, o.key AS owner") { it.asMap() }
+        assertEquals(mapOf("name" to "open", "kind" to "function", "path" to "src/Door.kt", "line" to 4L, "commit" to "abc", "basis" to "observed", "owner" to "github/acme/shed/shed/Door#"), symbol)
+        // The commit is the one the forge named as the pull request's head, and the symbol belongs to the repository.
+        assertEquals(1, count("MATCH (:PullRequest)<-[:part_of]-(:Commit {sha: 'abc'})-[:touches]->(:CodeSymbol)-[:part_of]->(:Repo {key: 'github/acme/shed'}) RETURN count(*)"))
+
+        // Other work, in another engagement, touches the same function: still one symbol.
+        val other = touched("neighbors", "999")
+        val stored = Stored(900, other.first, Instant.parse("2026-01-02T00:00:00Z"), "later", json.readTree(other.second))
+        store.apply(translator.translate(stored), 900, 1, 0)
+        assertEquals(2, count("MATCH (s:CodeSymbol) RETURN count(s)"), "the function and its class")
+        val asked = ask("symbols").single()
+        assertEquals("my-account", asked["node"])
+        assertEquals("open", asked["name"])
+        assertEquals(listOf("later/neighbors"), asked["alsoTouchedBy"])
+        assertEquals("1 kotlin symbol(s) in 1 file(s)", one("MATCH (e:Event {kind: 'symbols-touched', position: 900}) RETURN e.summary") { it[0].asString() })
+    }
+
+    @Test
     fun `an event the graph already holds is not applied again, whoever delivers it`() {
         project()
         val before = store.fingerprint()
