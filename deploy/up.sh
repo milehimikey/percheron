@@ -8,6 +8,12 @@
 #   PERCHERON_DATA   where Axon Server keeps its files      (default /srv/percheron)
 #   PERCHERON_ETC    where the generated secrets are kept   (default /etc/percheron)
 #   PERCHERON_BIND   the address the ledger service is published on (default 127.0.0.1)
+#   PERCHERON_GRAPH_LEGACY_ENGAGEMENTS   engagements written before events carried their
+#                    engagement in metadata, comma separated, so the graph can place them
+#
+# The graph projection is switched on when a Neo4j container named percheron-neo4j is
+# running on this machine and its credentials are in $PERCHERON_ETC/neo4j.env
+# (NEO4J_AUTH=neo4j/<password>). Without those the ledger runs as before, with no graph.
 set -eu
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,11 +58,39 @@ if [ "$(docker inspect -f '{{.State.Running}}' percheron-axon 2>/dev/null || tru
   say "started Axon Server"
 fi
 
+# --- the graph: optional. The ledger service projects every event into Neo4j. ---
+# Neo4j is started by its own unit, on Docker's default network. The ledger
+# service reaches it by name, so it is joined to the percheron network here and,
+# through a drop-in on its unit, again each time it starts.
+GRAPH_ENV=""
+if [ -f "$ETC/neo4j.env" ] && [ "$(docker inspect -f '{{.State.Running}}' percheron-neo4j 2>/dev/null || true)" = "true" ]; then
+  docker network connect percheron percheron-neo4j 2>/dev/null || true
+  if [ -f /etc/systemd/system/percheron-neo4j.service ]; then
+    mkdir -p /etc/systemd/system/percheron-neo4j.service.d
+    cat > /etc/systemd/system/percheron-neo4j.service.d/percheron-network.conf <<'UNIT'
+[Service]
+ExecStartPost=/bin/sh -c 'i=0; until docker network connect percheron percheron-neo4j 2>/dev/null; do i=$((i+1)); [ $i -lt 60 ] || exit 0; sleep 1; done'
+UNIT
+    systemctl daemon-reload
+  fi
+  # The password is read into this shell and handed on by name, so it is in no argument list.
+  PERCHERON_GRAPH_PASSWORD=$(sed -n 's/^NEO4J_AUTH=[^/]*\///p' "$ETC/neo4j.env")
+  PERCHERON_GRAPH_USER=$(sed -n 's/^NEO4J_AUTH=\([^/]*\)\/.*/\1/p' "$ETC/neo4j.env")
+  export PERCHERON_GRAPH_PASSWORD PERCHERON_GRAPH_USER
+  export PERCHERON_GRAPH_URI=bolt://percheron-neo4j:7687
+  export PERCHERON_GRAPH_LEGACY_ENGAGEMENTS="${PERCHERON_GRAPH_LEGACY_ENGAGEMENTS:-}"
+  GRAPH_ENV="-e PERCHERON_GRAPH_URI -e PERCHERON_GRAPH_USER -e PERCHERON_GRAPH_PASSWORD -e PERCHERON_GRAPH_LEGACY_ENGAGEMENTS"
+  say "graph projection on: bolt://percheron-neo4j:7687"
+else
+  say "graph projection off: no running percheron-neo4j with $ETC/neo4j.env"
+fi
+
 # --- the ledger service: always replaced, so a new build takes effect ---
 docker rm -f percheron-ledger >/dev/null 2>&1 || true
+# shellcheck disable=SC2086
 docker run -d --name percheron-ledger --network percheron \
   --restart unless-stopped --memory 768m \
-  --env-file "$ENV_FILE" \
+  --env-file "$ENV_FILE" $GRAPH_ENV \
   -e AXON_AXONSERVER_SERVERS=percheron-axon:8124 \
   -p "$BIND:8090:8090" \
   percheron-ledger:local >/dev/null

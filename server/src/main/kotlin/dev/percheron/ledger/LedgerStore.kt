@@ -97,7 +97,8 @@ class LedgerStore(
     }
 
     private fun write(engagement: String, name: String, payload: JsonNode, tags: Set<Tag>, condition: Condition?): WriteOutcome {
-        val message: EventMessage = GenericEventMessage(MessageType(name), json.writeValueAsBytes(payload))
+        // The engagement rides in metadata as well as in a tag: a tag selects events, and only metadata comes back on a read.
+        val message: EventMessage = GenericEventMessage(MessageType(name), json.writeValueAsBytes(payload), mapOf("engagement" to engagement))
         val appendCondition =
             if (condition == null) {
                 AppendCondition.none()

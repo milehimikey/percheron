@@ -43,7 +43,7 @@ tar -xzf /tmp/percheron.tar.gz -C /opt/percheron.new && rm -f /tmp/percheron.tar
 rm -rf /opt/percheron && mv /opt/percheron.new /opt/percheron
 echo "$SHA" > /opt/percheron/DEPLOYED
 cd /opt/percheron
-PERCHERON_BIND=${PERCHERON_BIND:-0.0.0.0} sh deploy/up.sh
+PERCHERON_BIND=${PERCHERON_BIND:-0.0.0.0} PERCHERON_GRAPH_LEGACY_ENGAGEMENTS='${PERCHERON_GRAPH_LEGACY_ENGAGEMENTS:-}' sh deploy/up.sh
 docker ps --format '{{.Names}} {{.Status}}'
 free -m | sed -n 2p
 REMOTE

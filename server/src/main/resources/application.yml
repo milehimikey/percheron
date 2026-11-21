@@ -5,3 +5,11 @@ axon:
   axonserver:
     servers: localhost:8124
     context: default
+
+# The graph projection. Off while `uri` is empty.
+percheron:
+  graph:
+    uri: ${PERCHERON_GRAPH_URI:}
+    user: ${PERCHERON_GRAPH_USER:neo4j}
+    password: ${PERCHERON_GRAPH_PASSWORD:}
+    legacy-engagements: ${PERCHERON_GRAPH_LEGACY_ENGAGEMENTS:}

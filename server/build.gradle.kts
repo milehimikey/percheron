@@ -29,6 +29,8 @@ repositories {
 }
 
 extra["jackson-bom.version"] = "2.22.0"
+// Docker 29 refuses the API version older Testcontainers releases ask for.
+extra["testcontainers.version"] = "1.21.4"
 
 dependencyManagement {
     imports {
@@ -40,6 +42,7 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.axonframework.extensions.spring:axon-spring-boot-starter")
     implementation("io.axoniq.framework:axon-server-connector:5.2.0")
+    implementation("org.neo4j.driver:neo4j-java-driver")
     implementation("org.jetbrains.kotlin:kotlin-reflect")
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
     implementation("tools.jackson.module:jackson-module-kotlin:3.2.0")
@@ -47,6 +50,8 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter")
+    testImplementation("org.testcontainers:neo4j")
+    testImplementation("org.testcontainers:junit-jupiter")
 }
 
 tasks.test {

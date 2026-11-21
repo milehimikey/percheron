@@ -15,7 +15,20 @@ services:
       - data:/axonserver/data
       - events:/axonserver/events
       - log:/axonserver/log         # the replication log; without it a restart finds data it cannot account for
+  # The graph the ledger service projects into, when `percheron.graph.uri` is set.
+  # Community edition; no password here because it listens on this machine only.
+  neo4j:
+    image: neo4j:5-community
+    ports:
+      - "127.0.0.1:7474:7474"   # browser
+      - "127.0.0.1:7687:7687"   # Bolt, what the ledger service connects to
+    environment:
+      NEO4J_AUTH: none
+      NEO4J_server_memory_heap_max__size: 512m
+    volumes:
+      - graph:/data
 volumes:
   data: { driver: local }
   events: { driver: local }
   log: { driver: local }
+  graph: { driver: local }

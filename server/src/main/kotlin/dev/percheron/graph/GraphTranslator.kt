@@ -1,0 +1,558 @@
+package dev.percheron.graph
+
+import com.fasterxml.jackson.databind.JsonNode
+import dev.percheron.ledger.EVENT_PREFIX
+import dev.percheron.ledger.FACT
+import dev.percheron.ledger.NODE_STATE
+import java.security.MessageDigest
+import java.time.Instant
+
+/** One stored event, as the projector read it from the event store. */
+data class Stored(
+    val position: Long,
+    val name: String,
+    val at: Instant,
+    /** The engagement the event belongs to. Null for a fact, which belongs to none. */
+    val engagement: String?,
+    val payload: JsonNode,
+)
+
+/** One statement for the graph store. Labels and edge types come from the closed sets below, never from an event. */
+data class Write(val cypher: String, val params: Map<String, Any?>)
+
+/**
+ * Node labels. The first sixteen are the vocabulary in the design notes; the
+ * last three are what observing the pipeline itself needs: the engagement, the
+ * event timeline, and where the projection stands.
+ */
+object Labels {
+    const val ENGAGEMENT = "Engagement"
+    const val WORK = "Work"
+    const val RUN = "Run"
+    const val EVIDENCE = "Evidence"
+    const val DECISION = "Decision"
+    const val RULING = "Ruling"
+    const val RULE = "Rule"
+    const val SPEC = "Spec"
+    const val SOURCE = "Source"
+    const val ACTOR = "Actor"
+    const val REPO = "Repo"
+    const val COMMIT = "Commit"
+    const val PULL_REQUEST = "PullRequest"
+    const val CODE_SYMBOL = "CodeSymbol"
+    const val SERVICE = "Service"
+    const val DEPLOY = "Deploy"
+    const val SIGNAL = "Signal"
+    const val STEP = "Step"
+    const val EVENT = "Event"
+
+    val all =
+        listOf(
+            ENGAGEMENT, WORK, RUN, EVIDENCE, DECISION, RULING, RULE, SPEC, SOURCE, ACTOR,
+            REPO, COMMIT, PULL_REQUEST, CODE_SYMBOL, SERVICE, DEPLOY, SIGNAL, STEP, EVENT,
+        )
+
+    /** A `Ref.kind` from percheron's contracts to its label. An unknown kind is not written. */
+    fun of(refKind: String): String? =
+        when (refKind) {
+            "engagement" -> ENGAGEMENT
+            "node" -> WORK
+            "step" -> STEP
+            "run" -> RUN
+            "decision" -> DECISION
+            "ruling" -> RULING
+            "rule" -> RULE
+            "spec" -> SPEC
+            "source" -> SOURCE
+            "actor" -> ACTOR
+            "repo" -> REPO
+            "commit" -> COMMIT
+            "pullRequest" -> PULL_REQUEST
+            "symbol" -> CODE_SYMBOL
+            "service" -> SERVICE
+            "deploy" -> DEPLOY
+            "signal" -> SIGNAL
+            else -> null
+        }
+}
+
+/**
+ * Ledger events to graph writes. Pure: the same event always gives the same
+ * statements, which is what makes a rebuild from an empty store come out the
+ * same. Every node is keyed by an id taken from the event, never by one the
+ * database made up, and every edge says how it is known (`basis`), when
+ * (`at`) and from which event (`position`).
+ *
+ * Two layers are written. The timeline: one `Event` node per ledger event,
+ * chained per work item with `next`, so what happened can be read in order.
+ * The entities: work, runs, evidence, decisions, rulings, pull requests, with
+ * the edges between them. A controller's claim heartbeat is most of the log
+ * and says nothing new, so it only updates the work item.
+ */
+class GraphTranslator {
+    fun translate(e: Stored): List<Write> {
+        val out = mutableListOf<Write>()
+        when {
+            e.name == FACT -> fact(e, out)
+            e.engagement == null -> return emptyList()
+            e.name == NODE_STATE -> nodeState(e, e.engagement, out)
+            e.name.startsWith(EVENT_PREFIX) -> event(e, e.engagement, out)
+        }
+        return out
+    }
+
+    // ---- node state: the latest pipeline state of one work item ----
+
+    private fun nodeState(e: Stored, engagement: String, out: MutableList<Write>) {
+        val s = e.payload
+        val node = s.text("nodeKey") ?: return
+        val work = "$engagement/$node"
+        work(engagement, node, out)
+        val refs = s["refs"]
+        val props =
+            mapOf(
+                "step" to s.text("stepId"),
+                "round" to s.long("round"),
+                "generation" to (s.long("generation") ?: 0L),
+                "hops" to s.long("hops"),
+                "lifetimeHops" to s.long("lifetimeHops"),
+                "spendUsd" to s["spend"]?.get("usd")?.takeIf { it.isNumber }?.asDouble(),
+                "wallClockMs" to s["spend"]?.long("wallClockMs"),
+                "terminal" to s.text("terminal"),
+                "escalatedAt" to s.text("escalatedAt"),
+                "parkedAt" to s["parked"]?.text("gateStepId"),
+                "parkedSince" to s["parked"]?.text("since"),
+                "branch" to refs?.text("branch"),
+                "base" to refs?.text("base"),
+                "startedAt" to refs?.text("startedAt"),
+                "stateAt" to e.at.toString(),
+                "statePosition" to e.position,
+            )
+        // A state replaces the one before it, so absent fields are cleared, not kept.
+        out += Write("MATCH (w:Work {key: \$key}) SET w += \$props", mapOf("key" to work, "props" to props))
+        refs?.text("pr")?.let { url ->
+            pullRequestKey(url)?.let { pr ->
+                node(Labels.PULL_REQUEST, pr, mapOf("url" to url), out)
+                edge(Labels.WORK, work, "produced", Labels.PULL_REQUEST, pr, e, out)
+            }
+        }
+    }
+
+    // ---- ledger events ----
+
+    private fun event(e: Stored, engagement: String, out: MutableList<Write>) {
+        val ev = e.payload
+        val kind = ev.text("kind") ?: return
+        // A ruling names its node through the decision id, `<engagement>/<node>/<key>`.
+        val node = ev.text("nodeKey") ?: ev["ruling"]?.get("decision")?.text("id")?.split("/")?.takeIf { it.size >= 3 }?.get(1)
+        val work = node?.let { "$engagement/$it" }
+        if (node != null) work(engagement, node, out) else engagement(engagement, out)
+
+        if (kind == "claimed") {
+            val by = ev.text("by") ?: return
+            val actor = "controller/$by"
+            node(Labels.ACTOR, actor, mapOf("type" to "controller"), out)
+            out +=
+                Write(
+                    "MATCH (w:Work {key: \$work}) MATCH (a:Actor {key: \$actor}) " +
+                        "SET w.claimedBy = \$actor, w.claimedUntil = \$until " +
+                        "MERGE (a)-[r:claimed]->(w) ON CREATE SET r.since = \$at, r.basis = 'observed' SET r.until = \$until, r.position = \$position",
+                    mapOf("work" to work, "actor" to actor, "until" to ev.text("until"), "at" to e.at.toString(), "position" to e.position),
+                )
+            return
+        }
+
+        val step = ev.text("stepId")
+        timeline(e, engagement, work, kind, step, out)
+
+        when (kind) {
+            "dispatched" -> dispatched(e, engagement, work ?: return, step ?: return, out)
+            "exited" -> exited(e, engagement, work ?: return, step ?: return, out)
+            "check" -> {
+                val detail = ev.text("detail") ?: ""
+                evidence(
+                    e, work ?: return, "check",
+                    mapOf("step" to step, "pass" to ev["pass"]?.asBoolean(), "detail" to detail, "fingerprint" to fingerprint(detail)), out,
+                )
+            }
+            "judged" -> {
+                val verdict = ev["verdict"]?.takeIf { it.isObject }
+                val scores = verdict?.get("criteria")?.mapNotNull { c -> c["score"]?.takeIf { it.isNumber }?.asDouble() } ?: emptyList()
+                evidence(
+                    e, work ?: return, "verdict",
+                    mapOf(
+                        "step" to step,
+                        "rubrics" to ev["rubrics"]?.map { it.asText() },
+                        "detail" to ev.text("detail"),
+                        "summary" to verdict?.text("summary"),
+                        "minScore" to scores.minOrNull(),
+                        "criteria" to verdict?.get("criteria")?.toString(),
+                    ),
+                    out,
+                )
+            }
+            "gate-cleared" -> ev["evidence"]?.forEach { a ->
+                val pr = a.text("ref")?.let(::pullRequestKey)
+                if (pr != null && work != null) {
+                    node(Labels.PULL_REQUEST, pr, mapOf("url" to a.text("ref")), out)
+                    edge(Labels.WORK, work, "produced", Labels.PULL_REQUEST, pr, e, out)
+                }
+            }
+            "decided" -> decided(e, engagement, node ?: return, step, out)
+            "ruled" -> ruled(e, out)
+            "rule-proposed" -> ruleProposed(e, out)
+            "rule-ratified" -> ruleChanged(e, mapOf("authority" to "standing", "ratifiedAt" to e.at.toString()), out)
+            "rule-retired" -> ruleChanged(e, mapOf("validTo" to e.at.toString(), "retiredReason" to ev.text("reason")), out)
+            "brief-pinned" -> ev["sources"]?.forEach { pin ->
+                val src = source(pin, out) ?: return@forEach
+                out += Write(LATEST_RUN + "MATCH (s:Source {key: \$src}) MERGE (r)-[u:used]->(s) SET u.basis = 'observed', u.at = \$at, u.position = \$position",
+                    mapOf("work" to work, "step" to step, "src" to src, "at" to e.at.toString(), "position" to e.position))
+            }
+            "inputs-changed" -> ev["decisions"]?.forEach { d ->
+                val key = d.text("id") ?: return@forEach
+                node(Labels.DECISION, key, emptyMap(), out)
+                edge(Labels.EVENT, e.position.toString(), "names", Labels.DECISION, key, e, out)
+            }
+        }
+    }
+
+    /** The event itself, on the timeline of the work item it is about (or of the engagement). */
+    private fun timeline(e: Stored, engagement: String, work: String?, kind: String, step: String?, out: MutableList<Write>) {
+        val ev = e.payload
+        val props =
+            mutableMapOf<String, Any?>(
+                "kind" to kind,
+                "at" to e.at.toString(),
+                "position" to e.position,
+                "engagement" to engagement,
+                "step" to step,
+                "summary" to (ev.text("summary") ?: ev.text("detail")),
+            )
+        when (kind) {
+            "exited" -> props["exit"] = ev.text("exit")
+            "check" -> props["pass"] = ev["pass"]?.asBoolean()
+            "dispatched" -> props["task"] = ev["task"]?.text("id")
+            "guard-exceeded" -> ev["exceeded"]?.let { g ->
+                props["guard"] = g.text("guard"); props["limit"] = g.long("limit"); props["actual"] = g.long("actual"); props["summary"] = g.text("detail")
+            }
+            "ruled" -> props["summary"] = ev["ruling"]?.text("reason")
+            "rule-retired" -> props["summary"] = ev.text("reason")
+        }
+        val key = e.position.toString()
+        node(Labels.EVENT, key, props, out)
+        // The owner of the timeline keeps the key of its last event, so the chain is one lookup, not a scan.
+        val (ownerLabel, ownerKey) = if (work != null) Labels.WORK to work else Labels.ENGAGEMENT to engagement
+        out +=
+            Write(
+                "MATCH (o:$ownerLabel {key: \$owner}) MATCH (e:Event {key: \$key}) " +
+                    "MERGE (e)-[a:about]->(o) SET a.basis = 'observed' " +
+                    "WITH o, e OPTIONAL MATCH (p:Event {key: o.lastEvent}) WHERE p.key <> e.key " +
+                    "FOREACH (_ IN CASE WHEN p IS NULL THEN [] ELSE [1] END | MERGE (p)-[:next]->(e)) " +
+                    "SET o.lastEvent = e.key",
+                mapOf("owner" to ownerKey, "key" to key),
+            )
+    }
+
+    private fun dispatched(e: Stored, engagement: String, work: String, step: String, out: MutableList<Write>) {
+        val task = e.payload["task"] ?: return
+        val taskId = task.text("id") ?: return
+        val run = "$engagement/$taskId"
+        // Round and generation are not on the event yet; they are read from the work item's last state.
+        out +=
+            Write(
+                "MATCH (w:Work {key: \$work}) MERGE (r:Run {key: \$run}) " +
+                    "SET r.work = \$work, r.step = \$step, r.adapter = \$adapter, r.task = \$task, r.startedAt = \$at, r.position = \$position, " +
+                    "r.round = coalesce(w.round, 0), r.generation = coalesce(w.generation, 0), " +
+                    "r.ref = \$work + '/' + \$step + '/' + CASE WHEN coalesce(w.generation, 0) > 0 THEN 'g' + toString(w.generation) ELSE '' END + 'r' + toString(coalesce(w.round, 0)) " +
+                    "MERGE (r)-[a:attempt_of]->(w) SET a.basis = 'observed', a.at = \$at, a.position = \$position",
+                mapOf("work" to work, "run" to run, "step" to step, "adapter" to task.text("adapterId"), "task" to taskId, "at" to e.at.toString(), "position" to e.position),
+            )
+        edge(Labels.EVENT, e.position.toString(), "started", Labels.RUN, run, e, out)
+        val inputs = e.payload["inputs"] ?: return
+        inputs["decisions"]?.forEach { d -> used(run, Labels.DECISION, d, e, out) }
+        inputs["precedents"]?.forEach { d -> used(run, Labels.RULE, d, e, out) }
+        inputs["sources"]?.forEach { s -> s["ref"]?.let { used(run, Labels.SOURCE, it, e, out) } }
+    }
+
+    private fun used(run: String, label: String, ref: JsonNode, e: Stored, out: MutableList<Write>) {
+        val key = ref.text("id") ?: return
+        node(label, key, emptyMap(), out)
+        edge(Labels.RUN, run, "used", label, key, e, out, mapOf("version" to ref.text("version")))
+    }
+
+    private fun exited(e: Stored, engagement: String, work: String, step: String, out: MutableList<Write>) {
+        val ev = e.payload
+        // A provider transition (`business:<state>`) is recorded as an exit with no task behind it.
+        if (step.startsWith("business:")) {
+            out += Write("MATCH (w:Work {key: \$work}) SET w.businessState = \$state", mapOf("work" to work, "state" to step.removePrefix("business:")))
+            return
+        }
+        // The exit does not name its task: it closes the newest run of this step that is still open.
+        out +=
+            Write(
+                OPEN_RUN + "SET r.exit = \$exit, r.endedAt = \$at, r.durationMs = duration.inSeconds(datetime(r.startedAt), datetime(\$at)).seconds * 1000 " +
+                    "WITH r MATCH (e:Event {key: \$event}) MERGE (e)-[:ended]->(r)",
+                mapOf("work" to work, "step" to step, "exit" to ev.text("exit"), "at" to e.at.toString(), "event" to e.position.toString()),
+            )
+        ev["artifacts"]?.forEachIndexed { i, a ->
+            val key = "${e.position}/$i"
+            node(
+                Labels.EVIDENCE, key,
+                mapOf("kind" to a.text("kind"), "ref" to a.text("ref"), "sha256" to a.text("sha256"), "summary" to a.text("summary"), "step" to step, "at" to e.at.toString(), "position" to e.position),
+                out,
+            )
+            edge(Labels.EVIDENCE, key, "evidences", Labels.WORK, work, e, out)
+            out += Write(
+                "MATCH (e:Event {key: \$event})-[:ended]->(r:Run) MATCH (v:Evidence {key: \$key}) MERGE (r)-[p:produced]->(v) SET p.basis = 'observed', p.at = \$at, p.position = \$position",
+                mapOf("event" to e.position.toString(), "key" to key, "at" to e.at.toString(), "position" to e.position),
+            )
+            a.text("ref")?.let(::pullRequestKey)?.let { pr ->
+                node(Labels.PULL_REQUEST, pr, mapOf("url" to a.text("ref")), out)
+                edge(Labels.WORK, work, "produced", Labels.PULL_REQUEST, pr, e, out)
+            }
+        }
+    }
+
+    private fun evidence(e: Stored, work: String, kind: String, props: Map<String, Any?>, out: MutableList<Write>) {
+        val key = e.position.toString()
+        node(Labels.EVIDENCE, key, props + mapOf("kind" to kind, "at" to e.at.toString(), "position" to e.position), out)
+        edge(Labels.EVIDENCE, key, "evidences", Labels.WORK, work, e, out)
+    }
+
+    // ---- decisions, rulings, rules ----
+
+    private fun decided(e: Stored, engagement: String, node: String, step: String?, out: MutableList<Write>) {
+        val ev = e.payload
+        ev["decisions"]?.forEach { d ->
+            val key = d["ref"]?.text("id") ?: return@forEach
+            val choice = d.text("choice")
+            node(
+                Labels.DECISION, key,
+                mapOf(
+                    "version" to d["ref"]?.text("version"),
+                    "class" to d.text("class"),
+                    "question" to d.text("question"),
+                    "choice" to choice,
+                    "choiceText" to d["options"]?.firstOrNull { it.text("id") == choice }?.text("text"),
+                    "options" to d["options"]?.toString(),
+                    "confidence" to d.text("confidence"),
+                    "reversibility" to d.text("reversibility"),
+                    "scopeLevel" to d["scope"]?.text("level"),
+                    "basis" to d["basis"]?.mapNotNull { it.text("cite") },
+                    "role" to d["madeBy"]?.text("role"),
+                    "model" to d["madeBy"]?.text("model"),
+                    "decidedAt" to d.text("decidedAt"),
+                    "step" to step,
+                    "status" to "in-force",
+                ),
+                out,
+            )
+            edge(Labels.EVENT, e.position.toString(), "recorded", Labels.DECISION, key, e, out)
+            d["scope"]?.get("ref")?.let { link(Labels.DECISION, key, "concerns", it, e, "observed", out) }
+            d["basis"]?.forEach { c -> c["ref"]?.let { link(Labels.DECISION, key, "cites", it, e, "observed", out) } }
+            d["supersedes"]?.let { link(Labels.DECISION, key, "supersedes", it, e, "observed", out) }
+            d["applies"]?.let { link(Labels.DECISION, key, "applies", it, e, "inferred", out) }
+            // What the agent believes rests on the decision is a claim until a dispatch manifest shows it.
+            d["claimedDependents"]?.forEach { dep ->
+                val label = Labels.of(dep.text("kind") ?: "") ?: return@forEach
+                val depKey = dep.text("id") ?: return@forEach
+                node(label, depKey, emptyMap(), out)
+                edge(label, depKey, "depends_on", Labels.DECISION, key, e, out, mapOf("claimed_by" to d["madeBy"]?.text("role")), basis = "inferred")
+            }
+            d["madeBy"]?.get("run")?.text("id")?.let { runRef ->
+                out += Write(
+                    "MATCH (d:Decision {key: \$key}) MATCH (r:Run {ref: \$ref}) MERGE (r)-[p:produced]->(d) SET p.basis = 'observed', p.at = \$at, p.position = \$position",
+                    mapOf("key" to key, "ref" to runRef, "at" to e.at.toString(), "position" to e.position),
+                )
+            }
+        }
+        ev["withdrawn"]?.forEach { w ->
+            out += Write(
+                "MATCH (d:Decision {key: \$key}) WHERE d.status = 'in-force' SET d.status = 'superseded', d.supersededAt = \$at",
+                mapOf("key" to "$engagement/$node/${w.asText()}", "at" to e.at.toString()),
+            )
+        }
+    }
+
+    private fun ruled(e: Stored, out: MutableList<Write>) {
+        val r = e.payload["ruling"] ?: return
+        val key = r["ref"]?.text("id") ?: return
+        val decision = r["decision"]?.text("id") ?: return
+        val outcome = r.text("outcome")
+        node(
+            Labels.RULING, key,
+            mapOf(
+                "outcome" to outcome,
+                "reason" to r.text("reason"),
+                "effect" to r.text("effect"),
+                "via" to r.text("via"),
+                "ruledAt" to r.text("ruledAt"),
+                "firstOpenedAt" to r.text("firstOpenedAt"),
+                "replacementChoice" to r.text("replacementChoice"),
+                "decisionVersion" to r["decision"]?.text("version"),
+            ),
+            out,
+        )
+        node(Labels.DECISION, decision, emptyMap(), out)
+        edge(Labels.RULING, key, "rules_on", Labels.DECISION, decision, e, out)
+        edge(Labels.EVENT, e.position.toString(), "recorded", Labels.RULING, key, e, out)
+        r["ruledBy"]?.let { link(Labels.RULING, key, "by", it, e, "observed", out) }
+        val status = if (outcome == "overrule") "overruled" else "confirmed"
+        out += Write(
+            "MATCH (d:Decision {key: \$key}) SET d.status = \$status, d.ruledAt = \$at, d.choice = coalesce(\$choice, d.choice)",
+            mapOf("key" to decision, "status" to status, "at" to e.at.toString(), "choice" to r.text("replacementChoice").takeIf { outcome == "overrule" }),
+        )
+    }
+
+    private fun ruleProposed(e: Stored, out: MutableList<Write>) {
+        val p = e.payload["rule"] ?: return
+        val key = p["ref"]?.text("id") ?: return
+        val support = p["support"]
+        node(
+            Labels.RULE, key,
+            mapOf(
+                "class" to p.text("class"),
+                "statement" to p.text("statement"),
+                "turnedOn" to p["turnedOn"]?.map { it.asText() },
+                "authority" to p.text("authority"),
+                "validFrom" to p.text("validFrom"),
+                "validTo" to p.text("validTo"),
+                "reviewBy" to p.text("reviewBy"),
+                "confirms" to support?.long("confirm"),
+                "overrules" to support?.long("overrule"),
+                "exceptions" to support?.long("exception"),
+            ),
+            out,
+        )
+        edge(Labels.EVENT, e.position.toString(), "recorded", Labels.RULE, key, e, out)
+        p["scope"]?.get("ref")?.let { link(Labels.RULE, key, "concerns", it, e, "observed", out) }
+        support?.get("rulings")?.forEach { link(Labels.RULE, key, "supported_by", it, e, "observed", out) }
+    }
+
+    private fun ruleChanged(e: Stored, props: Map<String, Any?>, out: MutableList<Write>) {
+        val key = e.payload["rule"]?.text("id") ?: return
+        node(Labels.RULE, key, props, out)
+        edge(Labels.EVENT, e.position.toString(), "recorded", Labels.RULE, key, e, out)
+        e.payload["by"]?.let { link(Labels.RULE, key, "by", it, e, "observed", out) }
+    }
+
+    // ---- facts from outside systems ----
+
+    private fun fact(e: Stored, out: MutableList<Write>) {
+        val ev = e.payload
+        val subject = ev["subject"] ?: return
+        val label = Labels.of(subject.text("kind") ?: "") ?: return
+        val key = subject.text("id") ?: return
+        val fact = ev.text("fact") ?: return
+        val attrs = ev["attributes"]
+        val props = mutableMapOf<String, Any?>("state" to fact, "stateAt" to e.at.toString())
+        // Attributes are typed, bounded fields the translator copied out; they become properties as they are.
+        attrs?.properties()?.forEach { (k, v) -> if (ATTRIBUTE.matches(k)) props[k] = v.asText() }
+        node(label, key, props, out)
+        val eventKey = e.position.toString()
+        node(Labels.EVENT, eventKey, mapOf("kind" to "fact-observed", "fact" to fact, "at" to e.at.toString(), "position" to e.position, "summary" to "$fact: $key"), out)
+        edge(Labels.EVENT, eventKey, "about", label, key, e, out)
+        ev["source"]?.let { pin -> source(pin, out)?.let { edge(Labels.EVENT, eventKey, "cites", Labels.SOURCE, it, e, out) } }
+        if (label == Labels.PULL_REQUEST) {
+            ev["source"]?.text("uri")?.let { node(label, key, mapOf("url" to it), out) }
+            attrs?.text("repo")?.let { repo ->
+                val repoKey = "github/$repo"
+                node(Labels.REPO, repoKey, mapOf("name" to repo), out)
+                edge(label, key, "part_of", Labels.REPO, repoKey, e, out)
+                listOfNotNull(attrs.text("headSha")?.let { it to "head" }, attrs.text("mergeCommit")?.let { it to "merge" }).forEach { (sha, role) ->
+                    val commit = "$repoKey/commit/$sha"
+                    node(Labels.COMMIT, commit, mapOf("sha" to sha), out)
+                    edge(Labels.COMMIT, commit, "part_of", label, key, e, out, mapOf("role" to role))
+                    edge(Labels.COMMIT, commit, "part_of", Labels.REPO, repoKey, e, out)
+                }
+            }
+        }
+    }
+
+    private fun source(pin: JsonNode, out: MutableList<Write>): String? {
+        val key = pin["ref"]?.text("id") ?: return null
+        node(
+            Labels.SOURCE, key,
+            mapOf(
+                "system" to pin.text("system"),
+                "uri" to pin.text("uri"),
+                "sha256" to pin.text("sha256"),
+                "versionMarker" to pin.text("versionMarker"),
+                "retrievedAt" to pin.text("retrievedAt"),
+                "query" to pin.text("query"),
+                "excerpt" to pin.text("excerpt"),
+            ),
+            out,
+        )
+        return key
+    }
+
+    // ---- helpers ----
+
+    private fun engagement(name: String, out: MutableList<Write>) = node(Labels.ENGAGEMENT, name, mapOf("name" to name), out)
+
+    private fun work(engagement: String, node: String, out: MutableList<Write>) {
+        engagement(engagement, out)
+        val key = "$engagement/$node"
+        node(Labels.WORK, key, mapOf("node" to node, "engagement" to engagement), out)
+        out += Write(
+            "MATCH (w:Work {key: \$work}) MATCH (g:Engagement {key: \$engagement}) MERGE (w)-[p:part_of]->(g) ON CREATE SET p.basis = 'observed'",
+            mapOf("work" to key, "engagement" to engagement),
+        )
+    }
+
+    /** Creates the node if it is new and sets the properties given. A null property is left as it was. */
+    private fun node(label: String, key: String, props: Map<String, Any?>, out: MutableList<Write>) {
+        out += Write("MERGE (n:$label {key: \$key}) SET n += \$props", mapOf("key" to key, "props" to props.filterValues { it != null }))
+    }
+
+    private fun edge(
+        fromLabel: String, from: String, type: String, toLabel: String, to: String, e: Stored, out: MutableList<Write>,
+        props: Map<String, Any?> = emptyMap(), basis: String = "observed",
+    ) {
+        out += Write(
+            "MATCH (a:$fromLabel {key: \$from}) MATCH (b:$toLabel {key: \$to}) MERGE (a)-[r:$type]->(b) " +
+                "ON CREATE SET r.basis = \$basis, r.at = \$at, r.position = \$position SET r += \$props",
+            mapOf("from" to from, "to" to to, "basis" to basis, "at" to e.at.toString(), "position" to e.position, "props" to props.filterValues { it != null }),
+        )
+    }
+
+    /** An edge to whatever a `Ref` names. The target is created as a placeholder if nothing has described it yet. */
+    private fun link(fromLabel: String, from: String, type: String, ref: JsonNode, e: Stored, basis: String, out: MutableList<Write>) {
+        val label = Labels.of(ref.text("kind") ?: "") ?: return
+        val key = ref.text("id") ?: return
+        node(label, key, emptyMap(), out)
+        edge(fromLabel, from, type, label, key, e, out, basis = basis)
+    }
+
+    companion object {
+        private val DURATION = Regex("\\b\\d+(\\.\\d+)?\\s?(ms|s|m|h)\\b(\\s\\d+(\\.\\d+)?\\s?(ms|s|m|h)\\b)*")
+        private val ATTRIBUTE = Regex("[A-Za-z][A-Za-z0-9]{0,39}")
+        private val PULL_URL = Regex("^https://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\\d+)/?$")
+
+        /** The newest run of a step on a work item, open or not. */
+        private const val LATEST_RUN =
+            "MATCH (:Work {key: \$work})<-[:attempt_of]-(r:Run {step: \$step}) WITH r ORDER BY r.position DESC LIMIT 1 "
+
+        /** The newest run of a step on a work item that has not exited. */
+        private const val OPEN_RUN =
+            "MATCH (:Work {key: \$work})<-[:attempt_of]-(r:Run {step: \$step}) WHERE r.exit IS NULL WITH r ORDER BY r.position DESC LIMIT 1 "
+
+        /** `https://github.com/<owner>/<repo>/pull/<n>` to the id facts use for the same pull request. */
+        fun pullRequestKey(url: String): String? = PULL_URL.find(url.trim())?.let { m -> "github/${m.groupValues[1]}/${m.groupValues[2]}/pull/${m.groupValues[3]}" }
+
+        /**
+         * The same failure gives the same fingerprint, whatever its timings and
+         * counts say: durations ("1m 3s", "58s") and digits are dropped before hashing. It is what lets a query
+         * ask "did this check fail the same way twice".
+         */
+        fun fingerprint(detail: String): String {
+            val shape = detail.replace(DURATION, "~").replace(Regex("[0-9]+"), "#").replace(Regex("\\s+"), " ").trim()
+            return MessageDigest.getInstance("SHA-256").digest(shape.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+        }
+    }
+}
+
+private fun JsonNode.text(field: String): String? = this[field]?.takeIf { it.isValueNode && !it.isNull }?.asText()
+
+private fun JsonNode.long(field: String): Long? = this[field]?.takeIf { it.isNumber }?.asLong()

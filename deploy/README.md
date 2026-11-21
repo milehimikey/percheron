@@ -32,6 +32,16 @@ Engagement checkouts go under `$PERCHERON_DATA/work`.
    the project's storage bucket under `releases/` and gives the machine a link to it that
    expires in 15 minutes, so the machine needs no access to the repository.
 
+## The graph
+
+When a Neo4j container named `percheron-neo4j` is running on the machine and its
+credentials are in `$PERCHERON_ETC/neo4j.env` (`NEO4J_AUTH=neo4j/<password>`), `up.sh`
+joins it to the `percheron` network and starts the ledger service with the graph
+projection on. `up.sh` neither installs nor starts Neo4j. Give
+`PERCHERON_GRAPH_LEGACY_ENGAGEMENTS` (comma separated) once, for engagements recorded
+before events carried their engagement in metadata. See `server/README.md` for what the
+graph holds and how to ask it questions.
+
 ## Secrets
 
 `up.sh` generates two values on first run and writes them to `$PERCHERON_ETC/control.env`

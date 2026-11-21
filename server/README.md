@@ -65,6 +65,76 @@ number, the branch and the commits. It does not carry the title or the descripti
 A fact is found by `github/<owner>/<repo>/pull/<n>` and by
 `github/<owner>/<repo>/branch/<branch>`.
 
+## The graph
+
+Set `PERCHERON_GRAPH_URI` (for example `bolt://localhost:7687`; `docker compose up -d`
+starts a Neo4j there) and the service keeps a graph of everything in the event store.
+`PERCHERON_GRAPH_USER` and `PERCHERON_GRAPH_PASSWORD` are for a Neo4j with a password.
+Without the URI there is no graph and nothing else changes.
+
+The graph is a projection: it can be emptied and built again from the events at any time,
+and nothing reads it to decide what the ledger says. It is for looking at what happened
+and for asking questions across engagements.
+
+| Call | What it does |
+|---|---|
+| `GET /v1/graph` | where the projection stands: `position` (last event applied), `head` (last event stored), counts, the last error |
+| `POST /v1/graph/rebuild` | empties the graph and reads every event again |
+
+Two layers are written.
+
+- **The timeline.** One `Event` node per ledger event, `about` its `Work` item (or its
+  `Engagement`), chained in order with `next`. A controller's `claimed` heartbeat is most
+  of a log and is not on the timeline; it updates `claimedBy` on the work item.
+- **The things.** `Engagement`, `Work`, `Run` (one dispatch of a step), `Evidence` (a check
+  result, a verdict, an artifact a run left), `Decision`, `Ruling`, `Rule`, `Source`,
+  `Actor`, `PullRequest`, `Commit`, `Repo`.
+
+| Edge | From, to | Written from |
+|---|---|---|
+| `part_of` | Work to Engagement; PullRequest to Repo; Commit to PullRequest, Repo | any event; a fact |
+| `attempt_of` | Run to Work | `dispatched` |
+| `used` | Run to Decision, Rule, Source | the dispatch's input manifest; `brief-pinned` |
+| `produced` | Run to Evidence, Decision; Work to PullRequest | `exited`, `decided`, a node's `refs.pr`, `gate-cleared` |
+| `evidences` | Evidence to Work | `check`, `judged`, `exited` |
+| `rules_on`, `by` | Ruling to Decision; Ruling or Rule to Actor | `ruled`, `rule-ratified`, `rule-retired` |
+| `concerns`, `cites`, `supersedes`, `applies` | Decision to what it names | `decided` |
+| `depends_on` | whatever an agent said rests on a Decision, to it | `decided` (`basis: inferred`) |
+| `supported_by` | Rule to Ruling | `rule-proposed` |
+| `claimed` | Actor to Work | `claimed` |
+
+Every node's `key` is an id from the event (`<engagement>/<node>`, a decision id,
+`github/<owner>/<repo>/pull/<n>`), never one the database made. Every edge carries `basis`
+(`observed` when the controller or a translator wrote it from a typed event, `inferred` when
+an agent claimed it), `at` and `position`, the event it came from.
+
+Some questions, in Cypher:
+
+```cypher
+// What happened to one work item, in order
+MATCH (e:Event)-[:about]->(:Work {key: 'cloud-rerun-2026-11/my-account'})
+RETURN e.at, e.kind, e.step, e.summary ORDER BY e.position;
+
+// Checks that failed the same way more than once on the same work item
+MATCH (w:Work)<-[:evidences]-(v:Evidence {kind: 'check', pass: false})
+WITH w, v.fingerprint AS failure, count(*) AS times, collect(v.detail)[0] AS example
+WHERE times > 1 RETURN w.key, times, example ORDER BY times DESC;
+
+// From a pull request back to the decisions its work was handed, and who ruled on them
+MATCH (pr:PullRequest)<-[:produced]-(w:Work)<-[:attempt_of]-(r:Run)-[:used]->(d:Decision)
+OPTIONAL MATCH (d)<-[:rules_on]-(g:Ruling)-[:by]->(a:Actor)
+RETURN pr.key, w.key, d.question, d.status, g.reason, a.key;
+```
+
+What the graph cannot say yet, because the events do not: which role and model a run
+used, what a single run cost, and which commit it left. A `Run` takes its round and
+generation from the work item's last recorded state, not from the dispatch itself.
+
+Events written before the engagement was put in each event's metadata name it only in a
+tag, which a read does not return. Name those engagements in
+`PERCHERON_GRAPH_LEGACY_ENGAGEMENTS` (comma separated) and the projection places them by
+asking the store for each tag. An event it cannot place is counted in `skipped`.
+
 ## Access
 
 Set `PERCHERON_LEDGER_TOKEN` and every call except a webhook delivery must carry
@@ -85,7 +155,8 @@ variable those tests are skipped. Add `PERCHERON_GITHUB_WEBHOOK_SECRET`, with th
 the service was started with, to also send signed deliveries and read the facts back. Add
 `PERCHERON_LEDGER_TOKEN` if the service was started with one.
 
-`./gradlew test` runs the service's own tests, which need no Axon Server.
+`./gradlew test` runs the service's own tests, which need no Axon Server. The graph
+projection's tests start a Neo4j container and are skipped when Docker is not running.
 
 ## Limits
 
@@ -93,6 +164,8 @@ the service was started with, to also send signed deliveries and read the facts 
   thousand events; a long one wants a projection or a cached read.
 - The service uses the storage engine directly. There are no commands, entities or event
   processors yet.
+- The graph projection reads the storage engine the same way, in one thread, and keeps
+  its position in the graph. One instance of the service may run it.
 - One shared token, and no notion of who a caller is. Enough to keep strangers out; not
   an identity system. The service speaks plain HTTP: put TLS in front of it.
 - A delivery that never arrives is never noticed. Nothing asks the forge what was missed.
