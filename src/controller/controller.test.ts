@@ -1041,7 +1041,7 @@ test("noProgress: the same failure twice after a change that touched nothing it 
   assert.match(guard.exceeded.detail ?? "", /^validate->implement: the same failure twice, and the change in between touched nothing it names; last failure: ls docs\/expected\.md exited 1/);
 });
 
-test("noProgress: the same failure after a change to what it names, or a different failure, is still work", async () => {
+test("noProgress: the same failure after a change to the file it names, or a different failure, is still work", async () => {
   const s = checked();
   s.pipeline.guards = { maxRounds: 2, maxHops: 40 };
   const maxRounds = async (adapter: ChurnAdapter) => {
@@ -1052,7 +1052,7 @@ test("noProgress: the same failure after a change to what it names, or a differe
     assert.equal(adapter.requests.length, 3);
   };
   const near = new ChurnAdapter([done(0.1), done(0.1), done(0.1)]);
-  near.onTask = (n) => { near.head = String(n).repeat(40); near.tree = String(n + 4).repeat(40); near.changed = ["docs/other.md"]; };
+  near.onTask = (n) => { near.head = String(n).repeat(40); near.tree = String(n + 4).repeat(40); near.changed = ["src/docs/expected.md"]; };
   await maxRounds(near);
 
   const moving = new ChurnAdapter([done(0.1), done(0.1), done(0.1)]);
@@ -1067,12 +1067,14 @@ test("a failure's signature ignores how long it took and where its output went; 
   assert.equal(failureSignature(a), failureSignature(b));
   assert.notEqual(failureSignature(a), failureSignature(a.replace("rejects", "accepts")));
   const names = failureNames(`${a}\nsee file:///ws/build/reports/index.html\nsrc/main/kotlin/dev/shed/Account.kt:14: unresolved`);
-  assert.ok(names.includes("dev/shed/AccountTest"));
+  assert.ok(names.includes("class:dev/shed/AccountTest"));
   assert.ok(names.includes("src/main/kotlin/dev/shed/Account.kt"));
   assert.deepEqual(failureNames("./gradlew test exited 1:\njava.lang.IllegalStateException: boom"), [], "a command and an exception name no file");
   assert.ok(!names.some((n) => n.includes("evidence/") || n.includes("index.html")));
-  assert.equal(changeTouchesFailure(["dev/shed/AccountTest"], ["src/test/kotlin/dev/shed/AccountTest.kt"]), true);
-  assert.equal(changeTouchesFailure(["dev/shed/AccountTest"], ["src/main/kotlin/dev/shed/Account.kt"]), true, "the same package");
+  assert.equal(changeTouchesFailure(["class:dev/shed/AccountTest"], ["src/test/kotlin/dev/shed/AccountTest.kt"]), true);
+  assert.equal(changeTouchesFailure(["class:dev/shed/AccountTest"], ["src/main/kotlin/dev/shed/Account.kt"]), true, "the same package");
+  assert.equal(changeTouchesFailure(["class:dev/shed/AccountTest"], ["src/main/kotlin/dev/barn/Door.kt"]), false);
+  assert.equal(changeTouchesFailure(["engagements/a-file-nobody-was-asked-for.md"], ["engagements/cloud-smoke-2026-11.md"]), false, "beside a named file is not the named file");
   assert.equal(changeTouchesFailure(["docs/expected.md"], ["notes/run.md"]), false);
   assert.equal(changeTouchesFailure(["docs/expected.md"], ["docs/expected.md"]), true);
 });

@@ -185,7 +185,7 @@ Two things count as no change besides an untouched workspace. The same content c
 again (an amend, an empty commit) is no change: the guard compares what the workspace
 holds, not which commit it is on. And when a check sends the work back twice with exactly
 the same failure, and what the agent changed in between touched nothing that failure names
-(no file it mentions, no file beside one, no class of a failing test), the agent redid its
+(no file it mentions, no file of the same name, nothing in the package of a failing test), the agent redid its
 work instead of answering the failure:
 
 ```

@@ -252,14 +252,16 @@ export function failureSignature(failure: string): string {
 /**
  * The files and test classes a check's failure names: anything written as a
  * path, anything with a source-file ending, and the class of each failing
- * test. Empty when the failure names nothing a change could be held against.
+ * test (written `class:<package path>/<Class>`, since a class is matched more
+ * loosely than a file). Empty when the failure names nothing a change could be
+ * held against.
  */
 export function failureNames(failure: string): string[] {
   const names = new Set<string>();
   for (const line of failure.split("\n")) {
     if (/^full output: /.test(line.trim())) continue;
     const test = /^FAILED\s+([\w$.]+)\.[^.\s]/.exec(line.trim());
-    if (test) names.add(test[1]!.split("$")[0]!.replace(/\./g, "/"));
+    if (test) names.add(`class:${test[1]!.split("$")[0]!.replace(/\./g, "/")}`);
     for (const m of line.replace(/\b\w+:\/\/\S+/g, " ").matchAll(/[\w@+.-]*(?:\/[\w@+.-]+)+|\b[\w@+-]+(?:\.[\w@+-]+)*\.(?:kts?|java|scala|groovy|gradle|tsx?|jsx?|mjs|cjs|json|ya?ml|toml|xml|properties|md|txt|py|go|rs|rb|sql|sh|tf|em|html|css)\b/g)) {
       const name = m[0].replace(/^\.?\//, "").replace(/[.:]+$/, "");
       // A bare command (`./gradlew`) is not something the work is about.
@@ -270,18 +272,23 @@ export function failureNames(failure: string): string[] {
 }
 
 /**
- * True when a change touches something a failure names: the named file
- * itself, a file of the same name anywhere, or a file in the same directory
- * (a failing test and the class it tests live side by side). Generous on
- * purpose: this decides whether an agent is held to have ignored a failure.
+ * True when a change touches something a failure names. For a named file: that
+ * file, or a file of the same name anywhere. For a failing test's class: also
+ * any file in its package, since the test and the code it tests live side by
+ * side. A file merely in the same directory as a named file is not a touch: an
+ * agent that keeps rewriting its own note beside the file a check wants has
+ * not answered the check (cloud machine, 2026-11-21).
  */
 export function changeTouchesFailure(names: string[], changedFiles: string[]): boolean {
   const stem = (f: string) => f.split("/").pop()!.replace(/\.[^.]+$/, "");
   const dir = (f: string) => f.split("/").slice(0, -1).join("/");
   const changed = changedFiles.map((f) => f.replace(/\\/g, "/"));
-  return names.some((n) => changed.some((f) => {
+  return names.some((named) => changed.some((f) => {
+    const isClass = named.startsWith("class:");
+    const n = isClass ? named.slice(6) : named;
     if (f === n || f.endsWith(`/${n}`) || n.endsWith(`/${f}`)) return true;
     if (stem(f) === stem(n)) return true;
+    if (!isClass) return false;
     const d = dir(n);
     return d !== "" && (dir(f) === d || dir(f).endsWith(`/${d}`) || d.endsWith(`/${dir(f)}`) && dir(f) !== "");
   }));
