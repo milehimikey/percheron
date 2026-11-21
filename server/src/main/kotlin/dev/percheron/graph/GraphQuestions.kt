@@ -104,6 +104,16 @@ object GraphQuestions {
                 ORDER BY ruled DESC
                 """,
             ),
+            Question(
+                "standing-rules", "Standing rules a person ratified in other engagements and has not retired: what a new run is handed as precedent.", emptyList(),
+                """
+                MATCH (r:Rule)
+                WHERE r.authority = 'standing' AND r.ratifiedAt IS NOT NULL AND r.validTo IS NULL AND NOT r.key STARTS WITH ${'$'}engagement + '/'
+                RETURN r.key AS id, split(r.key, '/')[0] AS engagement, r.class AS class, r.statement AS statement, r.turnedOn AS turnedOn,
+                       r.validFrom AS validFrom, r.ratifiedAt AS ratifiedAt
+                ORDER BY class, id
+                """,
+            ),
         )
 
     fun named(name: String): Question? = all.firstOrNull { it.name == name }

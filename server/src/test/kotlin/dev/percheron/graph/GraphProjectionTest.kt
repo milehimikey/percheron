@@ -278,6 +278,33 @@ class GraphProjectionTest {
     }
 
     @Test
+    fun `a standing rule ratified in one engagement is what another is handed, until it is retired`() {
+        val rule = """{"ref":{"kind":"rule","id":"shed/api-shape/1"},"class":"api-shape","scope":{"level":"engagement","ref":{"kind":"engagement","id":"shed"}},"statement":"Check sign-in, then input, then ownership.","turnedOn":["order of checks"],"support":{"rulings":[],"confirm":0,"overrule":0,"exception":0},"authority":"standing","validFrom":"2026-01-01T00:00:00Z"}"""
+        val events =
+            mutableListOf(
+                """{"kind":"rule-proposed","rule":$rule}""",
+                """{"kind":"rule-ratified","rule":{"kind":"rule","id":"shed/api-shape/1"},"by":{"kind":"actor","id":"human/owner"}}""",
+            )
+        fun apply(from: Int) =
+            events.drop(from).forEachIndexed { i, body ->
+                val position = from + i + 1L
+                store.apply(translator.translate(Stored(position, ev(body).first, Instant.parse("2026-01-01T00:00:00Z").plusSeconds(position), "shed", json.readTree(body))), position, 1, 0)
+            }
+        val standing = GraphQuestions.named("standing-rules")!!.cypher
+        store.apply(translator.translate(Stored(1, ev("""{"kind":"rule-proposed","rule":$rule}""").first, Instant.EPOCH, "shed", json.readTree(events[0]))), 1, 1, 0)
+        assertTrue(store.ask(standing, mapOf("engagement" to "bench")).isEmpty(), "proposed is not ratified")
+        apply(1)
+        val row = store.ask(standing, mapOf("engagement" to "bench")).single()
+        assertEquals("shed/api-shape/1", row["id"])
+        assertEquals("shed", row["engagement"])
+        assertEquals("Check sign-in, then input, then ownership.", row["statement"])
+        assertTrue(store.ask(standing, mapOf("engagement" to "shed")).isEmpty(), "an engagement's own rules reach it through its ledger, not the graph")
+        events += """{"kind":"rule-retired","rule":{"kind":"rule","id":"shed/api-shape/1"},"by":{"kind":"actor","id":"human/owner"},"reason":"superseded"}"""
+        apply(2)
+        assertTrue(store.ask(standing, mapOf("engagement" to "bench")).isEmpty())
+    }
+
+    @Test
     fun `an event with no engagement that is not a fact writes nothing`() {
         assertTrue(translator.translate(Stored(1, NODE_STATE, Instant.EPOCH, null, json.readTree("""{"nodeKey":"x"}"""))).isEmpty())
     }

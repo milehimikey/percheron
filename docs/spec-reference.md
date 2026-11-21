@@ -128,6 +128,7 @@ finished nodes should stay finished.
 | `classes` | no | A non-empty list of slugs: the kinds of question an agent may record a decision under, for example `[naming, field-shape, invariant]`. A decision of any other class is refused and named in the ledger. Absent: any class is accepted. |
 
 | `handover` | no | `direct` (default) or `upstream`. Besides its own node's decisions and any made engagement-wide, a task is handed the decisions of the nodes it depends on. `direct` stops at the nodes named in its dependencies. `upstream` goes all the way back, which grows quickly on a deep graph. |
+| `fromGraph` | no | `standing` (default when `ledger.remote` is set) or `off`. With `standing`, a task is also handed the standing rules people ratified in other engagements, for the classes this engagement declares, read from the graph the ledger service keeps. See [operations](operations.md#standing-rules-from-other-engagements). |
 
 Keep the list short and stable. Rates and precedent are counted per class, so a class that
 changes meaning makes its history useless.

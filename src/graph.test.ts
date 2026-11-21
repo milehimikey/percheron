@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { formatRows, graphAsk, graphQuestions } from "./graph.js";
+import { formatRows, graphAsk, graphQuestions, GraphPrecedents } from "./graph.js";
 
 test("formatRows: columns in the answer's order, padded, long text cut, nothing for no rows", () => {
   assert.equal(formatRows([]), "(nothing)\n");
@@ -40,5 +40,36 @@ test("graphAsk: the engagement and the question's values go in the query, the to
     globalThis.fetch = original;
     if (before === undefined) delete process.env["PERCHERON_LEDGER_TOKEN"];
     else process.env["PERCHERON_LEDGER_TOKEN"] = before;
+  }
+});
+
+test("GraphPrecedents: a row from the graph becomes a standing rule scoped to the engagement it was ratified in; a row missing its text is left out", async () => {
+  const original = globalThis.fetch;
+  let asked = "";
+  globalThis.fetch = (async (url: string) => {
+    asked = String(url);
+    return new Response(JSON.stringify({
+      question: "standing-rules", about: "", position: 5, head: 5,
+      rows: [
+        { id: "shed/api-shape/1", engagement: "shed", class: "api-shape", statement: "Sign-in, then input, then ownership.", turnedOn: ["order of checks"], validFrom: "2026-01-01T00:00:00Z", ratifiedAt: "2026-01-02T00:00:00Z" },
+        { id: "shed/api-shape/2", engagement: "shed", class: "api-shape", statement: null },
+      ],
+    }));
+  }) as typeof fetch;
+  try {
+    const rules = await new GraphPrecedents("http://ledger:8090", "bench").standing();
+    assert.equal(asked, "http://ledger:8090/v1/graph/ask/standing-rules?engagement=bench");
+    assert.deepEqual(rules, [{
+      ref: { kind: "rule", id: "shed/api-shape/1" },
+      class: "api-shape",
+      scope: { level: "engagement", ref: { kind: "engagement", id: "shed" } },
+      statement: "Sign-in, then input, then ownership.",
+      turnedOn: ["order of checks"],
+      support: { rulings: [], confirm: 0, overrule: 0, exception: 0 },
+      authority: "standing",
+      validFrom: "2026-01-01T00:00:00Z",
+    }]);
+  } finally {
+    globalThis.fetch = original;
   }
 });

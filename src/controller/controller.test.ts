@@ -12,6 +12,8 @@ import type { Provider } from "../contracts/provider.js";
 import { Controller } from "./controller.js";
 import type { EngagementSpec } from "./spec.js";
 
+import type { Precedent } from "../contracts/decision.js";
+
 class MemLedger implements Ledger {
   nodes = new Map<string, NodePipelineState>();
   events: LedgerEventRecord[] = [];
@@ -989,4 +991,46 @@ test("noProgress: off lets maxRounds decide; a workspace that cannot say is neve
   assert.equal(ledger.nodes.get("n1")!.loopbacks, undefined);
   for (let i = 0; i < 6; i++) await c.tick();
   assert.deepEqual((await c.summary()).done, ["n1"], "after a person looked, the same workspace gets its two tries again");
+});
+
+const standingRule = (id: string, cls: string): Precedent => ({
+  ref: { kind: "rule", id },
+  class: cls,
+  scope: { level: "engagement", ref: { kind: "engagement", id: id.split("/")[0]! } },
+  statement: `rule ${id}`,
+  turnedOn: [],
+  support: { rulings: [], confirm: 0, overrule: 0, exception: 0 },
+  authority: "standing",
+  validFrom: "2026-01-01T00:00:00Z",
+});
+
+test("standing rules ratified in other engagements reach a task, for this engagement's classes only, and say where they are from", async () => {
+  const s = spec(undefined);
+  s.decisions = { classes: ["api-shape"] };
+  const adapter = new ScriptedAdapter([done(0.1)]);
+  const ledger = new MemLedger();
+  const precedents = { standing: async () => [standingRule("shed/api-shape/1", "api-shape"), standingRule("shed/naming/1", "naming"), standingRule("t/api-shape/9", "api-shape")] };
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {}, precedents });
+  await c.plan();
+  for (let i = 0; i < 3; i++) await c.tick();
+  const request = adapter.requests[0]!;
+  assert.deepEqual(request.inputs?.precedents, [{ kind: "rule", id: "shed/api-shape/1" }], "another class's rule and this engagement's own are not taken from the graph");
+  const handed = JSON.parse(request.context.facts["precedentsInForce"]!) as Array<Record<string, string>>;
+  assert.deepEqual(handed, [{ id: "shed/api-shape/1", authority: "standing", class: "api-shape", statement: "rule shed/api-shape/1", from: "shed" }]);
+  const dispatched = ledger.events.map((e) => e.event).find((e) => e.kind === "dispatched");
+  assert.ok(dispatched && dispatched.kind === "dispatched");
+  assert.deepEqual(dispatched.inputs?.precedents, [{ kind: "rule", id: "shed/api-shape/1" }], "what was handed over is on the record");
+});
+
+test("a graph that cannot answer stops nothing: the task is dispatched without the rules, and the reason is logged once", async () => {
+  const adapter = new ScriptedAdapter([failed(0.1), done(0.1)]);
+  const ledger = new MemLedger();
+  const lines: string[] = [];
+  const precedents = { standing: async (): Promise<Precedent[]> => { throw new Error("no graph database is configured or connected"); } };
+  const c = new Controller(spec(undefined), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: (l) => lines.push(l), precedents });
+  await c.plan();
+  for (let i = 0; i < 5; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  assert.equal(adapter.requests[0]!.inputs, undefined);
+  assert.equal(lines.filter((l) => l.startsWith("precedents:")).length, 1);
 });

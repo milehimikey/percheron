@@ -54,13 +54,16 @@ import {
   reviewOrder,
   staleNodes,
   visibleTo,
+  type DecisionIndex,
   type DecisionState,
 } from "./decisions.js";
 import type {
   AcceptanceObserver,
   Ledger,
   LedgerEvent,
+  LedgerEventRecord,
   NodePipelineState,
+  PrecedentSource,
   UpstreamSource,
   JudgeVerdict,
 } from "../contracts/ledger.js";
@@ -108,6 +111,8 @@ export interface ControllerDeps {
   ledger: Ledger;
   /** Earlier engagements this one builds on; read at the start of every tick. */
   upstream?: UpstreamSource[];
+  /** Standing rules ratified in other engagements, read from the graph at the start of every tick. Advice only. */
+  precedents?: PrecedentSource;
   /**
    * Share the engagement with other controllers: before acting on a node,
    * claim it on the ledger. Needs a ledger whose conditional append is
@@ -308,6 +313,10 @@ export class Controller {
   private readonly log: (line: string) => void;
   /** The earlier engagements as last read. */
   private upstream: Imported[] = [];
+  /** Standing rules from other engagements, as the graph last gave them, for this engagement's classes. */
+  private wide: Precedent[] = [];
+  /** Whether the last read of them failed, so the reason is logged once and not every tick. */
+  private wideFailed = false;
   /** Why each waiting node was last said to be waiting, so the reason is logged once. */
   private readonly waitingOn = new Map<string, string>();
   /** This controller's name on its claims, and when each of its claims lapses. */
@@ -389,6 +398,7 @@ export class Controller {
     }
     let progressed = false;
     const states = await this.nodeStates();
+    await this.readWide();
     if (this.deps.upstream?.length) {
       await this.readUpstream();
       if (await this.sendBackForUpstream(states)) progressed = true;
@@ -741,6 +751,31 @@ export class Controller {
     }
   }
 
+  /**
+   * Standing rules from other engagements, for the classes this one declares.
+   * The graph is advice: if it cannot be read, the run goes on with the rules
+   * it last had (none, on a first read) and says so once.
+   */
+  private async readWide(): Promise<void> {
+    if (!this.deps.precedents) return;
+    try {
+      const classes = this.spec.decisions?.classes;
+      this.wide = (await this.deps.precedents.standing())
+        .filter((p) => p.authority === "standing" && !p.validTo && p.scope.ref.id !== this.spec.name)
+        .filter((p) => !classes || classes.includes(p.class));
+      if (this.wideFailed) this.log("precedents: the graph answers again");
+      this.wideFailed = false;
+    } catch (err) {
+      if (!this.wideFailed) this.log(`precedents: standing rules from other engagements could not be read (${(err as Error).message}); going on without them`);
+      this.wideFailed = true;
+    }
+  }
+
+  /** Every precedent a task here is handed: this engagement's, its upstreams', then other engagements' standing rules. */
+  private precedentsInForce(events: LedgerEventRecord[], index?: DecisionIndex): Precedent[] {
+    return mergePrecedents(foldPrecedents(events, index), [...this.upstream.flatMap((imp) => imp.precedents), ...this.wide]);
+  }
+
   private async readUpstream(): Promise<void> {
     this.upstream = [];
     for (const source of this.deps.upstream ?? []) this.upstream.push(foldUpstream(source, await source.load()));
@@ -1050,14 +1085,14 @@ export class Controller {
     context: NodeContext,
   ): Promise<InputManifest | undefined> {
     const { events } = await this.deps.ledger.load();
-    if (this.upstream.length === 0 && !events.some((e) => e.event.kind === "decided" || e.event.kind === "rule-ratified")) return undefined;
+    if (this.upstream.length === 0 && this.wide.length === 0 && !events.some((e) => e.event.kind === "decided" || e.event.kind === "rule-ratified")) return undefined;
     const index = foldDecisions(events);
     // Earlier engagements first: their decisions are the ground this one stands on.
     const visible = [
       ...this.upstream.flatMap((imp) => importedFor(imp, node.key)),
       ...visibleTo(index, this.graph, node.key, this.spec.decisions?.handover ?? "direct"),
     ];
-    const precedents = mergePrecedents(foldPrecedents(events, index), this.upstream.flatMap((imp) => imp.precedents));
+    const precedents = this.precedentsInForce(events, index);
     if (visible.length === 0 && precedents.length === 0) return undefined;
     const run = `${stepId}-g${state.generation ?? 0}r${state.round}`;
     const hand = async (name: string, body: string, fact: string, key: string) => {
@@ -1066,7 +1101,7 @@ export class Controller {
       else context.facts[fact] = JSON.stringify(JSON.parse(body)[key]);
     };
     // Rules before cases: an agent should meet the house rules first.
-    if (precedents.length) await hand("precedents-in-force", renderPrecedents(precedents), "precedentsInForce", "precedents");
+    if (precedents.length) await hand("precedents-in-force", renderPrecedents(precedents, this.spec.name), "precedentsInForce", "precedents");
     if (visible.length) await hand("decisions-in-force", renderInForce(visible, { nodeKey: node.key, stepId }), "decisionsInForce", "decisions");
     return manifestOf(visible, precedents);
   }
@@ -1099,7 +1134,7 @@ export class Controller {
       return { failure: `${step.id}: the decision artifact (${artifact.ref}) is not a JSON list of decisions. Write a JSON array, empty if you made none.` };
     }
     const role = this.spec.roles[step.role];
-    const rules = mergePrecedents(foldPrecedents((await this.deps.ledger.load()).events), this.upstream.flatMap((imp) => imp.precedents))
+    const rules = this.precedentsInForce((await this.deps.ledger.load()).events)
       .filter((p) => p.authority === "standing")
       .map((p) => ({ id: p.ref.id, class: p.class }));
     return normalizeDecisions(raw, {

@@ -25,6 +25,7 @@ import type { Provider } from "./contracts/provider.js";
 import { Controller } from "./controller/controller.js";
 import { FileLedger } from "./controller/file-ledger.js";
 import { RemoteFacts, RemoteLedger } from "./controller/remote-ledger.js";
+import { GraphPrecedents } from "./graph.js";
 import type { Ledger } from "./contracts/ledger.js";
 import { loadSpecFile } from "./controller/spec-loader.js";
 import { WorkplanProvider } from "./providers/workplan.js";
@@ -254,6 +255,9 @@ export async function buildRuntime(
 
   const ledgerPath = spec.ledger ? `${spec.ledger.remote} (engagement ${spec.name})` : join(stateDir, `ledger-${spec.name}.json`);
   const ledger = ledgerOf(spec, stateDir);
-  const controller = new Controller(spec, { provider, adapters, observers, ledger, log, ...(upstream.length ? { upstream } : {}), ...(spec.ledger ? { claims: {} } : {}) });
+  const controller = new Controller(spec, { provider, adapters, observers, ledger, log, ...(upstream.length ? { upstream } : {}), ...(spec.ledger ? { claims: {} } : {}),
+    // Standing rules from other engagements come from the graph the ledger service keeps; with a file ledger there is none.
+    ...(spec.ledger && spec.decisions?.fromGraph !== "off" ? { precedents: new GraphPrecedents(spec.ledger.remote, spec.name) } : {}),
+  });
   return { spec, specDir, warnings, controller, ledgerPath, ledger, repoRoot, stateDir, upstream: upstream.map((u) => ({ engagement: u.engagement, specFile: u.specFile })) };
 }

@@ -198,6 +198,14 @@ export interface EngagementSpec {
      * `upstream` handed one slice 51 decisions.
      */
     handover?: "direct" | "upstream";
+    /**
+     * Whether a task is also handed the standing rules people ratified in
+     * other engagements, read from the graph the ledger service keeps.
+     * `standing` (the default when the ledger is remote): those whose class is
+     * one of this engagement's. `off`: only this engagement's own and its
+     * declared upstreams'.
+     */
+    fromGraph?: "standing" | "off";
   };
   /**
    * Earlier engagements this one builds on, in the order given. `spec` is the

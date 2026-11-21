@@ -167,6 +167,7 @@ name, and `percheron graph <spec> <question>` asks one about this engagement:
 | `runs --node <key>` | each run on one work item: who, exit, cost, what the agent said, the commit |
 | `decisions` | decisions by class: made, confirmed, overruled, waiting |
 | `rulings --class <class>` | what a person ruled on that class of question, in every engagement |
+| `standing-rules` | standing rules in force in other engagements: what a new run here is handed as precedent |
 
 `--json` gives the rows with `position` and `head`: the last event the graph had read and
 the last one the store held. The graph is built from the ledger and can be behind it; the
@@ -340,6 +341,31 @@ a rule", outside the overrule rate. You can still rule on it by id. A decision w
 `applies` names no such rule goes to the queue as usual, and the `decided` event says so.
 Read the filed ones now and then: an agent can cite a rule for a choice the rule does not
 settle.
+
+### Standing rules from other engagements
+
+A standing rule is written in one engagement. With the ledger in the ledger service and a
+graph beside it, a task in any other engagement is also handed the standing rules that are
+in force elsewhere, when their class is one this engagement declares in
+`decisions.classes`. They arrive in the same file as the engagement's own precedents,
+each marked `from: <engagement>`, and the agent is told that such a rule holds here too
+unless something about this work makes it not fit, in which case it records a decision
+and cites the rule. A decision that names one in `applies` is filed under it like any
+other standing rule.
+
+What was handed over is on the record: the `dispatched` event lists the rules under
+`inputs.precedents`, and in the graph the run has a `used` edge to each.
+
+Only standing rules travel this way. A ruling on one decision, and a class-wide ruling
+that nobody has made a standing rule, stay in the engagement they were made in (or reach
+a later one through `upstream`). To carry a ruling across engagements, make it a rule:
+`percheron precedent-add ... --from <decision-id>`.
+
+The rules are read from the graph at the start of each pass. If the graph cannot be
+reached, the run goes on without them and logs the reason once
+(`precedents: standing rules from other engagements could not be read ...`). A retired
+rule stops arriving once the graph has read the retirement. `decisions.fromGraph: off`
+turns this off for an engagement.
 
 ### Work in stages
 

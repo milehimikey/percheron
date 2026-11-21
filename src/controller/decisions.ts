@@ -176,14 +176,17 @@ export function foldPrecedents(events: LedgerEventRecord[], index: DecisionIndex
 }
 
 /** The file an agent reads: the house rules, then what was ruled on earlier questions of each kind. */
-export function renderPrecedents(precedents: Precedent[]): string {
+export function renderPrecedents(precedents: Precedent[], here?: string): string {
+  const elsewhere = (p: Precedent) => (here !== undefined && p.scope.ref.id !== here ? { from: p.scope.ref.id } : {});
   return JSON.stringify(
     {
       note:
         "Precedents for this work. A `standing` rule was written and ratified by a person: follow it, and do not record a decision on a question it answers. " +
+        "A rule with `from` was ratified in that other engagement, for the same class of question: it holds here too unless something about this work makes it not fit, " +
+        "in which case record a decision, cite the rule in its basis, and say what differs. " +
         "A `case` is what a person ruled on one earlier question of that class: follow it when your question is the same kind; " +
         "if yours differs in a way that matters, record a decision, cite the case in its basis, and say what differs.",
-      precedents: precedents.map((p) => ({ id: p.ref.id, authority: p.authority, class: p.class, statement: p.statement })),
+      precedents: precedents.map((p) => ({ id: p.ref.id, authority: p.authority, class: p.class, statement: p.statement, ...elsewhere(p) })),
     },
     null,
     2,

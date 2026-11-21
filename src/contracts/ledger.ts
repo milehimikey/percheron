@@ -233,6 +233,16 @@ export interface UpstreamSnapshot {
 }
 
 /**
+ * Standing rules a person ratified in other engagements, as the graph the
+ * ledger service keeps knows them. This is advice from a projection: it may
+ * be behind the ledgers it was built from, and a source that cannot answer
+ * gives nothing. A run never waits on it and never fails for it.
+ */
+export interface PrecedentSource {
+  standing(): Promise<Precedent[]>;
+}
+
+/**
  * Human gates are durable interrupts (G3): the node parks at zero cost, and
  * the wake signal is an OBSERVED EXTERNAL FACT — the PR is merged, the doc is
  * ratified — never a chat reply. Observers are code registered by name (the

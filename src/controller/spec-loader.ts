@@ -289,8 +289,12 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
   // --- decisions ---
   let decisions: EngagementSpec["decisions"];
   const dec = doc["decisions"];
-  if (dec !== undefined && ctx.only("decisions", dec, ["classes", "handover"])) {
+  if (dec !== undefined && ctx.only("decisions", dec, ["classes", "handover", "fromGraph"])) {
     decisions = {};
+    if (dec["fromGraph"] !== undefined) {
+      if (dec["fromGraph"] === "standing" || dec["fromGraph"] === "off") decisions.fromGraph = dec["fromGraph"];
+      else ctx.error("decisions.fromGraph", `unknown value ${JSON.stringify(dec["fromGraph"])}`, "Use `standing` (hand tasks the standing rules ratified in other engagements) or `off`.");
+    }
     if (dec["handover"] !== undefined) {
       if (dec["handover"] === "direct" || dec["handover"] === "upstream") decisions.handover = dec["handover"];
       else ctx.error("decisions.handover", `unknown value ${JSON.stringify(dec["handover"])}`, "Use `direct` (the nodes a node depends on) or `upstream` (everything behind it).");
