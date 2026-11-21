@@ -25,9 +25,10 @@
  *     in-engagement upstreams as ordering only.
  */
 
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import type { Adapter, TaskRequest, TaskRef, WorkspaceRef } from "../contracts/adapter.js";
+import type { Adapter, ExecResult, TaskRequest, TaskRef, WorkspaceRef } from "../contracts/adapter.js";
 import type { Artifact, ExitKind, Ref } from "../contracts/core.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, RulingOutcome } from "../contracts/decision.js";
 import {
@@ -217,6 +218,73 @@ export function failuresUnrelatedToDiff(junitLines: string[], changedFiles: stri
     if (related) return false;
   }
   return true;
+}
+
+/** The workspace as the no-progress guard sees it at one loop-back. */
+interface WorkState {
+  hash: string;
+  commit: string;
+  uncommitted: string[];
+  exec: (command: string[]) => Promise<ExecResult>;
+}
+
+function shortHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+/**
+ * What a check's failure looks like with the parts that differ between two
+ * runs of the same failure taken out: how long it took, and where its full
+ * output was filed. Everything else is kept, numbers too, so a failure that
+ * moved (another line, another value) is a different failure.
+ */
+export function failureSignature(failure: string): string {
+  return failure
+    .split("\n")
+    .filter((l) => !/^full output: /.test(l.trim()))
+    .join("\n")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|m|min|mins|minutes|h)\b/g, "<t>")
+    .replace(/\s+/g, " ")
+    .replace(/<t>(?: <t>)+/g, "<t>")
+    .trim();
+}
+
+/**
+ * The files and test classes a check's failure names: anything written as a
+ * path, anything with a source-file ending, and the class of each failing
+ * test. Empty when the failure names nothing a change could be held against.
+ */
+export function failureNames(failure: string): string[] {
+  const names = new Set<string>();
+  for (const line of failure.split("\n")) {
+    if (/^full output: /.test(line.trim())) continue;
+    const test = /^FAILED\s+([\w$.]+)\.[^.\s]/.exec(line.trim());
+    if (test) names.add(test[1]!.split("$")[0]!.replace(/\./g, "/"));
+    for (const m of line.replace(/\b\w+:\/\/\S+/g, " ").matchAll(/[\w@+.-]*(?:\/[\w@+.-]+)+|\b[\w@+-]+(?:\.[\w@+-]+)*\.(?:kts?|java|scala|groovy|gradle|tsx?|jsx?|mjs|cjs|json|ya?ml|toml|xml|properties|md|txt|py|go|rs|rb|sql|sh|tf|em|html|css)\b/g)) {
+      const name = m[0].replace(/^\.?\//, "").replace(/[.:]+$/, "");
+      // A bare command (`./gradlew`) is not something the work is about.
+      if (name && /[A-Za-z]/.test(name) && (name.includes("/") || name.includes("."))) names.add(name);
+    }
+  }
+  return [...names];
+}
+
+/**
+ * True when a change touches something a failure names: the named file
+ * itself, a file of the same name anywhere, or a file in the same directory
+ * (a failing test and the class it tests live side by side). Generous on
+ * purpose: this decides whether an agent is held to have ignored a failure.
+ */
+export function changeTouchesFailure(names: string[], changedFiles: string[]): boolean {
+  const stem = (f: string) => f.split("/").pop()!.replace(/\.[^.]+$/, "");
+  const dir = (f: string) => f.split("/").slice(0, -1).join("/");
+  const changed = changedFiles.map((f) => f.replace(/\\/g, "/"));
+  return names.some((n) => changed.some((f) => {
+    if (f === n || f.endsWith(`/${n}`) || n.endsWith(`/${f}`)) return true;
+    if (stem(f) === stem(n)) return true;
+    const d = dir(n);
+    return d !== "" && (dir(f) === d || dir(f).endsWith(`/${d}`) || d.endsWith(`/${dir(f)}`) && dir(f) !== "");
+  }));
 }
 
 /**
@@ -740,6 +808,7 @@ export class Controller {
     state.round = 0;
     delete state.rounds;
     delete state.waiting;
+    delete state.failures;
     delete state.loopbacks; // a person has looked: the same workspace is now a fresh start, not a lack of progress
     state.generation = (state.generation ?? 0) + 1;
     state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
@@ -1998,12 +2067,28 @@ export class Controller {
       const work = await this.workState(node, state, target);
       if (work) {
         const seen = (state.loopbacks ??= {});
-        if (seen[edge] === work) {
-          const why = (state.refs["lastCheckFailure"] ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 200);
+        const failure = this.steps.get(fromStepId)?.kind === "check" ? state.refs["lastCheckFailure"] : undefined;
+        const why = (state.refs["lastCheckFailure"] ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 200);
+        if (seen[edge] === work.hash) {
           await this.guardExceeded(node, state, "noProgress", 1, 2, `${edge}: sent back twice with no change to the workspace${why ? `; last failure: ${why}` : ""}`);
           return;
         }
-        seen[edge] = work;
+        // The workspace did change. It is still no progress when the same check fails in
+        // exactly the same way and the change in between touched nothing the failure names:
+        // the agent redid its work instead of answering the failure.
+        const before = state.failures?.[edge];
+        const signature = failure ? shortHash(failureSignature(failure)) : undefined;
+        if (failure && before && before.signature === signature) {
+          const names = failureNames(failure);
+          const changed = names.length ? await this.changedBetween(work, before.commit) : null;
+          if (changed && !changeTouchesFailure(names, changed)) {
+            await this.guardExceeded(node, state, "noProgress", 1, 2, `${edge}: the same failure twice, and the change in between touched nothing it names${why ? `; last failure: ${why}` : ""}`);
+            return;
+          }
+        }
+        seen[edge] = work.hash;
+        if (signature) (state.failures ??= {})[edge] = { signature, commit: work.commit };
+        else if (state.failures) delete state.failures[edge];
       }
     }
     await this.enterStep(node, state, target);
@@ -2017,7 +2102,7 @@ export class Controller {
    * cannot say (not a git checkout, or the adapter cannot reach it). Null
    * means the guard does not act: it never escalates on what it cannot see.
    */
-  private async workState(node: WorkNode, state: NodePipelineState, target: string): Promise<string | null> {
+  private async workState(node: WorkNode, state: NodePipelineState, target: string): Promise<WorkState | null> {
     if (this.spec.pipeline.guards.noProgress === "off") return null;
     const step = this.steps.get(target);
     if (!step || step.kind !== "agent" || step.readOnly) return null;
@@ -2032,11 +2117,26 @@ export class Controller {
       const head = await adapter.exec(ws, ["git", "rev-parse", "HEAD"], { timeoutMs: 30_000 });
       const commit = head.stdout.trim();
       if (head.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(commit)) return null;
+      // The tree, not the commit: the same content committed again (an amend, an empty commit) is no change.
+      const treeOf = await adapter.exec(ws, ["git", "rev-parse", "HEAD^{tree}"], { timeoutMs: 30_000 });
+      const tree = /^[0-9a-f]{40}$/.test(treeOf.stdout.trim()) && treeOf.exitCode === 0 ? treeOf.stdout.trim() : commit;
       const status = await adapter.exec(ws, ["git", "status", "--porcelain"], { timeoutMs: 30_000 });
       const diff = await adapter.exec(ws, ["git", "diff", "HEAD"], { timeoutMs: 30_000 });
       if (status.exitCode !== 0 || diff.exitCode !== 0) return null;
-      const { createHash } = await import("node:crypto");
-      return createHash("sha256").update(commit).update("\0").update(status.stdout).update("\0").update(diff.stdout).digest("hex").slice(0, 16);
+      const uncommitted = status.stdout.split("\n").map((l) => l.slice(3).split(" -> ").pop()!.trim()).filter(Boolean);
+      const hash = shortHash(`${tree}\0${status.stdout}\0${diff.stdout}`);
+      return { hash, commit, uncommitted, exec: (command) => adapter.exec(ws, command, { timeoutMs: 30_000 }) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** The files that differ between an earlier commit and the workspace now, committed or not. Null when git cannot say. */
+  private async changedBetween(work: WorkState, since: string): Promise<string[] | null> {
+    try {
+      const res = await work.exec(["git", "diff", "--name-only", since, "HEAD"]);
+      if (res.exitCode !== 0) return null;
+      return [...new Set([...res.stdout.split("\n").map((l) => l.trim()).filter(Boolean), ...work.uncommitted])];
     } catch {
       return null;
     }

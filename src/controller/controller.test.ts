@@ -995,6 +995,88 @@ test("noProgress: a new commit, or an uncommitted change, between rounds is prog
   assert.deepEqual((await run(spec(undefined), edited, 10)).summary.done, ["n1"]);
 });
 
+/** A workspace that answers git and a check: `tree` is its content, `changed` what differs since the last send-back, `check` what the check prints. */
+class ChurnAdapter extends GitAdapter {
+  tree = "b".repeat(40);
+  changed: string[] = [];
+  check = { exitCode: 1, stdout: "", stderr: "ls: docs/expected.md: No such file or directory" };
+  override async exec(ws: WorkspaceRef, command: string[]) {
+    const line = command.join(" ");
+    if (line === "git rev-parse HEAD^{tree}") return { exitCode: 0, stdout: `${this.tree}\n`, stderr: "", durationMs: 0 };
+    if (line.startsWith("git diff --name-only") && command.at(-1) === "HEAD") return { exitCode: 0, stdout: this.changed.join("\n"), stderr: "", durationMs: 0 };
+    if (command[0] === "ls") return { ...this.check, durationMs: 0 };
+    return super.exec(ws, command);
+  }
+}
+
+function checked(): EngagementSpec {
+  const s = spec(undefined);
+  s.pipeline.steps[0]!.on = { done: "validate", failed: "escalate", blocked: "escalate" };
+  s.pipeline.steps.push({ id: "validate", kind: "check", run: [["ls", "docs/expected.md"]], on: { done: "node-done", failed: "implement" } });
+  return s;
+}
+
+test("noProgress: the same content committed again is no change", async () => {
+  const adapter = new GitAdapter([failed(0.1), failed(0.1), failed(0.1), failed(0.1)]);
+  const tree = "c".repeat(40);
+  const exec = adapter.exec.bind(adapter);
+  adapter.exec = async (ws, command) => command.join(" ") === "git rev-parse HEAD^{tree}" ? { exitCode: 0, stdout: `${tree}\n`, stderr: "", durationMs: 0 } : exec(ws, command);
+  adapter.onTask = (n) => { adapter.head = String(n).repeat(40); };
+  const { ledger, summary } = await run(spec(undefined), adapter, 10);
+  assert.deepEqual(summary.escalated, ["n1"]);
+  assert.equal(adapter.requests.length, 2, "a new commit of the same tree does not count as work");
+  const guard = ledger.events.map((e) => e.event).find((e) => e.kind === "guard-exceeded");
+  assert.ok(guard && guard.kind === "guard-exceeded" && guard.exceeded.guard === "noProgress");
+});
+
+test("noProgress: the same failure twice after a change that touched nothing it names escalates", async () => {
+  const adapter = new ChurnAdapter([done(0.1), done(0.1), done(0.1), done(0.1)]);
+  adapter.onTask = (n) => { adapter.head = String(n).repeat(40); adapter.tree = String(n + 4).repeat(40); adapter.changed = ["notes/run.md"]; };
+  const { ledger, summary } = await run(checked(), adapter, 20);
+  assert.deepEqual(summary.escalated, ["n1"]);
+  assert.equal(adapter.requests.length, 2, "the agent rewrote its note twice; the third try is not made");
+  const guard = ledger.events.map((e) => e.event).find((e) => e.kind === "guard-exceeded");
+  assert.ok(guard && guard.kind === "guard-exceeded");
+  assert.equal(guard.exceeded.guard, "noProgress");
+  assert.match(guard.exceeded.detail ?? "", /^validate->implement: the same failure twice, and the change in between touched nothing it names; last failure: ls docs\/expected\.md exited 1/);
+});
+
+test("noProgress: the same failure after a change to what it names, or a different failure, is still work", async () => {
+  const s = checked();
+  s.pipeline.guards = { maxRounds: 2, maxHops: 40 };
+  const maxRounds = async (adapter: ChurnAdapter) => {
+    const { ledger } = await run(s, adapter, 30);
+    const guard = ledger.events.map((e) => e.event).find((e) => e.kind === "guard-exceeded");
+    assert.ok(guard && guard.kind === "guard-exceeded");
+    assert.equal(guard.exceeded.guard, "maxRounds");
+    assert.equal(adapter.requests.length, 3);
+  };
+  const near = new ChurnAdapter([done(0.1), done(0.1), done(0.1)]);
+  near.onTask = (n) => { near.head = String(n).repeat(40); near.tree = String(n + 4).repeat(40); near.changed = ["docs/other.md"]; };
+  await maxRounds(near);
+
+  const moving = new ChurnAdapter([done(0.1), done(0.1), done(0.1)]);
+  moving.onTask = (n) => { moving.head = String(n).repeat(40); moving.tree = String(n + 4).repeat(40); moving.changed = ["notes/run.md"]; moving.check = { ...moving.check, stderr: `expected.md: line ${n} is wrong` }; };
+  await maxRounds(moving);
+});
+
+test("a failure's signature ignores how long it took and where its output went; its names are the files and test classes it mentions", async () => {
+  const { failureSignature, failureNames, changeTouchesFailure } = await import("./controller.js");
+  const a = "./gradlew test exited 1:\nFAILED dev.shed.AccountTest.rejects()\nBUILD FAILED in 1m 3s\n\nfull output: evidence/n1/validate-r1.log";
+  const b = "./gradlew test exited 1:\nFAILED dev.shed.AccountTest.rejects()\nBUILD FAILED in 58s\n\nfull output: evidence/n1/validate-r2.log";
+  assert.equal(failureSignature(a), failureSignature(b));
+  assert.notEqual(failureSignature(a), failureSignature(a.replace("rejects", "accepts")));
+  const names = failureNames(`${a}\nsee file:///ws/build/reports/index.html\nsrc/main/kotlin/dev/shed/Account.kt:14: unresolved`);
+  assert.ok(names.includes("dev/shed/AccountTest"));
+  assert.ok(names.includes("src/main/kotlin/dev/shed/Account.kt"));
+  assert.deepEqual(failureNames("./gradlew test exited 1:\njava.lang.IllegalStateException: boom"), [], "a command and an exception name no file");
+  assert.ok(!names.some((n) => n.includes("evidence/") || n.includes("index.html")));
+  assert.equal(changeTouchesFailure(["dev/shed/AccountTest"], ["src/test/kotlin/dev/shed/AccountTest.kt"]), true);
+  assert.equal(changeTouchesFailure(["dev/shed/AccountTest"], ["src/main/kotlin/dev/shed/Account.kt"]), true, "the same package");
+  assert.equal(changeTouchesFailure(["docs/expected.md"], ["notes/run.md"]), false);
+  assert.equal(changeTouchesFailure(["docs/expected.md"], ["docs/expected.md"]), true);
+});
+
 test("noProgress: off lets maxRounds decide; a workspace that cannot say is never escalated on; a reopen starts fresh", async () => {
   const off = spec(undefined);
   off.pipeline.guards = { maxRounds: 2, maxHops: 20, noProgress: "off" };

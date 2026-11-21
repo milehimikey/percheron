@@ -29,6 +29,13 @@ export interface NodePipelineState {
    */
   loopbacks?: Record<string, string>;
   /**
+   * Per loop-back edge out of a check, the failure the work was last sent back
+   * with (a hash of it, timings taken out) and the commit the workspace was on.
+   * The same failure on the next pass, after a change that touched nothing the
+   * failure names, is also no progress.
+   */
+  failures?: Record<string, { signature: string; commit: string }>;
+  /**
    * Reopen generation: incremented each time a human reopens the node after
    * an escalation. Rounds restart per generation, and the generation is part
    * of every idempotency key so a reopened round 0 is a NEW dispatch, not the

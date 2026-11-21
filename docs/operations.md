@@ -181,6 +181,22 @@ closing sentence for the round (`percheron graph <spec> runs --node <key>`, or t
 `summary` on the `exited` event): an agent handed a failure that is not its to fix
 usually says so. Fix the cause, then `retry` or `reopen`. Either starts the count again.
 
+Two things count as no change besides an untouched workspace. The same content committed
+again (an amend, an empty commit) is no change: the guard compares what the workspace
+holds, not which commit it is on. And when a check sends the work back twice with exactly
+the same failure, and what the agent changed in between touched nothing that failure names
+(no file it mentions, no file beside one, no class of a failing test), the agent redid its
+work instead of answering the failure:
+
+```
+ESCALATED: no progress on validate->implement: the same failure twice, and the change in between touched nothing it names; last failure: ...
+```
+
+The failure is compared whole, with only timings left out, so a failure that moved to
+another line or another value is a new failure. A failure that names no file at all is
+never held against a change. Both rules lean toward letting the work go on: `maxRounds`
+is still there behind them.
+
 This looks only at steps that write to the workspace, and only at a workspace that is a
 git checkout the adapter can reach. Where it cannot see, it does nothing, and `maxRounds`
 is the limit as before. `guards.noProgress: off` in the spec turns it off.
