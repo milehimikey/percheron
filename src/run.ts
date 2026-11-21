@@ -183,14 +183,24 @@ function sandboxAdapter(cfg: Record<string, unknown>, spec: EngagementSpec, spec
 
 export async function buildRuntime(
   specFile: string,
-  opts: { log?: (line: string) => void } = {},
+  opts: {
+    log?: (line: string) => void;
+    /**
+     * Run a different engagement on this spec's adapters, ledger and state
+     * directory: the pipeline self-test's, built from the spec just loaded.
+     */
+    rewrite?: (spec: EngagementSpec) => { spec: EngagementSpec; provider: Provider<unknown> };
+  } = {},
 ): Promise<Runtime> {
   const abs = resolve(specFile);
   const specDir = dirname(abs);
-  const { spec, warnings } = await loadSpecFile(abs);
+  const loaded = await loadSpecFile(abs);
+  const rewritten = opts.rewrite?.(loaded.spec);
+  const spec = rewritten?.spec ?? loaded.spec;
+  const warnings = loaded.warnings;
   const log = opts.log ?? ((l: string) => process.stderr.write(`[percheron ${new Date().toISOString().slice(11, 19)}] ${l}\n`));
 
-  const provider = providerFor(spec);
+  const provider = rewritten?.provider ?? providerFor(spec);
   const upstream: Array<UpstreamSource & { specFile: string }> = [];
   for (const entry of spec.upstream ?? []) upstream.push(await upstreamSource(entry, spec.name));
   // The provider's config is opaque and path-bearing: resolve it where the spec lives.

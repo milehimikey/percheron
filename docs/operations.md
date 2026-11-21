@@ -131,6 +131,38 @@ node changed, or is a lint failure, is never re-run.
 ready, no provider hold on the node, and a free slot. A held node is never dispatched; the
 reason is shown in `run --plan`.
 
+## Before the first real run in a new environment
+
+`percheron selftest <spec> [--nodes <n>] [--base <branch>]` sends a trivial node through
+every step kind the spec uses, on the spec's own adapters, roles, models and ledger, with
+as many nodes at once as `scheduling.maxConcurrent` allows. Run it on a new machine, a new
+sandbox image or a new set of credentials before real work is dispatched. A fault found
+here costs a few cents; the same fault found by real work costs a round per node.
+
+What it keeps from the spec and what it replaces:
+
+| In the spec | In the self-test |
+|---|---|
+| Step ids, kinds, parallel groups, roles, adapters, models | Kept |
+| An agent step's contract | A writing step creates and commits one file; a read-only step runs `git log` and `git diff` and hands in what the real step hands in |
+| A check's commands | Never run. Each is replaced by a probe that its program exists in the environment (`./gradlew`, `terraform`). A check may apply a plan; the self-test must not |
+| A human gate | Passed straight through and listed as not exercised |
+| Routes on failure | Every failure stops the node: a fault is reported, not worked round |
+
+It prints one line per step with how many nodes got through it and, where one did not, the
+first thing that went wrong, in the agent's or the check's own words. Exit code 0 means
+every node got through every step.
+
+It runs real agents, so it spends a little (a few cents per agent step per node). With an
+adapter that pushes, its branches (`selftest/<stamp>/selftest-<n>`, cut from the base the
+engagement's nodes use, or `--base`) stay on the remote: delete them afterwards. It runs as
+its own engagement, `<name>-selftest-<stamp>`, so its events are in the ledger and the
+graph beside the real ones and can be asked about the same way.
+
+What it does not show: that a check's commands pass, that a gate's observer hears from the
+forge, or that the real contracts can be followed. It shows that every kind of step can
+start, do the least a step of its kind does, and hand in.
+
 ## Sent back with nothing changed
 
 When a step fails and its route goes back to an earlier step, the controller notes what

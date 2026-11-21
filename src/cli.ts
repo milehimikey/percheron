@@ -16,6 +16,7 @@
  *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--from <decision-id>] [--by <name>]
  *   percheron precedent-retire <engagement.yaml> <rule-id> --reason "<why>" [--by <name>]
  *   percheron stop     <engagement.yaml>
+ *   percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]
  *   percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]
  *
  * validate: static spec validation — ok/issues with severity, exact field path
@@ -39,6 +40,7 @@ import { join } from "node:path";
 
 import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-loader.js";
 import { formatRows, graphAsk, graphQuestions } from "./graph.js";
+import { selftestPlan, selftestReport, type SelftestPlan } from "./selftest.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
 import { readPidFile, removePidFile, stopPid, writePidFile } from "./pidfile.js";
 import { buildRuntime, type Runtime } from "./run.js";
@@ -60,9 +62,58 @@ const USAGE = [
   "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--from <decision-id>] [--by <name>]   (a standing rule; controller stopped)",
   "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (controller stopped)",
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
+  "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
   "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
   "",
 ].join("\n");
+
+/**
+ * Run the pipeline self-test for this spec: its own adapters, roles, models
+ * and concurrency, a trivial node through every step kind. Real agents run,
+ * so it spends a little and, with an adapter that pushes, leaves branches.
+ * Exit 0 when every node got through every step.
+ */
+async function selftest(file: string, args: string[]): Promise<number> {
+  const quiet = () => {};
+  // The real engagement is read once for where its work starts from.
+  const real = await buildRuntime(file, { log: quiet });
+  const graph = await real.controller.plan().catch(() => undefined);
+  const base = flag(args, "--base") ?? graph?.nodes.map((n) => n.meta["base"]).find((b) => !!b) ?? "main";
+  const count = flag(args, "--nodes");
+  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  let plan: SelftestPlan | undefined;
+  const rt = await buildRuntime(file, {
+    rewrite: (spec) => (plan = selftestPlan(spec, { stamp, base, ...(count ? { nodes: Number(count) } : {}) })),
+  });
+  if (!plan) throw new Error("selftest: the spec could not be rewritten");
+  process.stderr.write(`[percheron] self-test ${rt.spec.name}: ${plan.branches.length} node(s) from ${base}, ledger ${rt.ledgerPath}\n`);
+  await rt.controller.plan();
+  const summary = await rt.controller.runUntilSettled({ pollMs: Number(flag(args, "--poll-ms") ?? 5000), maxTicks: 2000 });
+  const { nodes, events } = await rt.ledger.load();
+  const results = selftestReport(rt.spec, nodes, events);
+  process.stdout.write(
+    formatRows(
+      results.map((r) => ({
+        step: r.step,
+        kind: r.kind,
+        role: r.role ?? "",
+        result: r.failed ? "FAILED" : r.notReached ? "not reached" : "ok",
+        nodes: `${r.passed}/${r.passed + r.failed + r.notReached}`,
+        problem: r.problem ?? "",
+      })),
+      160,
+    ),
+  );
+  if (plan.skipped.length) {
+    process.stdout.write("\nnot exercised:\n");
+    for (const sk of plan.skipped) process.stdout.write(`  ${sk.step}: ${sk.why}\n`);
+  }
+  const spend = nodes.reduce((a, n) => a + (n.spend.usd ?? 0), 0);
+  process.stdout.write(`\nbranches used (delete them on the remote when done): ${plan.branches.join(", ")}\n`);
+  const ok = summary.done.length === plan.branches.length;
+  process.stdout.write(`\n${ok ? "self-test passed" : "SELF-TEST FAILED"}: ${summary.done.length}/${plan.branches.length} node(s) through every step, spend $${spend.toFixed(2)}, engagement ${rt.spec.name}\n`);
+  return ok ? 0 : 1;
+}
 
 /**
  * Ask the graph a named question about this engagement. It reads the spec for
@@ -496,6 +547,8 @@ async function main(argv: string[]): Promise<number> {
       return stop(file);
     case "graph":
       return graph(file, rest);
+    case "selftest":
+      return selftest(file, rest);
     default:
       process.stderr.write(USAGE);
       return 2;
