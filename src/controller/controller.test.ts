@@ -921,3 +921,72 @@ test("a reopen names the person who did it", async () => {
   const reopened = ledger.events.map((e) => e.event).filter((e) => e.kind === "reopened").at(-1);
   assert.deepEqual(reopened, { kind: "reopened", nodeKey: "n1", summary: "try again", by: { kind: "actor", id: "human/mikey" } });
 });
+
+
+/** An adapter whose workspace answers git: `head` is the commit it is on, `dirty` what is not committed. */
+class GitAdapter extends ScriptedAdapter {
+  head = "a".repeat(40);
+  dirty = "";
+  /** Called as each task is created, so a test can move the workspace between rounds. */
+  onTask: (n: number) => void = () => {};
+  override async createTask(request: TaskRequest): Promise<TaskRef> {
+    const ref = await super.createTask(request);
+    this.onTask(this.requests.length);
+    return ref;
+  }
+  override async exec(_ws: WorkspaceRef, command: string[]) {
+    const out = command.join(" ") === "git rev-parse HEAD" ? `${this.head}\n` : command[1] === "status" ? this.dirty : "";
+    return { exitCode: 0, stdout: out, stderr: "", durationMs: 0 };
+  }
+}
+
+test("noProgress: work sent back twice with no change to the workspace escalates instead of using up its rounds", async () => {
+  const adapter = new GitAdapter([failed(0.1), failed(0.1), failed(0.1), failed(0.1)]);
+  const { ledger, summary } = await run(spec(undefined), adapter, 10);
+  assert.deepEqual(summary.escalated, ["n1"]);
+  assert.equal(adapter.requests.length, 2, "the second identical failure is where it stops, with maxRounds at 5");
+  const events = ledger.events.map((e) => e.event);
+  const guard = events.find((e) => e.kind === "guard-exceeded");
+  assert.ok(guard && guard.kind === "guard-exceeded");
+  assert.equal(guard.exceeded.guard, "noProgress");
+  assert.match(guard.exceeded.detail ?? "", /^implement->implement: sent back twice with no change to the workspace/);
+  const escalated = events.find((e) => e.kind === "escalated");
+  assert.ok(escalated && escalated.kind === "escalated");
+  assert.match(escalated.summary, /^no progress on implement->implement/);
+});
+
+test("noProgress: a new commit, or an uncommitted change, between rounds is progress", async () => {
+  const committed = new GitAdapter([failed(0.1), failed(0.1), failed(0.1), done(0.1)]);
+  committed.onTask = (n) => { committed.head = String(n).repeat(40); };
+  assert.deepEqual((await run(spec(undefined), committed, 10)).summary.done, ["n1"]);
+  assert.equal(committed.requests.length, 4);
+
+  const edited = new GitAdapter([failed(0.1), failed(0.1), done(0.1)]);
+  edited.onTask = (n) => { edited.dirty = ` M file${n}.kt\n`; };
+  assert.deepEqual((await run(spec(undefined), edited, 10)).summary.done, ["n1"]);
+});
+
+test("noProgress: off lets maxRounds decide; a workspace that cannot say is never escalated on; a reopen starts fresh", async () => {
+  const off = spec(undefined);
+  off.pipeline.guards = { maxRounds: 2, maxHops: 20, noProgress: "off" };
+  const a1 = new GitAdapter([failed(0.1), failed(0.1), failed(0.1), failed(0.1)]);
+  const r1 = await run(off, a1, 10);
+  assert.equal(a1.requests.length, 3, "three tries: the first and two loop-backs");
+  const g1 = r1.ledger.events.map((e) => e.event).find((e) => e.kind === "guard-exceeded");
+  assert.ok(g1 && g1.kind === "guard-exceeded" && g1.exceeded.guard === "maxRounds");
+
+  // The plain scripted adapter's exec answers nothing: not a git checkout as far as the controller can tell.
+  const blind = new ScriptedAdapter([failed(0.1), failed(0.1), done(0.1)]);
+  assert.deepEqual((await run(spec(undefined), blind, 10)).summary.done, ["n1"]);
+
+  const adapter = new GitAdapter([failed(0.1), failed(0.1), failed(0.1), done(0.1)]);
+  const ledger = new MemLedger();
+  const c = new Controller(spec(undefined), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 6; i++) await c.tick();
+  assert.deepEqual((await c.summary()).escalated, ["n1"]);
+  await c.reopen("n1", "the cause was outside the work and is fixed", { by: "mikey" });
+  assert.equal(ledger.nodes.get("n1")!.loopbacks, undefined);
+  for (let i = 0; i < 6; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"], "after a person looked, the same workspace gets its two tries again");
+});

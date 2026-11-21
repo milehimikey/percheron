@@ -80,6 +80,8 @@ and for asking questions across engagements.
 |---|---|
 | `GET /v1/graph` | where the projection stands: `position` (last event applied), `head` (last event stored), counts, the last error |
 | `POST /v1/graph/rebuild` | empties the graph and reads every event again |
+| `GET /v1/graph/ask` | the questions the graph answers by name |
+| `GET /v1/graph/ask/{name}?engagement=<name>` | one named question about one engagement, with `node` or `class` where the question needs it. Rows, plus `position` and `head`. `percheron graph <spec> <question>` is the same call from the CLI |
 
 Two layers are written.
 

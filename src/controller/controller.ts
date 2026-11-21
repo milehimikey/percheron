@@ -679,6 +679,7 @@ export class Controller {
     state.stepId = null;
     state.round = 0;
     delete state.rounds;
+    delete state.loopbacks; // a person has looked: the same workspace is now a fresh start, not a lack of progress
     state.generation = (state.generation ?? 0) + 1;
     state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
     state.hops = 0;
@@ -1903,8 +1904,53 @@ export class Controller {
         await this.guardExceeded(node, state, "maxRounds", this.spec.pipeline.guards.maxRounds, taken, edge);
         return;
       }
+      // Sent back along this edge before, and the workspace is exactly as it was then: the
+      // agent did nothing about the failure, so judging the same work again can only repeat.
+      const work = await this.workState(node, state, target);
+      if (work) {
+        const seen = (state.loopbacks ??= {});
+        if (seen[edge] === work) {
+          const why = (state.refs["lastCheckFailure"] ?? "").split("\n").find((l) => l.trim())?.trim().slice(0, 200);
+          await this.guardExceeded(node, state, "noProgress", 1, 2, `${edge}: sent back twice with no change to the workspace${why ? `; last failure: ${why}` : ""}`);
+          return;
+        }
+        seen[edge] = work;
+      }
     }
     await this.enterStep(node, state, target);
+  }
+
+  /**
+   * A hash of the node's workspace as it stands: the commit it is on and
+   * whatever is not committed yet. Null when the guard is off, when the step
+   * the work goes back to does not write to the workspace (a read-only step's
+   * product is its artifacts, which this does not see), or when the workspace
+   * cannot say (not a git checkout, or the adapter cannot reach it). Null
+   * means the guard does not act: it never escalates on what it cannot see.
+   */
+  private async workState(node: WorkNode, state: NodePipelineState, target: string): Promise<string | null> {
+    if (this.spec.pipeline.guards.noProgress === "off") return null;
+    const step = this.steps.get(target);
+    if (!step || step.kind !== "agent" || step.readOnly) return null;
+    const role = this.spec.roles[step.role];
+    if (!role) return null;
+    try {
+      const adapter = this.adapter(role.adapter);
+      const ws = await adapter.provisionWorkspace(node.key, {
+        ...(state.refs["branch"] ? { branch: state.refs["branch"] } : {}),
+        ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
+      });
+      const head = await adapter.exec(ws, ["git", "rev-parse", "HEAD"], { timeoutMs: 30_000 });
+      const commit = head.stdout.trim();
+      if (head.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(commit)) return null;
+      const status = await adapter.exec(ws, ["git", "status", "--porcelain"], { timeoutMs: 30_000 });
+      const diff = await adapter.exec(ws, ["git", "diff", "HEAD"], { timeoutMs: 30_000 });
+      if (status.exitCode !== 0 || diff.exitCode !== 0) return null;
+      const { createHash } = await import("node:crypto");
+      return createHash("sha256").update(commit).update("\0").update(status.stdout).update("\0").update(diff.stdout).digest("hex").slice(0, 16);
+    } catch {
+      return null;
+    }
   }
 
   private async enterStep(
@@ -1925,7 +1971,7 @@ export class Controller {
   private async guardExceeded(
     node: WorkNode,
     state: NodePipelineState,
-    guard: "maxRounds" | "maxHops" | "budget" | "timeout",
+    guard: "maxRounds" | "maxHops" | "budget" | "timeout" | "noProgress",
     limit: number,
     actual: number,
     detail?: string,
@@ -1935,7 +1981,11 @@ export class Controller {
       nodeKey: node.key,
       exceeded: { guard, limit, actual, nodeKey: node.key, ...(detail ? { detail } : {}) },
     });
-    await this.escalate(node, state, `guard ${guard} exceeded${detail ? ` on ${detail}` : ""}: ${actual} vs limit ${limit}`);
+    await this.escalate(
+      node,
+      state,
+      guard === "noProgress" ? `no progress on ${detail ?? "a loop-back"}` : `guard ${guard} exceeded${detail ? ` on ${detail}` : ""}: ${actual} vs limit ${limit}`,
+    );
   }
 
   /**
@@ -2041,7 +2091,7 @@ export class Controller {
       ...(this.spec.engagement?.mode ? { mode: this.spec.engagement.mode } : {}),
       roles,
       steps,
-      guards: { ...this.spec.pipeline.guards } as Record<string, number>,
+      guards: { ...this.spec.pipeline.guards } as Record<string, number | string>,
       ...(this.spec.budgets ? { budgets: this.spec.budgets as Record<string, unknown> } : {}),
       ...(this.spec.scheduling?.maxConcurrent !== undefined ? { maxConcurrent: this.spec.scheduling.maxConcurrent } : {}),
     };

@@ -16,6 +16,7 @@
  *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--from <decision-id>] [--by <name>]
  *   percheron precedent-retire <engagement.yaml> <rule-id> --reason "<why>" [--by <name>]
  *   percheron stop     <engagement.yaml>
+ *   percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]
  *
  * validate: static spec validation — ok/issues with severity, exact field path
  *   and the fixing action. Exit 0 ok (warnings allowed), 1 errors, 2 usage.
@@ -36,7 +37,8 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { formatIssues, validateSpecFile } from "./controller/spec-loader.js";
+import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-loader.js";
+import { formatRows, graphAsk, graphQuestions } from "./graph.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
 import { readPidFile, removePidFile, stopPid, writePidFile } from "./pidfile.js";
 import { buildRuntime, type Runtime } from "./run.js";
@@ -58,8 +60,44 @@ const USAGE = [
   "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--from <decision-id>] [--by <name>]   (a standing rule; controller stopped)",
   "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (controller stopped)",
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
+  "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
   "",
 ].join("\n");
+
+/**
+ * Ask the graph a named question about this engagement. It reads the spec for
+ * the ledger service's address and the engagement's name and starts nothing:
+ * no adapters, no provider, so it needs none of their credentials.
+ */
+async function graph(file: string, args: string[]): Promise<number> {
+  const { spec } = await loadSpecFile(file);
+  if (!spec.ledger?.remote) {
+    process.stderr.write("percheron: graph: this engagement keeps its ledger in a file; the graph is kept by the ledger service (`ledger.remote`)\n");
+    return 2;
+  }
+  const valued = ["--node", "--class"];
+  const question = args.filter((a, i) => !a.startsWith("--") && a !== file && !valued.includes(args[i - 1] ?? ""))[0];
+  if (!question) {
+    const questions = await graphQuestions(spec.ledger.remote);
+    process.stdout.write(formatRows(questions.map((q) => ({ question: q.name, needs: q.needs.map((n) => `--${n}`).join(" "), about: q.about })), 140));
+    return 0;
+  }
+  const values: Record<string, string> = {};
+  for (const name of valued) {
+    const v = flag(args, name);
+    if (v) values[name.slice(2)] = v;
+  }
+  const answer = await graphAsk(spec.ledger.remote, spec.name, question, values);
+  if (args.includes("--json")) {
+    process.stdout.write(`${JSON.stringify(answer, null, 2)}\n`);
+    return 0;
+  }
+  process.stdout.write(formatRows(answer.rows));
+  if (answer.position !== null && answer.head !== null && answer.position < answer.head) {
+    process.stderr.write(`percheron: graph: the graph is ${answer.head - answer.position} event(s) behind the ledger; this answer may be out of date\n`);
+  }
+  return 0;
+}
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
@@ -456,6 +494,8 @@ async function main(argv: string[]): Promise<number> {
       return precedentRetire(file, rest);
     case "stop":
       return stop(file);
+    case "graph":
+      return graph(file, rest);
     default:
       process.stderr.write(USAGE);
       return 2;

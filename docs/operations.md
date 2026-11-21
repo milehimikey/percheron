@@ -129,6 +129,51 @@ node changed, or is a lint failure, is never re-run.
 ready, no provider hold on the node, and a free slot. A held node is never dispatched; the
 reason is shown in `run --plan`.
 
+## Sent back with nothing changed
+
+When a step fails and its route goes back to an earlier step, the controller notes what
+the node's workspace looked like: the commit it is on and anything not yet committed. If
+the same edge is taken again and the workspace is exactly as it was, the agent did nothing
+about the failure it was handed. Judging the same work a third time can only say the same
+thing, so the node escalates there:
+
+```
+ESCALATED: no progress on validate->implement: sent back twice with no change to the workspace; last failure: ...
+```
+
+The usual cause is a failure the work cannot fix: a tool the sandbox lacks, a check that
+looks for the wrong thing, a reviewer that cannot write its findings. Read the agent's
+closing sentence for the round (`percheron graph <spec> runs --node <key>`, or the
+`summary` on the `exited` event): an agent handed a failure that is not its to fix
+usually says so. Fix the cause, then `retry` or `reopen`. Either starts the count again.
+
+This looks only at steps that write to the workspace, and only at a workspace that is a
+git checkout the adapter can reach. Where it cannot see, it does nothing, and `maxRounds`
+is the limit as before. `guards.noProgress: off` in the spec turns it off.
+
+## Asking the graph
+
+With the ledger in the ledger service and a graph database beside it (see
+`server/README.md`), `percheron graph <spec>` lists the questions the graph answers by
+name, and `percheron graph <spec> <question>` asks one about this engagement:
+
+| Question | Answers |
+|---|---|
+| `nodes` | every work item: state, runs, rounds, reopens, escalations, spend |
+| `stuck` | work items that need a person, with the last thing recorded about each |
+| `repeated-failures` | checks that failed the same way more than once, and how many commits fell between |
+| `cost` | runs and spend per role, model and step, and how many runs did not end done |
+| `timeline --node <key>` | what happened to one work item, in order |
+| `runs --node <key>` | each run on one work item: who, exit, cost, what the agent said, the commit |
+| `decisions` | decisions by class: made, confirmed, overruled, waiting |
+| `rulings --class <class>` | what a person ruled on that class of question, in every engagement |
+
+`--json` gives the rows with `position` and `head`: the last event the graph had read and
+the last one the store held. The graph is built from the ledger and can be behind it; the
+command says so when it is. Nothing the controller decides depends on the graph, so a
+graph that is down or behind never stops a run. The command needs `PERCHERON_LEDGER_TOKEN`
+if the service has one, and no adapter credentials.
+
 ## What a node's end states mean
 
 **DONE.** The node routed to `node-done`, which in the usual pipeline means the human gate

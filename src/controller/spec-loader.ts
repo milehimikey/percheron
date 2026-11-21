@@ -434,13 +434,16 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
       }
     }
     let guards: EngagementSpec["pipeline"]["guards"] | null = null;
-    if (ctx.only("pipeline.guards", pl["guards"], ["maxRounds", "maxHops"], ["maxRounds", "maxHops"])) {
+    if (ctx.only("pipeline.guards", pl["guards"], ["maxRounds", "maxHops", "noProgress"], ["maxRounds", "maxHops"])) {
       const g = pl["guards"];
       const okR = isPosInt(g["maxRounds"]);
       const okH = isPosInt(g["maxHops"]);
       if (!okR && g["maxRounds"] !== undefined) ctx.error("pipeline.guards.maxRounds", "must be a positive integer", "e.g. `maxRounds: 2` — findings loops before escalation.");
       if (!okH && g["maxHops"] !== undefined) ctx.error("pipeline.guards.maxHops", "must be a positive integer", "e.g. `maxHops: 12` — total step transitions a node may make.");
-      if (okR && okH) guards = { maxRounds: g["maxRounds"] as number, maxHops: g["maxHops"] as number };
+      const np = g["noProgress"];
+      const okN = np === undefined || np === "escalate" || np === "off";
+      if (!okN) ctx.error("pipeline.guards.noProgress", "must be `escalate` or `off`", "`escalate` (the default) stops a node that is sent back twice with no change to its workspace.");
+      if (okR && okH && okN) guards = { maxRounds: g["maxRounds"] as number, maxHops: g["maxHops"] as number, ...(np ? { noProgress: np as "escalate" | "off" } : {}) };
     }
 
     const steps: StepSpec[] = [];

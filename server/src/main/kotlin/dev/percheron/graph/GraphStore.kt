@@ -60,6 +60,12 @@ class GraphStore(private val driver: Driver) : AutoCloseable {
             )
         }
 
+    /** One read. The statement is one of the named questions, never a caller's text. */
+    fun ask(cypher: String, params: Map<String, Any?>): List<Map<String, Any?>> =
+        driver.session().use { s ->
+            s.executeRead { tx -> tx.run(cypher, Values.value(params)).list { row -> row.keys().associateWith { k -> row[k].asObject() } } }
+        }
+
     /** Empties the store, position included, in pieces small enough for a small heap. */
     fun clear() {
         driver.session().use { s ->

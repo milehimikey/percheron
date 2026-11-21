@@ -23,6 +23,12 @@ export interface NodePipelineState {
   /** Loop-backs per edge (`"validate->implement": 2`) — what guards.maxRounds bounds. */
   rounds?: Record<string, number>;
   /**
+   * Per loop-back edge, a hash of the workspace as it stood when the edge was
+   * last taken (the commit, and anything not yet committed). The same hash on
+   * the next pass means nothing changed in between: what guards.noProgress acts on.
+   */
+  loopbacks?: Record<string, string>;
+  /**
    * Reopen generation: incremented each time a human reopens the node after
    * an escalation. Rounds restart per generation, and the generation is part
    * of every idempotency key so a reopened round 0 is a NEW dispatch, not the
@@ -155,7 +161,7 @@ export type LedgerEvent =
       mode?: string;
       roles: Array<{ role: string; adapter: string; model?: string }>;
       steps: Array<{ id: string; kind: string; role?: string }>;
-      guards?: Record<string, number>;
+      guards?: Record<string, number | string>;
       budgets?: Record<string, unknown>;
       maxConcurrent?: number;
     }

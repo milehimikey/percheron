@@ -147,6 +147,14 @@ export interface Guards {
   maxRounds: number;
   /** Total step transitions a node may execute (adopted from OpenRig). */
   maxHops: number;
+  /**
+   * What happens when work is sent back to a writing step along the same
+   * loop-back edge twice and the workspace has not changed in between: the
+   * agent was given a failure it did nothing about, so a third verdict on the
+   * same work would only repeat. `escalate` (the default) stops there and
+   * asks a person; `off` lets `maxRounds` run its course.
+   */
+  noProgress?: "escalate" | "off";
 }
 
 export interface BudgetSpend {
@@ -161,7 +169,7 @@ export interface BudgetSpend {
  * not an exception — guard exhaustion is an expected, routable outcome.
  */
 export interface GuardExceeded {
-  guard: "maxRounds" | "maxHops" | "budget" | "timeout";
+  guard: "maxRounds" | "maxHops" | "budget" | "timeout" | "noProgress";
   limit: number;
   actual: number;
   nodeKey: string;

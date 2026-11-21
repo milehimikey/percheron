@@ -280,6 +280,7 @@ Three things work differently from the local adapter:
 | `exits` | no | If present, must be exactly `[done, handoff, blocked, failed]`. Declarative confirmation only. |
 | `guards.maxRounds` | yes | Positive integer. Retries permitted per loop-back edge. |
 | `guards.maxHops` | yes | Positive integer. Total step transitions in one traversal. |
+| `guards.noProgress` | no | `escalate` (default) or `off`. With `escalate`, a node sent back to a writing step along the same loop-back edge twice, with no change to its workspace in between, escalates at the second pass instead of using up `maxRounds`. See [operations](operations.md#sent-back-with-nothing-changed). |
 | `steps` | yes | A non-empty list. Ids are unique. `node-done` and `escalate` are route keywords and may not be step ids. |
 
 Every step has `id`, `kind` and `on`. `on` maps each exit the kind can produce to a step

@@ -421,6 +421,8 @@ class GraphTranslator {
                     "choice" to choice,
                     "choiceText" to d["options"]?.firstOrNull { it.text("id") == choice }?.text("text"),
                     "options" to d["options"]?.toString(),
+                    "optionIds" to d["options"]?.map { it.text("id") ?: "" },
+                    "optionTexts" to d["options"]?.map { it.text("text") ?: "" },
                     "confidence" to d.text("confidence"),
                     "reversibility" to d.text("reversibility"),
                     "scopeLevel" to d["scope"]?.text("level"),
@@ -485,8 +487,15 @@ class GraphTranslator {
         r["ruledBy"]?.let { link(Labels.RULING, key, "by", it, e, "observed", out) }
         val status = if (outcome == "overrule") "overruled" else "confirmed"
         out += Write(
-            "MATCH (d:Decision {key: \$key}) SET d.status = \$status, d.ruledAt = \$at, d.choice = coalesce(\$choice, d.choice)",
-            mapOf("key" to decision, "status" to status, "at" to e.at.toString(), "choice" to r.text("replacementChoice").takeIf { outcome == "overrule" }),
+            // An overrule puts the person's choice on the record: one of the options weighed, or one they wrote themselves.
+            "MATCH (d:Decision {key: \$key}) SET d.status = \$status, d.ruledAt = \$at, d.choice = coalesce(\$choice, d.choice), " +
+                "d.choiceText = CASE WHEN \$choice IS NULL THEN d.choiceText ELSE coalesce(\$ownText, " +
+                "[i IN range(0, size(coalesce(d.optionIds, [])) - 1) WHERE d.optionIds[i] = \$choice | d.optionTexts[i]][0], d.choiceText) END",
+            mapOf(
+                "key" to decision, "status" to status, "at" to e.at.toString(),
+                "choice" to r.text("replacementChoice").takeIf { outcome == "overrule" },
+                "ownText" to r["replacementOption"]?.text("text").takeIf { outcome == "overrule" },
+            ),
         )
     }
 

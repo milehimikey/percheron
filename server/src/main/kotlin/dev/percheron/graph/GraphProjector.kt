@@ -79,6 +79,9 @@ class GraphProjector(
         thread?.interrupt()
     }
 
+    /** Asks the graph a named question. Null when there is no graph to ask. */
+    fun ask(question: Question, params: Map<String, Any?>): List<Map<String, Any?>>? = store?.ask(question.cypher, params)
+
     fun status(): Map<String, Any?> {
         val s = store ?: return mapOf("enabled" to enabled, "connected" to false, "error" to lastError)
         val head = runCatching { engine.latestToken().get().position().orElse(-1) }.getOrNull()

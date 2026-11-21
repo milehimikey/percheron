@@ -234,6 +234,49 @@ class GraphProjectionTest {
         assertEquals(0, count("MATCH (r:Run) WHERE r.exit IS NULL RETURN count(r)"))
     }
 
+    private fun ask(name: String, vararg more: Pair<String, String>) = store.ask(GraphQuestions.named(name)!!.cypher, mapOf("engagement" to eng) + more)
+
+    @Test
+    fun `every named question runs, and answers what it says it answers`() {
+        project()
+        val nodes = ask("nodes").single()
+        assertEquals("my-account", nodes["node"])
+        assertEquals("done", nodes["state"])
+        assertEquals(4L, nodes["runs"])
+        assertEquals(1L, nodes["escalations"])
+
+        val repeated = ask("repeated-failures").single()
+        assertEquals(2L, repeated["times"])
+        assertEquals("validate", repeated["step"])
+
+        val timeline = ask("timeline", "node" to "my-account")
+        assertEquals("dispatched", timeline.first()["kind"])
+        assertEquals("gate-cleared", timeline.last()["kind"])
+
+        assertEquals(4, ask("runs", "node" to "my-account").size)
+        assertEquals(1L, ask("decisions").single()["overruled"])
+
+        val ruling = ask("rulings", "class" to "api-shape").single()
+        assertEquals("overrule", ruling["outcome"])
+        assertEquals("bad input", ruling["choice"])
+        assertEquals("human/owner", ruling["by"])
+        assertEquals(true, ruling["here"])
+        assertTrue(ask("stuck").isEmpty(), "a finished work item needs nobody")
+        assertTrue(ask("cost").isNotEmpty())
+    }
+
+    @Test
+    fun `the questions about cost and stuck work read the newer events`() {
+        project(told + listOf(ev("""{"kind":"escalated","nodeKey":"a","summary":"no progress on verify->write"}"""), NODE_STATE to """{"nodeKey":"a","stepId":null,"round":1,"hops":2,"spend":{"usd":3.75},"refs":{},"terminal":"escalated","escalatedAt":"verify"}"""))
+        val cost = ask("cost")
+        assertEquals(listOf("critic" to 2.5, "implementer" to 1.25), cost.map { it["role"] to it["usd"] })
+        assertEquals(1L, cost.first { it["role"] == "implementer" }["notDone"])
+        val stuck = ask("stuck").single()
+        assertEquals("a", stuck["node"])
+        assertEquals("verify", stuck["at"])
+        assertEquals("no progress on verify->write", stuck["summary"])
+    }
+
     @Test
     fun `an event with no engagement that is not a fact writes nothing`() {
         assertTrue(translator.translate(Stored(1, NODE_STATE, Instant.EPOCH, null, json.readTree("""{"nodeKey":"x"}"""))).isEmpty())
