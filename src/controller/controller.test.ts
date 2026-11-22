@@ -348,7 +348,13 @@ class ExecAdapter extends ScriptedAdapter {
   constructor(script: TaskResult[], private readonly execs: Record<string, Array<{ exitCode: number; stdout?: string }>>) {
     super(script);
   }
+  /** Bases git does not know by their bare name in this workspace, as in a sandbox's clone. */
+  remoteOnly: string[] = [];
   override async exec(_ws: WorkspaceRef, command: string[]) {
+    // Asking whether a ref exists is answered from `remoteOnly`, not from the script.
+    if (command.slice(0, 4).join(" ") === "git rev-parse --quiet --verify") {
+      return { exitCode: this.remoteOnly.includes((command[4] ?? "").replace("^{commit}", "")) ? 1 : 0, stdout: "", stderr: "", durationMs: 0 };
+    }
     const next = this.execs[command[0] ?? ""]?.shift();
     if (!next) return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
     return { exitCode: next.exitCode, stdout: next.stdout ?? "", stderr: "", durationMs: 0 };
@@ -621,6 +627,7 @@ test("a check that names {base} is given the commit the branch left its base at,
   for (let i = 0; i < 12; i++) await c.tick();
   assert.deepEqual((await c.summary()).done, ["n1"]);
   assert.deepEqual(seen, [
+    ["git", "rev-parse", "--quiet", "--verify", "main^{commit}"],
     ["git", "merge-base", "HEAD", "main"],
     ["git", "rev-parse", "main"],
     ["sh", "check.sh", "n1", sha],
@@ -1320,6 +1327,35 @@ test("symbols: a finished node's touched declarations are recorded, under the co
     symbols: [{ ref: { kind: "symbol", id: "github/o/r/shed/Door#open()." }, name: "open", kind: "function", path: "src/Door.kt", lines: [4, 6], within: { kind: "symbol", id: "github/o/r/shed/Door#" } }],
   });
   assert.ok(adapter.asked.some((c) => c.join(" ") === "git diff --unified=0 --merge-base main -- *.kt"));
+});
+
+test("a base the workspace knows only as origin/<base> is read under that name: the pin, the node's diff and its symbols", async () => {
+  // A sandbox's clone has a local branch for the default branch alone. A feature-branch base is there as origin/<base>.
+  const based: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", dependsOn: [], meta: { base: "feature/x" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  class Remote extends KotlinAdapter {
+    override async exec(ws: WorkspaceRef, command: string[]) {
+      if (command.slice(0, 4).join(" ") === "git rev-parse --quiet --verify") {
+        this.asked.push(command);
+        return { exitCode: command[4] === "feature/x^{commit}" ? 1 : 0, stdout: "", stderr: "", durationMs: 0 };
+      }
+      return super.exec(ws, command);
+    }
+  }
+  const s = pipelineWithCheck();
+  s.symbols = { languages: ["kotlin"] };
+  s.pipeline.steps[1] = { id: "validate", kind: "check", run: [["sh", "check.sh", "{base}"]], on: { done: "critique", failed: "implement" } };
+  const adapter = new Remote([done(0.1), done(0.1)]);
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider: based, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 12; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+  const lines = adapter.asked.map((a) => a.join(" "));
+  assert.ok(lines.includes("git merge-base HEAD origin/feature/x"));
+  assert.ok(lines.includes("git diff --unified=0 --merge-base origin/feature/x -- *.kt"));
+  assert.equal(lines.some((l) => l.startsWith("git ") && / feature\/x( |$)/.test(l) && !l.includes("--verify")), false);
+  const event = ledger.events.map((e) => e.event).find((e) => e.kind === "symbols-touched");
+  assert.ok(event && event.kind === "symbols-touched" && event.base === "feature/x");
 });
 
 test("symbols: nothing is asked or recorded without the setting; over the limit the rest are counted; a failure does not stop the node", async () => {

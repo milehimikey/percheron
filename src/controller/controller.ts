@@ -1889,8 +1889,26 @@ export class Controller {
    * compared against a branch that had moved under them. `tip` is where the
    * base branch stands now.
    */
-  private async pinBase(adapter: Adapter, ws: WorkspaceRef, state: NodePipelineState): Promise<{ pinned?: string; tip?: string }> {
+  /**
+   * The node's base as a name git knows in this workspace. A sandbox's clone
+   * has a local branch only for the repository's default branch; any other
+   * base is there as `origin/<base>` alone, and asking git for the bare name
+   * fails. The bare name is tried first, so a worktree beside a local base
+   * still reads the local one.
+   */
+  private async baseRef(adapter: Adapter, ws: WorkspaceRef, state: NodePipelineState): Promise<string> {
     const base = state.refs["base"] ?? "main";
+    if (base.startsWith("origin/")) return base;
+    const known = async (ref: string) => {
+      const res = await adapter.exec(ws, ["git", "rev-parse", "--quiet", "--verify", `${ref}^{commit}`]).catch(() => null);
+      return !!res && res.exitCode === 0;
+    };
+    if (await known(base)) return base;
+    return (await known(`origin/${base}`)) ? `origin/${base}` : base;
+  }
+
+  private async pinBase(adapter: Adapter, ws: WorkspaceRef, state: NodePipelineState): Promise<{ pinned?: string; tip?: string }> {
+    const base = await this.baseRef(adapter, ws, state);
     const sha = async (argv: string[]) => {
       const res = await adapter.exec(ws, argv).catch(() => null);
       const out = res && res.exitCode === 0 ? res.stdout.trim() : "";
@@ -1905,7 +1923,7 @@ export class Controller {
   /** Files the node changed against its base, working tree included; empty when git cannot say. */
   private async changedFiles(adapter: Adapter, ws: WorkspaceRef, state: NodePipelineState): Promise<string[]> {
     // Against where the branch left its base, not where the base is now: a base that moved is not this node's change.
-    const base = state.refs["base"] ?? "main";
+    const base = await this.baseRef(adapter, ws, state);
     const res = await adapter.exec(ws, ["git", "diff", "--name-only", "--merge-base", base]).catch(() => null);
     if (!res || res.exitCode !== 0) return [];
     return res.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -2265,6 +2283,7 @@ export class Controller {
         ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
       });
       const base = state.refs["base"] ?? "main";
+      const baseRef = await this.baseRef(adapter, ws, state);
       const head = (await adapter.exec(ws, ["git", "rev-parse", "HEAD"], { timeoutMs: 30_000 })).stdout.trim();
       // The commit under the id the adapter gave it, when that is the commit the branch is on.
       const known = state.refs["commit"];
@@ -2273,7 +2292,7 @@ export class Controller {
       const max = cfg.max ?? 300;
       for (const language of cfg.languages) {
         const endings = SYMBOL_LANGUAGES[language] ?? [];
-        const diff = await adapter.exec(ws, ["git", "diff", "--unified=0", "--merge-base", base, "--", ...endings.map((e) => `*${e}`)], { timeoutMs: 60_000 });
+        const diff = await adapter.exec(ws, ["git", "diff", "--unified=0", "--merge-base", baseRef, "--", ...endings.map((e) => `*${e}`)], { timeoutMs: 60_000 });
         if (diff.exitCode !== 0) {
           this.log(`${node.key}: symbols not recorded: git diff against ${base} exited ${diff.exitCode}`);
           return;
