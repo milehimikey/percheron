@@ -66,6 +66,8 @@ is what escalation is for. A later conformance audit of all 34 toolshed slices f
 code defect in the 16 that ran the full pipeline and one in a first-bench slice that had no
 reviewer or critic. Details in
 [docs/benchmark-toolshed-2026-10.md](https://github.com/milehimikey/percheron/blob/main/docs/benchmark-toolshed-2026-10.md).
+In November the same five slices and a new seven-slice feature ran on one AWS machine:
+[docs/benchmark-toolshed-2026-11.md](https://github.com/milehimikey/percheron/blob/main/docs/benchmark-toolshed-2026-11.md).
 
 ## Not yet
 

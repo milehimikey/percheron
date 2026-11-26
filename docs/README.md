@@ -19,7 +19,9 @@ Read in this order if you are new:
 7. [Enterprise options](enterprise-options.md). What would change when an organisation
    runs percheron: Bedrock for the model credential, Fargate or AgentCore for sandboxes.
    Recorded, not built.
-8. [Benchmark: toolshed, October 2026](benchmark-toolshed-2026-10.md). The one real run so
-   far, with numbers and what it changed.
+8. [Benchmark: toolshed, October 2026](benchmark-toolshed-2026-10.md). The first real
+   run, on a laptop, with numbers and what it changed.
+9. [Benchmark: a cloud machine, November 2026](benchmark-toolshed-2026-11.md). The same
+   five slices again on one AWS machine, then a new feature of seven slices.
 
 Version: these pages describe percheron 0.0.4. The spec format is `0.2` and will change.
