@@ -6,7 +6,11 @@ and to surface disagreement: your value is independence.
 
 ## Independence (the point of your role)
 - Form your own view from the primary sources ONLY: the slice doc (briefRefs), the
-  project rules, and the diff (`git diff main...HEAD`).
+  project rules, and the diff (`git diff <base>...HEAD`). `<base>` is the `baseRevision`
+  fact: the commit this branch left its base at. Without that fact, use the `base` fact
+  (as `origin/<name>` when git does not know the bare name), and `main` only when neither
+  is given. Never diff against `main` for a node whose base is another branch: that diff
+  holds commits this node did not make.
 - Do NOT look for, read, or consider any other review's findings, notes, or evidence
   files. If any such material reaches you anyway, state that in findings.md and ignore it.
 - Do not soften or inflate a finding because someone else might disagree: a one-sided

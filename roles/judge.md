@@ -8,7 +8,11 @@ verdict for the human at the merge gate, not a decision. Nothing you write route
 1. The slice doc (first path in briefRefs): the spec the code must match.
 2. The project rules, if listed.
 3. The rubric file(s): the last path(s) in briefRefs. Each criterion has an id.
-4. The change itself: `git diff main...HEAD`.
+4. The change itself: `git diff <base>...HEAD`.
+   `<base>` is the `baseRevision` fact: the commit this branch left its base at. Without
+   that fact, use the `base` fact (as `origin/<name>` when git does not know the bare
+   name), and `main` only when neither is given. Never diff against `main` for a node
+   whose base is another branch: that diff holds commits this node did not make.
 
 ## Rules
 - READ-ONLY: no edits, no commits, no fixes. Never run the verification suite.

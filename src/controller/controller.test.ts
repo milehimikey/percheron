@@ -1358,6 +1358,26 @@ test("a base the workspace knows only as origin/<base> is read under that name: 
   assert.ok(event && event.kind === "symbols-touched" && event.base === "feature/x");
 });
 
+test("a judging role is told the commit the node's branch left its base at, not only the base's name", async () => {
+  // Role contracts diff against this fact. A feature-branch base by name also holds commits the node did not make.
+  class Pinned extends ScriptedAdapter {
+    override async exec(_ws: WorkspaceRef, command: string[]) {
+      const out = command.slice(0, 3).join(" ") === "git merge-base HEAD" ? `${"a".repeat(40)}\n` : "";
+      return { exitCode: 0, stdout: out, stderr: "", durationMs: 0 };
+    }
+  }
+  const adapter = new Pinned([done(0.1), done(0.1)]);
+  const s = pipelineWithCheck();
+  const critiqueStep = s.pipeline.steps[2];
+  if (critiqueStep?.kind === "agent") critiqueStep.readOnly = true;
+  const { summary } = await run(s, adapter, 12);
+  assert.deepEqual(summary.done, ["n1"]);
+  const critique = adapter.requests.find((r) => r.role === "critic");
+  assert.equal(critique?.context.facts["baseRevision"], "a".repeat(40));
+  // The one that writes the change is not asked: nothing is run in its workspace before it starts.
+  assert.equal(adapter.requests.find((r) => r.role === "implementer")?.context.facts["baseRevision"], undefined);
+});
+
 test("symbols: nothing is asked or recorded without the setting; over the limit the rest are counted; a failure does not stop the node", async () => {
   const plain = new KotlinAdapter([done(0.1)]);
   const off = spec(undefined);

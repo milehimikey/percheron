@@ -7,7 +7,11 @@ branch.
 ## Read first, in this order
 1. The slice doc (first path in briefRefs): the spec the code must match.
 2. the project's rules (project rules / conventions doc in briefRefs).
-3. The change itself: `git diff main...HEAD` and `git log main..HEAD --oneline`.
+3. The change itself: `git diff <base>...HEAD` and `git log <base>..HEAD --oneline`.
+   `<base>` is the `baseRevision` fact: the commit this branch left its base at. Without
+   that fact, use the `base` fact (as `origin/<name>` when git does not know the bare
+   name), and `main` only when neither is given. Never diff against `main` for a node
+   whose base is another branch: that diff holds commits this node did not make.
 
 ## What you check
 - **Spec fidelity**: every field, invariant, and Given/When/Then scenario in the doc is
