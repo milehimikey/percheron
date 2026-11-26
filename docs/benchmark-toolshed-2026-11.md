@@ -1,8 +1,9 @@
 # Benchmark: percheron on a cloud machine, November 2026
 
-Two runs on toolshed, the same project as the [October benchmark](benchmark-toolshed-2026-10.md),
+Three runs on toolshed, the same project as the [October benchmark](benchmark-toolshed-2026-10.md),
 with percheron moved off the laptop. The first repeated five slices October had already
 built, so the two could be compared. The second built a feature nobody had built before.
+The third repeated the five slices again with nobody watching.
 
 ## What changed since October
 
@@ -169,10 +170,70 @@ its pipeline has no decision step, and the owner's rulings went in as reopen not
   critic and judge contracts diff against it.
 - `selftest` takes a relative spec path.
 
+## The unattended rerun
+
+The same five slices a third time, on the fixed pipeline, started and then left alone. A
+loop on the machine ran the controller, and was to stop the machine when nothing was left
+to run or after ten hours. The owner's only part was merging pull requests on GitHub.
+
+| | October rerun (laptop) | November rerun (cloud) | Unattended rerun (cloud) |
+|---|---|---|---|
+| Slices merged | 5 of 5 | 5 of 5 | 5 of 5 |
+| Escalations | 0 | 8 | 0 |
+| Agent tasks | not recorded as one number | 110 | 35 |
+| Agent spend | $10.65 | $37.88 | $12.46 |
+| Spend per slice | $1.46 to $3.26 | $5.05 to $12.58 | $1.24 to $3.57 |
+| Check runs | | | 15: 10 passed, 5 failed |
+| Wall clock | 84 minutes | over 3 hours | 2 hours 36 minutes, 04:21 to 06:57 UTC |
+
+| Role | Runs | Did not end done | Spend | Average wall time |
+|---|---|---|---|---|
+| implementer (sonnet) | 15 | 0 | $4.22 | 80 s |
+| reviewer (sonnet) | 10 | 2 | $1.99 | 30 s |
+| critic (opus) | 10 | 5 | $6.25 | 73 s |
+
+### What the run showed
+
+**It ran to the end without a person at the machine.** No node escalated, no command was
+typed after the start, and the machine stopped itself about a minute after the last gate
+cleared. The loop's last lines read `done 5 · parked 0 · pending 0`, then
+`ended: nothing left to run`, and AWS recorded the stop as started from inside the instance.
+
+**With the pipeline faults gone, the cloud costs about what the laptop did.** $12.46
+against October's $10.65, and a third of the first cloud rerun. `my-account`, which took
+$12.58 before its check order was written down, took $3.57.
+
+**Every verdict that was not done was a real finding.** The critic sent work back five
+times and the reviewer twice: two projections that logged nothing per event, a scenario
+with no test of its own, and two blockers where an event delivered a second time put a
+view back into an older state. None was a role that could not do its work.
+
+**Time went to validate, not to agents.** Agent runs took about 30 to 80 seconds. A full
+validate took 17 to 28 minutes with three running. Three of the five failed checks were
+ktlint: two test names over the line length and one function signature. Two of those were
+only reported after the tests had run for 17 and 25 minutes. A fourth was an Axon Server
+test container that timed out in a test the slice did not touch. One was a real test bug.
+
+**A Gradle lock is still shared somewhere.** Two implementers reported that their one
+allowed `ktlintFormat` could not run because another Gradle process held the cache lock.
+One of those slices then failed validate on formatting. The per-sandbox Gradle home fixed
+the checks but not this.
+
+**The merge gate is the only wait a person adds.** Pull requests waited between 2 and 39
+minutes for a merge. A controller with every node parked exits, so the loop started it
+again every two minutes to see the merge.
+
+### What it left open
+
+- Run ktlint before the tests in validate, so a formatting failure costs a minute.
+- Find the Gradle lock the implementer's sandbox still shares.
+- Nothing tells the owner when a pull request is waiting or a node has escalated. In this
+  run nothing escalated, so the ten-hour limit was not tested.
+
 ## What it did not show
 
-Every run here was watched from a laptop, start to finish. A run with nobody watching has
-not been done. Two controllers on one engagement have not been tried. A decision step has
+The unattended run had nothing go wrong, so what happens to a run nobody is watching when
+a node escalates is still unknown. Two controllers on one engagement have not been tried. A decision step has
 not run in a real engagement, so the part of the graph that links a decision to the
 document it is about holds nothing real yet. It is still one project, one language and one
-model vendor. Twelve nodes across two runs is not hundreds.
+model vendor. Seventeen nodes across three runs is not hundreds.
