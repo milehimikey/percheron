@@ -15,7 +15,9 @@ The adapter builds one prompt per task. It is short on purpose. The agent is tol
   names them, then whatever the provider supplies, for em the slice document and the
   project's constitution;
 - a few named facts, such as `branch`, `base`, `tracking`, and after a failed round
-  `lastValidateFailure`, the verdict on the previous attempt;
+  `lastValidateFailure`, the verdict on the previous attempt. A read-only task also gets
+  `baseRevision`, the commit its branch left its base at: what the node changed is
+  `git diff <baseRevision>...HEAD`, whatever the base branch is;
 - whether it is read-only, or that writes outside the current directory are denied and
   swept;
 - the artifacts it must write and where, one file per declared kind;

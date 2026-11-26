@@ -1431,6 +1431,7 @@ export class Controller {
       const context: NodeContext = await this.deps.provider.nodeContext(this.providerConfig, node);
       context.briefRefs = [...this.specBriefs(), ...context.briefRefs, ...step.rubricRefs];
       this.humanNote(state, context);
+      await this.reviewBase(adapter, ws, state, context);
       context.facts["rubrics"] = step.rubrics.join(",");
       state.activeTask = await adapter.createTask({
         idempotencyKey: this.taskKey(node, state, step.id),
@@ -1514,6 +1515,7 @@ export class Controller {
       if (lastFail) context.facts["lastValidateFailure"] = lastFail;
       this.humanNote(state, context);
       // Work sent back because an earlier engagement changed is redone on that engagement's new result.
+      if (step.readOnly) await this.reviewBase(adapter, ws, state, context);
       const { pinned, tip } = lastFail?.includes(UPSTREAM_CHANGED) ? await this.pinBase(adapter, ws, state) : {};
       if (lastFail && pinned && tip && pinned !== tip) {
         const base = state.refs["base"] ?? "main";
@@ -1651,6 +1653,7 @@ export class Controller {
       const context = await this.deps.provider.nodeContext(this.providerConfig, node);
       context.briefRefs = [...this.specBriefs(), ...context.briefRefs];
       this.humanNote(state, context);
+      if (m.readOnly) await this.reviewBase(adapter, ws, state, context);
       this.decisionBrief(m, context);
       const inputs = await this.decisionInputs(node, state, m.id, adapter, context);
       const ref = await adapter.createTask({
@@ -2458,6 +2461,19 @@ export class Controller {
   private humanNote(state: NodePipelineState, context: NodeContext): void {
     const note = state.refs["humanNote"];
     if (note) context.facts["humanNote"] = note;
+  }
+
+  /**
+   * What a read-only role diffs against: the commit the node's branch left its
+   * base at, as the `baseRevision` fact. Read-only steps are the ones that
+   * judge a change: reviewers, critics, judges. The `base` fact is a branch name; on
+   * a feature-branch base it also holds commits the node did not make, and in
+   * a sandbox git may know it only as `origin/<base>`. Nothing is added when
+   * git cannot say.
+   */
+  private async reviewBase(adapter: Adapter, ws: WorkspaceRef, state: NodePipelineState, context: NodeContext): Promise<void> {
+    const { pinned } = await this.pinBase(adapter, ws, state);
+    if (pinned) context.facts["baseRevision"] = pinned;
   }
 
   private async transitionBusiness(

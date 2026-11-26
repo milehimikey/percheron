@@ -36,7 +36,7 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-loader.js";
 import { formatRows, graphAsk, graphQuestions } from "./graph.js";
@@ -73,7 +73,9 @@ const USAGE = [
  * so it spends a little and, with an adapter that pushes, leaves branches.
  * Exit 0 when every node got through every step.
  */
-async function selftest(file: string, args: string[]): Promise<number> {
+async function selftest(given: string, args: string[]): Promise<number> {
+  // The spec is built twice and the first build changes directory: a relative path is settled here, once.
+  const file = resolve(given);
   const quiet = () => {};
   // The real engagement is read once for where its work starts from.
   const real = await buildRuntime(file, { log: quiet });
