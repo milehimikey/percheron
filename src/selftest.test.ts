@@ -92,7 +92,10 @@ class Obliging implements Adapter {
   requests: TaskRequest[] = [];
   constructor(private readonly broken: string[] = [], private readonly missing: string[] = []) {}
   info() {
-    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const] };
+    return {
+      id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const],
+      guarantees: { readOnly: "harness" as const, budgetUsd: "harness" as const, maxTurns: "harness" as const, deadline: "harness" as const, cancel: true, workspaceConfinement: "harness" as const },
+    };
   }
   async provisionWorkspace(nodeKey: string): Promise<WorkspaceRef> {
     return { id: nodeKey, kind: "worktree", location: `/ws/${nodeKey}` };

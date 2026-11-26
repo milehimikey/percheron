@@ -14,6 +14,9 @@ import type { TaskRef } from "./adapter.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, SourcePin } from "./decision.js";
 import type { Ref } from "./core.js";
 
+/** Why the controller stopped waiting on a task it could not stop. */
+export type AbandonReason = "timeout" | "not-cancellable";
+
 export interface NodePipelineState {
   nodeKey: string;
   /** Current step id in the pipeline template, or null before first dispatch. */
@@ -49,6 +52,29 @@ export interface NodePipelineState {
   activeTask?: TaskRef;
   /** Parallel-group tasks, keyed by member step id (reviewer ‖ critic). */
   groupTasks?: Record<string, { ref: TaskRef; exit?: string }>;
+  /**
+   * Deadlines the CONTROLLER keeps, by task id: set at dispatch when the
+   * task has a wall-clock limit and its adapter cannot stop a task at one
+   * (`guarantees.deadline` below "harness"). Past it, a task still running
+   * is routed `failed` with a `timeout` violation.
+   */
+  taskDeadlines?: Record<string, { at: string; ms: number }>;
+  /**
+   * Tasks the controller gave up on that may still be running: past a
+   * deadline it keeps itself, or sent back when the adapter cannot cancel.
+   * Each is polled until it exits; its result is recorded (`abandoned-exited`)
+   * and never routed. One the adapter can no longer report on (unknown task,
+   * or a status that has failed on every poll for a day) is dropped and recorded the same way,
+   * with an `abandoned-lost` violation.
+   */
+  abandoned?: Array<{
+    ref: TaskRef;
+    stepId: string;
+    reason: AbandonReason;
+    since: string;
+    /** When `status()` began failing on every poll; cleared by one that answers. The give-up limit counts from here. */
+    failingSince?: string;
+  }>;
   spend: BudgetSpend;
   /**
    * Put back at a step by `percheron retry` and not yet let through: it takes
@@ -109,6 +135,18 @@ export type LedgerEvent =
   | { kind: "gate-rejected"; nodeKey: string; stepId: string; summary: string }
   | { kind: "guard-exceeded"; nodeKey: string; exceeded: GuardExceeded }
   | { kind: "escalated"; nodeKey: string; summary: string }
+  /**
+   * The controller stopped waiting on a task it could not stop (the adapter
+   * declares `cancel: false`, or a cancel failed). The task may still be
+   * running; whatever it produces is collected and ignored.
+   */
+  | { kind: "abandoned"; nodeKey: string; stepId: string; task: TaskRef; reason: AbandonReason; detail: string }
+  /**
+   * An abandoned task finished, or was given up on because the adapter can
+   * no longer report on it (exit `failed`, an `abandoned-lost` violation).
+   * Recorded for the trail; never routed.
+   */
+  | { kind: "abandoned-exited"; nodeKey: string; stepId: string; task: TaskRef; exit: ExitKind; artifacts: Artifact[]; violations?: string[] }
   /** A human reopened an escalated node with a recorded reason (operator action). */
   /** `stepId` is set by `percheron retry`: the node went back to that step, not to the entry. */
   /** `by` is who did it: `human/<name>` for an operator, `controller/<id>` when the controller sent the node back itself. */

@@ -29,6 +29,7 @@ import { basename, isAbsolute, join } from "node:path";
 import type { Adapter, AdapterInfo, ExecResult, TaskRef, TaskRequest, TaskResult, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
 import type { Artifact, ArtifactKind, ExitKind } from "../contracts/core.js";
 import { agentPrompt, headlessArgs, parseHeadlessResult, READ_ONLY_TOOLS } from "./headless.js";
+import { sandboxGuarantees } from "./declared.js";
 
 export interface SandboxExecOptions {
   cwd?: string;
@@ -125,6 +126,7 @@ export class SandboxAdapter implements Adapter {
       workspaceKinds: ["container"],
       maxConcurrentTasks: this.cfg.maxConcurrentTasks ?? 4,
       releaseWhenDone: !this.cfg.keepWhenDone,
+      guarantees: sandboxGuarantees({ readOnlyTools: this.cfg.readOnlyTools }),
     };
   }
 

@@ -10,7 +10,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Adapter, TaskRef, TaskRequest, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
+import type { Adapter, AdapterGuarantees, TaskRef, TaskRequest, TaskStatus, WorkspaceRef } from "../contracts/adapter.js";
 import type { WorkGraph } from "../contracts/core.js";
 import type { DecisionRecord } from "../contracts/decision.js";
 import type { Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState, UpstreamSource } from "../contracts/ledger.js";
@@ -40,14 +40,21 @@ class MemLedger implements Ledger {
 }
 
 /** Every task exits `done` with a report and whatever decision artifact the test set for its node. */
+const HARNESS: AdapterGuarantees = { readOnly: "harness", budgetUsd: "harness", maxTurns: "harness", deadline: "harness", cancel: true, workspaceConfinement: "harness" };
+
 class DecidingAdapter implements Adapter {
   requests: TaskRequest[] = [];
   cancelled: string[] = [];
+  guarantees: AdapterGuarantees = HARNESS;
+  /** While set, new tasks report `running` until their id is removed from `held`. */
+  hold = false;
+  held = new Set<string>();
   /** node key → the text of its `decision` artifact. */
   decisionText = new Map<string, string>();
   constructor(private readonly dir: string) {}
   info() {
-    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const] };
+    // A stand-in for a harness whose stops are scripted: it declares them all.
+    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const], guarantees: this.guarantees };
   }
   async provisionWorkspace(nodeKey: string): Promise<WorkspaceRef> {
     return { id: nodeKey, kind: "worktree", location: `/ws/${nodeKey}` };
@@ -55,9 +62,12 @@ class DecidingAdapter implements Adapter {
   async releaseWorkspace() {}
   async createTask(request: TaskRequest): Promise<TaskRef> {
     this.requests.push(request);
-    return { adapterId: "fake", id: String(this.requests.length) };
+    const id = String(this.requests.length);
+    if (this.hold) this.held.add(id);
+    return { adapterId: "fake", id };
   }
   async status(ref: TaskRef): Promise<TaskStatus> {
+    if (this.held.has(ref.id)) return { state: "running" };
     const request = this.requests[Number(ref.id) - 1]!;
     const file = join(this.dir, `decision-${ref.id}.md`);
     await writeFile(file, this.decisionText.get(request.context.key) ?? "[]");
@@ -68,6 +78,7 @@ class DecidingAdapter implements Adapter {
   }
   async cancel(ref: TaskRef) {
     this.cancelled.push(ref.id);
+    this.held.delete(ref.id);
   }
   async exec(_ws: WorkspaceRef, _command: string[]) {
     return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
@@ -692,4 +703,139 @@ test("claims: a controller that stops on purpose gives its nodes back at once", 
   for (let i = 0; i < 14; i++) await second.tick();
   assert.deepEqual((await second.summary()).done.sort(), ["a", "b", "c", "d"], "no waiting out a minute-long claim");
   assert.equal(adapter.for("a").length, 1, "the work the first controller started was continued, not started again");
+});
+
+/** a settles; its rerun (after an overrule) is held running; a second overrule reopens a again while that task is live. */
+async function reopenWhileRunning(guarantees?: Partial<AdapterGuarantees>) {
+  const logs: string[] = [];
+  const adapter = new DecidingAdapter(await mkdtemp(join(tmpdir(), "percheron-decisions-")));
+  if (guarantees) adapter.guarantees = { ...HARNESS, ...guarantees };
+  const ledger = new MemLedger();
+  const controller = new Controller(spec(), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: (l) => logs.push(l) });
+  await controller.plan();
+  const settle = async (ticks = 12) => { for (let i = 0; i < ticks; i++) await controller.tick(); };
+  adapter.decisionText.set("a", idFormat("uuid"));
+  await settle();
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "slug", reason: "emails" });
+  adapter.hold = true;
+  await settle(3);
+  const live = ledger.nodes.get("a")!.activeTask!;
+  assert.ok(live && adapter.held.has(live.id), "a's rerun is running");
+  await controller.rule(ID, { outcome: "overrule", replacementChoice: "uuid", reason: "back again" });
+  return { adapter, ledger, controller, logs, live, settle };
+}
+
+test("cancel: a node sent back while its task runs has that task cancelled", async () => {
+  const { adapter, ledger, live } = await reopenWhileRunning();
+  assert.deepEqual(adapter.cancelled, [live.id]);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
+  assert.equal(ledger.of("abandoned").length, 0);
+});
+
+test("cancel false: the controller does not pretend; the task is marked abandoned and its later result is ignored", async () => {
+  const { adapter, ledger, logs, live, settle } = await reopenWhileRunning({ cancel: false });
+  assert.deepEqual(adapter.cancelled, [], "cancel() is not called on an adapter that cannot cancel");
+  assert.ok(logs.some((l) => l.includes(`a: could not stop task ${live.id} (implement): fake cannot stop a task`)), logs.join("\n"));
+  assert.deepEqual(ledger.of("abandoned").map((e) => [e.task.id, e.reason, e.stepId]), [[live.id, "not-cancellable", "implement"]]);
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => a.ref.id), [live.id]);
+
+  // The abandoned task finishes `done` with the old choice. Collected, recorded, not routed, not harvested.
+  adapter.hold = false;
+  adapter.held.delete(live.id);
+  const decidedBefore = ledger.of("decided").length;
+  await settle(1);
+  assert.deepEqual(ledger.of("abandoned-exited").map((e) => [e.task.id, e.exit]), [[live.id, "done"]]);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
+  assert.equal(ledger.of("exited").filter((e) => e.nodeKey === "a").length, 1, "only the first run: the abandoned rerun's exit was never routed");
+  assert.equal(ledger.of("decided").length, decidedBefore, "its decisions were not harvested");
+  await settle();
+  assert.equal(ledger.nodes.get("a")!.terminal, "done");
+  assert.equal(ledger.of("exited").filter((e) => e.nodeKey === "a").length, 2, "then the new generation's run");
+});
+
+test("abandoned: a task the adapter no longer knows is dropped and recorded, not polled forever", async () => {
+  const { adapter, ledger, logs, live, settle } = await reopenWhileRunning({ cancel: false });
+  // The task's record is gone (a deleted state directory): status() can only throw.
+  const status = adapter.status.bind(adapter);
+  let polls = 0;
+  adapter.status = async (ref) => {
+    if (ref.id !== live.id) return status(ref);
+    polls++;
+    throw new Error(`fake: unknown task ${ref.id}`);
+  };
+  await settle(1);
+  assert.equal(polls, 1);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined, "the entry is gone");
+  const lost = ledger.of("abandoned-exited");
+  assert.deepEqual(lost.map((e) => [e.task.id, e.exit, e.artifacts.length]), [[live.id, "failed", 0]]);
+  assert.match(lost[0]!.violations?.[0] ?? "", /^abandoned-lost: the adapter no longer knows task /);
+  assert.ok(logs.some((l) => l.includes(`a: abandoned task ${live.id} (implement) dropped: abandoned-lost`)), logs.join("\n"));
+  adapter.hold = false;
+  await settle();
+  assert.equal(polls, 1, "never asked again");
+  assert.equal(ledger.nodes.get("a")!.terminal, "done", "the node went on regardless");
+});
+
+test("abandoned: a status that keeps failing is retried, then given up on after a day", async () => {
+  const { adapter, ledger, live, settle } = await reopenWhileRunning({ cancel: false });
+  const status = adapter.status.bind(adapter);
+  let polls = 0;
+  let failing = true;
+  adapter.status = async (ref) => {
+    if (ref.id !== live.id || !failing) return status(ref);
+    polls++;
+    throw new Error("fake: the server did not answer");
+  };
+  await settle(2);
+  assert.ok(polls >= 2, "an error that may pass is asked again");
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => a.ref.id), [live.id]);
+  assert.equal(ledger.of("abandoned-exited").length, 0);
+
+  const backdate = async (field: "since" | "failingSince") => {
+    const state = structuredClone(ledger.nodes.get("a")!);
+    state.abandoned![0]![field] = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    await ledger.setNodeState(state);
+  };
+  const firstFailure = ledger.nodes.get("a")!.abandoned![0]!.failingSince;
+  assert.ok(firstFailure, "the run of failures is timed from its first");
+
+  // Abandoned long ago is not failing for long: the limit counts from the first failure, not from abandonment.
+  await backdate("since");
+  await settle(1);
+  assert.equal(ledger.nodes.get("a")!.abandoned?.[0]?.failingSince, firstFailure);
+  assert.equal(ledger.of("abandoned-exited").length, 0);
+
+  // One poll that answers ends the run of failures; the next failure starts a new one.
+  await backdate("failingSince");
+  failing = false;
+  await settle(1);
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => [a.ref.id, a.failingSince]), [[live.id, undefined]], "it answered (still running): kept, and the clock cleared");
+  failing = true;
+  await settle(1);
+  assert.equal(ledger.of("abandoned-exited").length, 0, "a day-old failure before the answer does not count");
+
+  // A day of nothing but failures.
+  await backdate("failingSince");
+  const before = polls;
+  await settle(1);
+  assert.equal(polls, before + 1);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
+  assert.match(ledger.of("abandoned-exited")[0]!.violations?.[0] ?? "", /^abandoned-lost: the status of task .* could not be read for 25h \(fake: the server did not answer\)/);
+});
+
+test("abandoned: a status() that rejects with a bare string is read like any other failure", async () => {
+  const { adapter, ledger, live, settle } = await reopenWhileRunning({ cancel: false });
+  const status = adapter.status.bind(adapter);
+  let thrown: unknown = "the server did not answer";
+  adapter.status = async (ref) => {
+    if (ref.id !== live.id) return status(ref);
+    throw thrown; // not an Error: `.message` on it is undefined
+  };
+  await settle(1);
+  assert.deepEqual(ledger.nodes.get("a")!.abandoned?.map((a) => a.ref.id), [live.id], "kept and asked again; the tick did not throw");
+  assert.ok(ledger.nodes.get("a")!.abandoned![0]!.failingSince);
+  thrown = `fake: unknown task ${live.id}`;
+  await settle(1);
+  assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
+  assert.match(ledger.of("abandoned-exited")[0]!.violations?.[0] ?? "", /^abandoned-lost: the adapter no longer knows task .* \(fake: unknown task /);
 });

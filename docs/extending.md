@@ -41,12 +41,12 @@ on a local Claude Code process, a cloud session, or a CI job by swapping this la
 
 | Method | What it must do |
 |---|---|
-| `info()` | Id, version, how completion is learned (`events` or `poll`), workspace kinds, and an honest concurrency ceiling. |
+| `info()` | Id, version, how completion is learned (`events` or `poll`), workspace kinds, an honest concurrency ceiling, and `guarantees`: how each guarantee below is kept. |
 | `provisionWorkspace(key, {branch, base})` | Create or reuse the node's workspace. The local adapter cuts a git worktree on the given branch from the given base. |
 | `releaseWorkspace(ws)` | Tear it down. |
 | `createTask(request)` | Start a task. The request carries an idempotency key, the role, the model, the contract path, the node context, the workspace, read-only flag, the artifacts to produce, and limits. A repeated key must return the existing task, running or finished. |
 | `status(ref)` | Report running, or exited with a result: the exit, the artifacts found, spend, and any violations such as a budget hit or a workspace escape. |
-| `cancel(ref)` | Stop a task. |
+| `cancel(ref)` | Stop a task, if `guarantees.cancel` says it can. |
 | `exec(ws, argv, {timeoutMs})` | Run a command in the workspace and return exit code, stdout and stderr. The controller judges; the adapter only locates and executes. |
 | `recordEvidence(key, name, content)` | Optional. File a controller-produced artifact, such as a failing check's full output, with the node's evidence and return a reference. |
 
@@ -55,6 +55,37 @@ harness, not requested in the prompt. Read-only means the harness denies writes.
 record survives the controller; a fresh adapter can recover a result from disk. A process
 that died without a parseable result is reported as failed and indeterminate, never
 silently retried.
+
+### Guarantees
+
+Not every harness can keep every rule. An adapter says which it keeps, and how, in
+`info().guarantees`, and the controller holds the spec to it. Each of `readOnly`,
+`budgetUsd`, `maxTurns`, `deadline` and `workspaceConfinement` is one of:
+
+| Level | Meaning |
+|---|---|
+| `harness` | The executor prevents the breach: a denied tool, a flag the agent process stops at, a kill at the deadline. |
+| `sweep` | The adapter detects the breach after the task, undoes it where it can, and reports it in `violations`, so the task exits `failed`. For `budgetUsd`, spend is reported and compared at collect. |
+| `none` | Nothing enforces it. |
+
+`cancel` is a boolean: whether `cancel()` really stops a task.
+
+Declare what the code does. The controller cannot tell a declaration from an
+implementation, so a level stronger than the code is the one lie that gets through. The
+declarations of the shipped adapters live in `src/adapters/declared.ts`, which the loader
+reads too, so `percheron validate` can refuse a spec without building anything:
+
+| Adapter | readOnly | budgetUsd | maxTurns | deadline | cancel | confinement |
+|---|---|---|---|---|---|---|
+| `local-subagent` | harness¹ | harness | harness | harness | yes | sweep² |
+| `sandbox` | harness¹ | harness | harness | harness | yes | harness |
+
+1. `none` when the spec's `readOnlyTools` adds a write-capable tool.
+2. Deny rules prevent most stray writes, but not a script or a build tool, so the guarantee
+   rests on the sweep. `none` with `confine: false`.
+
+How a spec is held to these is in the spec reference, under
+[Guarantees](spec-reference.md#guarantees).
 
 ### A sandbox provider
 
@@ -177,3 +208,17 @@ Two things changed on the adapter contract alongside this, both optional:
 - It writes the provider's business state only at the five moments the spec declares.
 - It keeps its own pipeline state in its own ledger and never asks a seam to remember
   anything for it.
+- It checks every guarantee the spec depends on against each adapter's declaration before
+  it dispatches anything, and refuses the spec on one the adapter does not keep.
+- It never calls `cancel()` on an adapter that declares it cannot cancel. A task it would
+  have cancelled, or that a cancel failed to stop, is marked abandoned on the ledger
+  (`abandoned`); it is polled until it exits, and its result is recorded
+  (`abandoned-exited`), counted against the node's spend, and never routed.
+  An abandoned task the adapter can no longer report on is not polled forever: one it
+  calls unknown, or whose `status()` has failed on every poll for a day, is dropped and
+  recorded as an `abandoned-exited` with exit `failed` and an `abandoned-lost` violation.
+- Where an adapter's `deadline` is below `harness`, it keeps the deadline itself: a task
+  still running past it is routed `failed` with a `timeout` violation, and stopped or
+  abandoned as above. A task found finished is taken as finished, even if it is polled
+  late. An abandoned task may still be writing in the node's workspace while the retry
+  runs there; the controller cannot prevent that, and says so in its log.

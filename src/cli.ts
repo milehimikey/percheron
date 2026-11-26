@@ -39,6 +39,7 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-loader.js";
+import { formatRoleGuarantees } from "./controller/guarantees.js";
 import { formatRows, graphAsk, graphQuestions } from "./graph.js";
 import { selftestPlan, selftestReport, type SelftestPlan } from "./selftest.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
@@ -169,7 +170,8 @@ async function validate(file: string, args: string[]): Promise<number> {
       `${v.ok ? "ok" : "FAILED"}: ${file}, ${errors} error(s), ${warnings} warning(s)` +
         (v.spec ? ` · ${v.spec.name} · ${v.spec.pipeline.steps.length} step(s), entry ${v.spec.pipeline.entry}` : "") +
         "\n" +
-        (v.issues.length ? formatIssues(v.issues) + "\n" : ""),
+        (v.issues.length ? formatIssues(v.issues) + "\n" : "") +
+        (v.guarantees ? `guarantees per role (* = the spec depends on it):\n${formatRoleGuarantees(v.guarantees)}\n` : ""),
     );
   }
   return v.ok ? 0 : 1;

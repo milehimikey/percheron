@@ -6,8 +6,11 @@
  * controller has no in-session Agent tool; the CLI is the honest local
  * dispatch surface, and its flags are the guarantee layer:
  *
- *   - readOnly tasks get `--allowedTools Read Grep Glob` — the harness denies
- *     writes; the prompt never has to ask (request vs. guarantee).
+ *   - readOnly tasks get `--allowedTools Read Grep Glob` plus one write rule,
+ *     `Edit(//<artifactsDir>/**)`, scoped to the task's own evidence dir (a
+ *     reviewer must write findings.md; without the rule every review failed
+ *     on a denied write). The harness denies every other write; the prompt
+ *     never has to ask (request vs. guarantee).
  *   - write tasks get acceptEdits + an explicit tool list.
  *   - `--model` carries the role binding's model (independence is enforced by
  *     the controller before dispatch; this adapter just honors the value).
@@ -58,7 +61,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 import type {
   Adapter,
@@ -73,6 +76,7 @@ import type {
 } from "../contracts/adapter.js";
 import type { Artifact, ArtifactKind, ExitKind } from "../contracts/core.js";
 import { agentPrompt, headlessArgs, parseHeadlessResult, READ_ONLY_TOOLS } from "./headless.js";
+import { localSubagentGuarantees } from "./declared.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -162,6 +166,7 @@ export class LocalSubagentAdapter implements Adapter {
       observation: ["poll"],
       workspaceKinds: ["worktree"],
       maxConcurrentTasks: this.cfg.maxConcurrentTasks ?? 4,
+      guarantees: localSubagentGuarantees({ readOnlyTools: this.cfg.readOnlyTools, confine: this.cfg.confine }),
     };
   }
 
