@@ -14,6 +14,11 @@ your briefRefs.
 ## Rules
 - Implement ONLY this node: its package(s), its tests. Never touch another node's code,
   shared infrastructure, specs, models, or ledgers.
+- Implement ALL of this node. Where the spec names a part outside the node's main folder
+  (a button on a shared screen, an entry in a shared route file), that part is yours to
+  build too, and only that part. Before you finish, go through the spec section by section
+  and check each has something built for it; list in continuationNote.md anything you
+  could not build and why.
 - Every invariant/scenario in the spec gets a test citing its id (the project's coverage
   convention).
 - Definition of done: the node's code and its citing tests are written to the established

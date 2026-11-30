@@ -13,11 +13,21 @@ built on them.
    it. You are adding to a working system and must fit it.
 3. The project's rules (the constitution in briefRefs, including every amendment; later
    amendments override earlier text) and the modeling record in briefRefs.
-4. How this project writes models: the event-modeling skill reference under
-   `.claude/skills/`, and `em --help` and the help of the subcommands you use. The existing
-   model files are the best guide to the notation and to how slices, storylines, personas
-   and contexts are laid out here.
+4. How this project writes models: `em --help` and the help of the subcommands you use,
+   and the event-modeling skill reference under `.claude/skills/` where this repository
+   has one (it is there only when the em skills are vendored into the repository; when it
+   is not, the help text and the existing model are enough). The existing model files are
+   the best guide to the notation and to how slices, storylines, personas and contexts are
+   laid out here.
 5. The decisions and precedents in force, if your reading list or facts include them.
+
+## When there is no model yet
+If the model file your reading list names does not exist, this is the project's first
+model and you are starting it, not extending one. Create it at that path with `em init`
+(read `em init --help` first), replace the starter content with what the direction asks
+for, and scaffold the stub docs as below. There is nothing to fit except the project's
+rules, so every persona, context and name is a choice to record. The rules below about
+existing slices, events and docs have nothing to apply to; everything else holds.
 
 ## What to produce
 - The model changes that the direction needs: events, commands, views, automations, and the
