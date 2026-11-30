@@ -228,9 +228,18 @@ export async function buildRuntime(
     const rel = (p: unknown) => (typeof p === "string" ? (isAbsolute(p) ? p : resolve(specDir, p)) : undefined);
     repoRoot = rel(cfg["repoRoot"]) ?? gitToplevel(specDir);
     stateDir = rel(cfg["stateDir"]) ?? join(repoRoot, ".percheron");
+    // What the provider itself writes in the checkout is the harness's own, never a task's stray write.
+    const harnessPaths = (() => {
+      try {
+        return provider.statePaths?.(provider.parseConfig(spec.work.config)).map((p) => resolve(specDir, p)) ?? [];
+      } catch {
+        return []; // a config the provider refuses is reported at plan(), with its reason
+      }
+    })();
     const local: LocalSubagentConfig = {
       repoRoot,
       stateDir,
+      ...(harnessPaths.length ? { harnessPaths } : {}),
       ...(typeof cfg["claudeBin"] === "string" ? { claudeBin: cfg["claudeBin"] } : {}),
       ...(typeof cfg["defaultModel"] === "string" ? { defaultModel: cfg["defaultModel"] } : {}),
       ...(typeof cfg["maxConcurrentTasks"] === "number" ? { maxConcurrentTasks: cfg["maxConcurrentTasks"] } : {}),

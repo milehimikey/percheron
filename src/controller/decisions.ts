@@ -185,8 +185,9 @@ export function renderPrecedents(precedents: Precedent[], here?: string): string
         "A rule with `from` was ratified in that other engagement, for the same class of question: it holds here too unless something about this work makes it not fit, " +
         "in which case record a decision, cite the rule in its basis, and say what differs. " +
         "A `case` is what a person ruled on one earlier question of that class: follow it when your question is the same kind; " +
-        "if yours differs in a way that matters, record a decision, cite the case in its basis, and say what differs.",
-      precedents: precedents.map((p) => ({ id: p.ref.id, authority: p.authority, class: p.class, statement: p.statement, ...elsewhere(p) })),
+        "if yours differs in a way that matters, record a decision, cite the case in its basis, and say what differs. " +
+        "A rule marked `everyClass` answers its question under whatever class you would have recorded it.",
+      precedents: precedents.map((p) => ({ id: p.ref.id, authority: p.authority, class: p.class, ...(p.everyClass ? { everyClass: true } : {}), statement: p.statement, ...elsewhere(p) })),
     },
     null,
     2,
@@ -479,8 +480,8 @@ export interface NormalizeContext {
   run: Ref;
   /** The spec's closed class set; absent means any class is accepted. */
   classes?: string[];
-  /** Standing rules in force, for checking an `applies` claim. */
-  rules?: Array<{ id: string; class: string }>;
+  /** Standing rules in force, for checking an `applies` claim. `everyClass`: the rule says it holds whatever the decision's class. */
+  rules?: Array<{ id: string; class: string; everyClass?: boolean }>;
   now: string;
 }
 
@@ -527,11 +528,12 @@ export function normalizeDecisions(raw: unknown[], ctx: NormalizeContext): { rec
     if (!(REVERSIBILITY as readonly string[]).includes(r["reversibility"] as string)) return drop(`\`reversibility\` must be one of ${REVERSIBILITY.join(", ")}`);
     const level = r["scope"] === undefined ? "node" : r["scope"];
     if (level !== "node" && level !== "engagement") return drop("`scope` must be `node` or `engagement`");
-    // A claim to be applying a standing rule is kept only when that rule is in force for this class.
+    // A claim to be applying a standing rule is kept only when that rule is in force for this
+    // class, or was written to hold across classes (one mechanism turns up under several).
     let applies: string | undefined;
     if (r["applies"] !== undefined) {
       const rule = (ctx.rules ?? []).find((x) => x.id === r["applies"]);
-      if (rule && rule.class === r["class"]) applies = rule.id;
+      if (rule && (rule.class === r["class"] || rule.everyClass)) applies = rule.id;
       else dropped.push(`${label}: \`applies\` names no standing rule in force for class "${r["class"]}"; the decision is kept and goes to review`);
     }
     seen.add(r["key"]);

@@ -76,7 +76,7 @@ test("the canonical example validates with no errors and maps onto EngagementSpe
   assert.equal(s.engagement?.mode, "build");
   assert.equal(s.engagement?.goalSpec, join(repoRoot, "examples", "goal-spec.md"));
   assert.deepEqual(s.work.transitions, {
-    onDispatch: "building", onGateParked: "awaiting-merge", onGateCleared: "merged", onEscalate: "held",
+    onDispatch: "building", onGateParked: "awaiting-merge", onGateCleared: "merged", onEscalate: "held", onReopen: "planned",
   });
   assert.deepEqual(s.budgets, {
     perNodeUsd: 15, dispatchFloorUsd: 0.5, perTask: { usd: 6, maxTurns: 80, timeoutMs: 20 * 60_000 },
@@ -374,4 +374,63 @@ test("ledger.remote takes an http URL and nothing else", () => {
   assert.deepEqual(validateSpecDocument({ ...base(), ledger: { remote: "http://localhost:8090" } }, { baseDir: repoRoot }).spec?.ledger, { remote: "http://localhost:8090" });
   assert.deepEqual(paths(validateSpecDocument({ ...base(), ledger: { remote: "localhost:8090" } }, { baseDir: repoRoot })), ["ledger.remote"]);
   assert.deepEqual(paths(validateSpecDocument({ ...base(), ledger: { file: "x.json" } }, { baseDir: repoRoot })), ["ledger.file", "ledger.remote"]);
+});
+
+test("{config.*} that names a file beside the spec is written as a check finds it, from the workspace root (#53)", async () => {
+  const { mkdtemp, mkdir, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  // The spec in one directory of a repository, the model in another.
+  const root = await mkdtemp(join(tmpdir(), "percheron-paths-"));
+  await mkdir(join(root, ".git"));
+  await mkdir(join(root, "percheron"));
+  await mkdir(join(root, "model", "feature"), { recursive: true });
+  await writeFile(join(root, "model", "shop.em"), "model \"shop\"\n");
+  const load = (config: Record<string, unknown>, run: string[], adapters?: Record<string, unknown>) => {
+    const d = base();
+    (d["work"] as Record<string, unknown>)["config"] = config;
+    ((d["pipeline"] as Record<string, unknown>)["steps"] as Record<string, unknown>[])[1]!["run"] = run;
+    if (adapters) d["adapters"] = adapters;
+    const v = validateSpecDocument(d, { baseDir: join(root, "percheron") });
+    assert.deepEqual(errors(v.issues), []);
+    return (v.spec!.pipeline.steps[1] as { run: string[][] }).run[0];
+  };
+  assert.deepEqual(
+    load({ model: "../model/shop.em", engagement: "model", base: "feature/x" }, ["em validate {config.model} {config.engagement} {config.base}"]),
+    ["em", "validate", "model/shop.em", "model", "feature/x"],
+    "the model's path is read from the repository root; a slug and a branch name are left as written",
+  );
+  // A file outside the repository a workspace is a checkout of can only be named absolutely.
+  const elsewhere = await mkdtemp(join(tmpdir(), "percheron-code-"));
+  assert.deepEqual(
+    load({ model: "../model/shop.em", engagement: "e" }, ["em validate {config.model}"], { "local-subagent": { repoRoot: elsewhere } }),
+    ["em", "validate", join(root, "model", "shop.em")],
+  );
+  // A path that does not exist yet is not guessed at.
+  assert.deepEqual(load({ model: "../model/later.em", engagement: "e" }, ["em validate {config.model}"]), ["em", "validate", "../model/later.em"]);
+});
+
+test("onEscalate without onReopen is warned about: a reopened node would stay held (#50)", () => {
+  const warned = check((d) => { (d["work"] as Record<string, unknown>)["transitions"] = { onEscalate: "held" }; });
+  assert.ok(warned.ok);
+  assert.deepEqual(warned.issues.filter((i) => i.severity === "warning").map((i) => i.path), ["work.transitions.onReopen"]);
+  const fine = check((d) => { (d["work"] as Record<string, unknown>)["transitions"] = { onEscalate: "held", onReopen: "planned" }; });
+  assert.deepEqual(fine.issues, []);
+});
+
+test("whenBaseMoves names check steps to run again and a writing step for a conflict (#51)", () => {
+  const gate = (d: Record<string, unknown>) => ((d["pipeline"] as Record<string, unknown>)["steps"] as Record<string, unknown>[])[2]!;
+  const ok = check((d) => { gate(d)["whenBaseMoves"] = { recheck: "validate", conflicts: "implement" }; });
+  assert.deepEqual(errors(ok.issues), []);
+  assert.deepEqual((ok.spec!.pipeline.steps[2] as { whenBaseMoves?: unknown }).whenBaseMoves, { recheck: ["validate"], conflicts: "implement" });
+  assert.deepEqual(paths(check((d) => { gate(d)["whenBaseMoves"] = { recheck: ["implement"] }; })), ["pipeline.steps[2].whenBaseMoves.recheck"]);
+  assert.deepEqual(paths(check((d) => { gate(d)["whenBaseMoves"] = { recheck: ["validate"], conflicts: "validate" }; })), ["pipeline.steps[2].whenBaseMoves.conflicts"]);
+  assert.deepEqual(paths(check((d) => { gate(d)["whenBaseMoves"] = { conflicts: "implement" }; })), ["pipeline.steps[2].whenBaseMoves.recheck"]);
+  assert.deepEqual(paths(check((d) => { gate(d)["whenBaseMoves"] = { recheck: "validate", sometimes: true }; })), ["pipeline.steps[2].whenBaseMoves.sometimes"]);
+});
+
+test("scheduling.holdWhen takes thresholds of two or more (#55)", () => {
+  const ok = check((d) => { d["scheduling"] = { holdWhen: { escalatedAtStep: 2, unruledInClass: 3 } }; });
+  assert.deepEqual(ok.spec?.scheduling, { holdWhen: { escalatedAtStep: 2, unruledInClass: 3 } });
+  assert.deepEqual(paths(check((d) => { d["scheduling"] = { holdWhen: { escalatedAtStep: 1 } }; })), ["scheduling.holdWhen.escalatedAtStep"]);
+  assert.deepEqual(paths(check((d) => { d["scheduling"] = { holdWhen: { blocked: 2 } }; })), ["scheduling.holdWhen.blocked"]);
 });

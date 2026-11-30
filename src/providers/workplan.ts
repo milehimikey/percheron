@@ -192,6 +192,11 @@ export class WorkplanProvider implements Provider<WorkplanConfig> {
     await rename(`${path}.tmp`, path);
   }
 
+  /** The sidecar this provider rewrites as nodes change state. */
+  statePaths(config: WorkplanConfig): string[] {
+    return [statePath(config)];
+  }
+
   private async read(config: WorkplanConfig): Promise<{ plan?: Plan; problems: string[] }> {
     let text: string;
     try {

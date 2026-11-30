@@ -51,7 +51,8 @@ export interface NodePipelineState {
   lifetimeHops?: number;
   activeTask?: TaskRef;
   /** Parallel-group tasks, keyed by member step id (reviewer ‖ critic). */
-  groupTasks?: Record<string, { ref: TaskRef; exit?: string }>;
+  /** `feedback` is what a member that failed hands the next step (its findings, a named violation): kept here because members exit on different ticks. */
+  groupTasks?: Record<string, { ref: TaskRef; exit?: string; feedback?: string }>;
   /**
    * Deadlines the CONTROLLER keeps, by task id: set at dispatch when the
    * task has a wall-clock limit and its adapter cannot stop a task at one
@@ -83,7 +84,18 @@ export interface NodePipelineState {
    */
   waiting?: boolean;
   /** Set when parked at a human gate (G3) — cleared only by observed fact. */
-  parked?: { gateStepId: string; since: string };
+  /**
+   * `doneSeen` is how many nodes of the engagement were done when the gate last
+   * asked whether the base had moved (a gate with `whenBaseMoves`): it asks
+   * once on parking, then once each time another node finishes.
+   */
+  parked?: { gateStepId: string; since: string; doneSeen?: number };
+  /**
+   * The base was brought into a parked node's branch, and its checks are being
+   * run again: the check steps still to run, and the gate the node returns to
+   * when the last one passes. A check that fails takes its own `on.failed`.
+   */
+  recheck?: { steps: string[]; gate: string };
   /** External refs harvested from steps (pr URL, branch) — fed to provider transitions. */
   refs: Record<string, string>;
   /** Terminal outcome; absent while the node is live. */
@@ -335,6 +347,8 @@ export interface AcceptanceSpec {
    * so an old merge of a branch with the same name does not clear a new gate.
    */
   notBefore?: string;
+  /** The branch the node's work is merged into, when the node names one. An observer that looks for a merge looks there. */
+  base?: string;
 }
 
 export interface AcceptanceObserver {

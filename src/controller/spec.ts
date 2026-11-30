@@ -90,6 +90,18 @@ export interface HumanStepSpec {
     candidateRef: string;
     verdicts: string[];
   };
+  /**
+   * What a node parked here does when its base has moved: the adapter merges
+   * the base into the node's branch (once on parking, then each time another
+   * node of the engagement finishes). A merge that brought something in sends
+   * the node through `recheck`, check steps run in order with no agent task,
+   * and back to this gate when they pass; one that fails takes its own
+   * `on.failed`. A merge that conflicts sends the node to `conflicts` with the
+   * conflicted files named (absent: it escalates). Without this key a parked
+   * branch stays as it was cut, and two nodes that pass alone can conflict or
+   * break each other at merge.
+   */
+  whenBaseMoves?: { recheck: string[]; conflicts?: RouteTarget };
   on: Partial<Record<"done" | "failed", RouteTarget>>;
 }
 
@@ -191,6 +203,17 @@ export interface EngagementSpec {
   };
   scheduling?: {
     maxConcurrent?: number;
+    /**
+     * Stop starting new nodes when several have stopped on what is likely one
+     * question, so it is answered once and not once per node. Nodes under way
+     * finish; a node a person sent back still starts. Absent: never held.
+     */
+    holdWhen?: {
+      /** This many nodes stand escalated at the same step. */
+      escalatedAtStep?: number;
+      /** This many nodes have an unruled decision of the same class. */
+      unruledInClass?: number;
+    };
   };
   /**
    * The decision loop. `classes` is the closed set of question kinds an agent

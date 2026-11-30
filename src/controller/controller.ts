@@ -407,6 +407,10 @@ export class Controller {
   private readonly yielded = new Map<string, string>();
   /** Whether this controller has written down the graph and settings it runs with. */
   private planRecorded = false;
+  /** Why no new node is being started (`scheduling.holdWhen`), as last worked out; null when nothing holds the wave. */
+  private waveHold: string | null = null;
+  /** Nodes whose base could not be brought in at their gate, and why, so it is said once. */
+  private readonly baseTrouble = new Map<string, string>();
 
   constructor(spec: EngagementSpec, deps: ControllerDeps) {
     this.spec = spec;
@@ -492,6 +496,7 @@ export class Controller {
     }
     let progressed = false;
     const states = await this.nodeStates();
+    await this.readWaveHold(states);
     await this.readWide();
     if (this.deps.upstream?.length) {
       await this.readUpstream();
@@ -517,7 +522,7 @@ export class Controller {
       }
       if (this.deps.claims) {
         // Claim only a node there is something to do on: a gate that would clear, a node that would start, a step in progress.
-        if (state.parked && !(await this.gateReady(node, state))) continue;
+        if (state.parked && !(await this.gateReady(node, state)) && !this.baseDue(state, states)) continue;
         if (state.stepId === null && !["merged", "gap", "awaiting-merge"].includes(String(node.meta["state"])) && !(await this.dispatchable(node, states))) continue;
         const claim = await this.claim(node.key);
         if (!claim.ok) continue;
@@ -540,6 +545,8 @@ export class Controller {
         await this.deps.ledger.setNodeState(state);
         states.set(node.key, state);
         progressed = true;
+        // A node that just stopped may be the one that makes it a pattern: the nodes after it in this tick must not start into it.
+        if (this.spec.scheduling?.holdWhen) await this.readWaveHold(states);
       }
     }
     return progressed;
@@ -581,10 +588,17 @@ export class Controller {
   }
 
   /**
-   * When every pending node is unstarted and depends, directly or through
-   * other unstarted nodes, on an escalated or parked one: one line per node
-   * saying what it waits behind. Null as soon as one pending node waits for
-   * anything else (a started step, a provider hold, an earlier engagement).
+   * When no pending node can start without a person: each is unstarted and
+   * either is held itself (by the provider, or by `scheduling.holdWhen`) or
+   * depends, directly or through other unstarted nodes, on a node that is
+   * escalated, parked or held. One line per node saying what it waits on.
+   * Null as soon as one pending node waits for anything else (a started step,
+   * an earlier engagement, the provider's readiness).
+   *
+   * A provider hold counts because the graph is derived once per run: a hold
+   * the provider reported at the start cannot lift while this run goes on, so
+   * waiting on it would be waiting for ever (a run idled for two hours on
+   * three nodes em still held after a reopen).
    */
   private async blockedBehind(summary: SettleSummary): Promise<string[] | null> {
     if (summary.pending.length === 0) return null;
@@ -594,15 +608,26 @@ export class Controller {
       ...summary.escalated.map((k) => [k, "escalated"] as const),
       ...summary.parked.map((k) => [k, "parked"] as const),
     ]);
+    const unstarted = (key: string) => {
+      const s = states.get(key);
+      return !s || s.stepId === null;
+    };
+    // Held in its own right, whatever it depends on.
+    const held = new Map<string, string>();
+    for (const key of summary.pending) {
+      if (!unstarted(key)) continue;
+      const hold = byKey.get(key)?.meta["held"];
+      if (hold) held.set(key, `is held by the provider (${hold}); release it there, or name \`transitions.onReopen\` in the spec and \`percheron reopen\` it`);
+      else if (this.waveHold && !(states.get(key)?.generation ?? 0)) held.set(key, `is not started: ${this.waveHold}`);
+    }
     const memo = new Map<string, string | null>();
     const why = (key: string): string | null => {
       if (memo.has(key)) return memo.get(key) ?? null;
       memo.set(key, null); // a dependency cycle is not a reason to stop
-      const s = states.get(key);
       let found: string | null = null;
-      if (!s || s.stepId === null) {
+      if (unstarted(key)) {
         for (const dep of byKey.get(key)?.dependsOn ?? []) {
-          const state = stopped.get(dep);
+          const state = stopped.get(dep) ?? (held.has(dep) ? "held" : undefined);
           found = state ? `${dep} (${state})` : summary.pending.includes(dep) ? why(dep) : null;
           if (found) break;
         }
@@ -613,10 +638,49 @@ export class Controller {
     const lines: string[] = [];
     for (const key of summary.pending) {
       const w = why(key);
-      if (!w) return null;
-      lines.push(`${key} waits behind ${w}`);
+      if (w) lines.push(`${key} waits behind ${w}`);
+      else if (held.has(key)) lines.push(`${key} ${held.get(key)}`);
+      else return null;
     }
     return lines;
+  }
+
+  /**
+   * `scheduling.holdWhen`: whether several nodes have stopped on what is likely
+   * one question. Worked out once per tick and said once when it changes.
+   */
+  private async readWaveHold(states: Map<string, NodePipelineState>): Promise<void> {
+    const cfg = this.spec.scheduling?.holdWhen;
+    let hold: string | null = null;
+    if (cfg?.escalatedAtStep !== undefined) {
+      const at = new Map<string, string[]>();
+      for (const node of this.graph.nodes) {
+        const s = states.get(node.key);
+        if (s?.terminal !== "escalated") continue;
+        const step = s.escalatedAt ?? "(before it started)";
+        at.set(step, [...(at.get(step) ?? []), node.key]);
+      }
+      for (const [step, keys] of at) {
+        if (keys.length < cfg.escalatedAtStep) continue;
+        hold = `${keys.length} nodes stand escalated at ${step} (${keys.join(", ")}). If it is one question, answer it once and send them back together: \`percheron reopen <spec> ${keys.join(" ")} --reason "<why>" --feedback "<the answer>"\``;
+        break;
+      }
+    }
+    if (!hold && cfg?.unruledInClass !== undefined) {
+      const live = new Set(this.graph.nodes.map((n) => n.key));
+      const byClass = new Map<string, Set<string>>();
+      for (const st of foldDecisions((await this.deps.ledger.load()).events).values()) {
+        if (st.status === "superseded" || st.rulings.length > 0 || !live.has(st.originNode)) continue;
+        byClass.set(st.record.class, (byClass.get(st.record.class) ?? new Set()).add(st.originNode));
+      }
+      for (const [cls, nodes] of byClass) {
+        if (nodes.size < cfg.unruledInClass) continue;
+        hold = `${nodes.size} nodes have an unruled decision of class "${cls}" (${[...nodes].join(", ")}). Rule on them (\`percheron decisions\`), or write a standing rule for the class (\`percheron precedent-add\`)`;
+        break;
+      }
+    }
+    if (hold !== this.waveHold) this.log(hold ? `no new node is started: ${hold}` : "new nodes are started again: what held them has been dealt with");
+    this.waveHold = hold;
   }
 
   /**
@@ -649,7 +713,7 @@ export class Controller {
   }
 
   /** Ask the adapter that writes the node's work to merge the base into its branch. Throws when it cannot be asked. */
-  private async updateBase(node: WorkNode, state: NodePipelineState): Promise<{ base: string; from: string; to: string; merged: boolean; conflicts?: string[] }> {
+  private async updateBase(node: WorkNode, state: NodePipelineState): Promise<{ base: string; from: string; to: string; merged: boolean; conflicts?: string[]; mergeRef?: string }> {
     const branch = state.refs["branch"];
     if (!branch) throw new Error(`reopen: "${node.key}" has no branch yet; there is nothing to bring the base into`);
     const base = state.refs["base"] ?? "main";
@@ -672,8 +736,12 @@ export class Controller {
    *
    * A node that is under way and not escalated can be reopened too: a person
    * who stopped the controller to say something to the work has to be able to
-   * say it. Any task still running on it is cancelled first. A node that is
-   * done, or has not started, has nothing to reopen.
+   * say it. Any task still running on it is cancelled first. A node that has
+   * not started has nothing to reopen. A node that is done is reopened only
+   * when asked for by name (`done`): its work was accepted, so sending it back
+   * is a decision. It goes through the pipeline again on its branch, its gate
+   * wants an acceptance newer than the reopen, and nodes that depend on it and
+   * have not started wait until it is done again.
    *
    * `feedback` reaches every agent that works on or judges the node from here
    * on, not only the one that redoes the work: a ruling the reviewer has not
@@ -681,14 +749,12 @@ export class Controller {
    * branch up to date with its base, so a document corrected on the base is
    * what every role reads.
    */
-  async reopen(nodeKey: string, reason: string, opts: { feedback?: string | null; by?: string; updateBase?: boolean } = {}): Promise<void> {
+  async reopen(nodeKey: string, reason: string, opts: { feedback?: string | null; by?: string; updateBase?: boolean; done?: boolean } = {}): Promise<void> {
     if (!this.graph) await this.plan();
-    const node = this.graph.nodes.find((n) => n.key === nodeKey);
-    if (!node) throw new Error(`reopen: "${nodeKey}" is not a node of this engagement`);
-    const state = (await this.nodeStates()).get(nodeKey);
-    if (!state || state.terminal === "done" || (!state.terminal && state.stepId === null && !state.parked)) {
-      throw new Error(`reopen: "${nodeKey}" ${state?.terminal === "done" ? "is done" : "has not started"}; there is nothing to reopen`);
-    }
+    const refused = this.notReopenable(nodeKey, (await this.nodeStates()).get(nodeKey), opts);
+    if (refused) throw new Error(`reopen: ${refused}`);
+    const node = this.graph.nodes.find((n) => n.key === nodeKey)!;
+    const state = (await this.nodeStates()).get(nodeKey)!;
     if (state.terminal !== "escalated") await this.cancelLive(state);
     // Before anything is recorded: if the base cannot be brought in, the node is left exactly as it was.
     const based = opts.updateBase ? await this.updateBase(node, state) : undefined;
@@ -703,11 +769,10 @@ export class Controller {
       state.refs["humanNote"] = opts.feedback;
     }
     if (based) {
-      await this.deps.ledger.append({ kind: "base-updated", nodeKey, ...based });
+      await this.recordBase(nodeKey, based);
       if (!based.merged) {
         const note =
-          `The base branch ${based.base} has moved, and merging it into your branch conflicts in: ${based.conflicts?.join(", ") || "(files not named)"}. ` +
-          `Run \`git merge origin/${based.base}\`, resolve the conflicts so that both the base's changes and your work stand, and commit, before anything else.`;
+          this.conflictNote(based);
         state.refs["lastCheckFailure"] = state.refs["lastCheckFailure"] ? `${state.refs["lastCheckFailure"]}\n${note}` : note;
       }
       this.log(`${nodeKey}: base ${based.base} ${based.merged ? (based.from === based.to ? "was already in the branch" : `merged (${based.from.slice(0, 12)} -> ${based.to.slice(0, 12)})`) : `conflicts in ${based.conflicts?.length ?? 0} file(s); left for the agent`}`);
@@ -716,6 +781,74 @@ export class Controller {
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
     this.log(`${nodeKey}: REOPENED by human: ${reason}`);
+    await this.warnIfStillHeld(nodeKey);
+  }
+
+  /**
+   * Operator action: reopen several nodes with one reason and one note, for a
+   * question that stopped more than one of them. Every node is checked before
+   * any is changed, so a mistyped key reopens nothing.
+   */
+  async reopenMany(nodeKeys: string[], reason: string, opts: { feedback?: string | null; by?: string; updateBase?: boolean; done?: boolean } = {}): Promise<string[]> {
+    if (!this.graph) await this.plan();
+    const keys = [...new Set(nodeKeys)];
+    if (keys.length === 0) throw new Error("reopen: name at least one node");
+    const states = await this.nodeStates();
+    const problems = keys.map((k) => this.notReopenable(k, states.get(k), opts)).filter((p): p is string => !!p);
+    if (problems.length) throw new Error(`reopen: ${problems.join("; ")}${keys.length > 1 ? "; nothing was reopened" : ""}`);
+    for (const key of keys) await this.reopen(key, reason, opts);
+    return keys;
+  }
+
+  /** Why a node cannot be reopened as asked, or null when it can. */
+  private notReopenable(nodeKey: string, state: NodePipelineState | undefined, opts: { done?: boolean }): string | null {
+    const node = this.graph.nodes.find((n) => n.key === nodeKey);
+    if (!node) return `"${nodeKey}" is not a node of this engagement`;
+    if (!state || (!state.terminal && state.stepId === null && !state.parked)) return `"${nodeKey}" has not started; there is nothing to reopen`;
+    if (state.terminal !== "done") return null;
+    if (!opts.done) {
+      return `"${nodeKey}" is done; there is nothing to reopen. To send finished work back, say so with \`--done\`: it goes through the pipeline again on its branch, and its gate wants a new acceptance`;
+    }
+    // The controller adopts a provider's `merged` as done: without a state to move it to, the next run would finish the node again at once.
+    if (node.meta["state"] === "merged" && !this.spec.work.transitions?.onReopen) {
+      return `"${nodeKey}" is done and the provider records it as merged; the spec names no \`transitions.onReopen\`, so the next run would adopt it as done again. Add \`onReopen\` (em: planned), then reopen`;
+    }
+    return null;
+  }
+
+  /**
+   * After a node was put back: if the provider still holds it, the next run
+   * will not start it. The graph is derived again, so this is what the
+   * provider says now, after `onReopen` was applied.
+   */
+  private async warnIfStillHeld(nodeKey: string): Promise<void> {
+    let hold: string | undefined;
+    try {
+      const graph = await this.deps.provider.deriveGraph(this.providerConfig);
+      this.graph = graph;
+      hold = graph.nodes.find((n) => n.key === nodeKey)?.meta["held"];
+    } catch (err) {
+      this.log(`${nodeKey}: could not ask the provider whether it still holds the node: ${(err as Error).message}`);
+      return;
+    }
+    if (!hold) return;
+    const fix = this.spec.work.transitions?.onReopen
+      ? "release the hold in the provider"
+      : "the spec names no `transitions.onReopen`, so nothing moved it; add one (em: planned) and reopen again, or release the hold in the provider";
+    this.log(`${nodeKey}: WARNING: the provider still holds this node (${hold}), so the next run will not start it: ${fix}`);
+  }
+
+  /** What an agent is told when its base no longer merges into its branch. */
+  private conflictNote(based: { base: string; conflicts?: string[]; mergeRef?: string }): string {
+    return (
+      `The base branch ${based.base} has moved, and merging it into your branch conflicts in: ${based.conflicts?.join(", ") || "(files not named)"}. ` +
+      `Run \`git merge ${based.mergeRef ?? `origin/${based.base}`}\`, resolve the conflicts so that both the base's changes and your work stand, and commit, before anything else.`
+    );
+  }
+
+  private async recordBase(nodeKey: string, based: { base: string; from: string; to: string; merged: boolean; conflicts?: string[]; mergeRef?: string }): Promise<void> {
+    const { mergeRef: _how, ...fact } = based;
+    await this.deps.ledger.append({ kind: "base-updated", nodeKey, ...fact });
   }
 
   /**
@@ -728,8 +861,16 @@ export class Controller {
    * for it; whether the saved plan still fits is for the step's own commands
    * to refuse. A new generation, as with `reopen`. The recorded failure stays
    * as it was. Run it while the controller is stopped.
+   *
+   * `at` names another step to resume at, for a node that stopped at an agent
+   * step when what was wrong lay in a later check: the agent exited `blocked`
+   * on a harness-side fault, the fault is fixed, and running the agent again
+   * on finished work would spend a round and change nothing. It must be a
+   * step of the pipeline, and no step is skipped by it: it cannot jump past a
+   * human gate the node has not been through this time round, and it cannot
+   * name an `irreversible` step other than the one the node stopped at.
    */
-  async retry(nodeKey: string, reason: string, by?: string): Promise<string> {
+  async retry(nodeKey: string, reason: string, by?: string, opts: { at?: string } = {}): Promise<string> {
     if (!this.graph) await this.plan();
     const node = this.graph.nodes.find((n) => n.key === nodeKey);
     if (!node) throw new Error(`retry: "${nodeKey}" is not a node of this engagement`);
@@ -737,9 +878,20 @@ export class Controller {
     if (!state || state.terminal !== "escalated") {
       throw new Error(`retry: "${nodeKey}" is not escalated (${state?.terminal ?? state?.stepId ?? "never started"})`);
     }
-    const at = state.escalatedAt;
-    if (!at || !this.steps.has(at)) {
-      throw new Error(`retry: "${nodeKey}" has no step to go back to${at ? ` ("${at}" is not in the pipeline)` : " (it escalated before it started)"}; use \`percheron reopen\``);
+    const stopped = state.escalatedAt;
+    if (!stopped || !this.steps.has(stopped)) {
+      throw new Error(`retry: "${nodeKey}" has no step to go back to${stopped ? ` ("${stopped}" is not in the pipeline)` : " (it escalated before it started)"}; use \`percheron reopen\``);
+    }
+    const at = opts.at ?? stopped;
+    if (at !== stopped) {
+      const target = this.steps.get(at);
+      if (!target) throw new Error(`retry: "${at}" is not a step of this pipeline (${this.stepOrder.join(", ")})`);
+      if (target.kind === "check" && target.irreversible) {
+        throw new Error(`retry: "${at}" is irreversible; it runs again only where the node stopped at it (it stopped at ${stopped})`);
+      }
+      const between = this.stepOrder.slice(this.stepOrder.indexOf(stopped) + 1, this.stepOrder.indexOf(at) + 1);
+      const gate = between.find((id) => this.steps.get(id)?.kind === "human");
+      if (gate) throw new Error(`retry: "${at}" lies beyond the gate ${gate}, which ${nodeKey} has not been through since it stopped at ${stopped}; a retry does not pass a gate`);
     }
     this.newGeneration(state);
     state.stepId = at;
@@ -747,7 +899,8 @@ export class Controller {
     await this.deps.ledger.append({ kind: "reopened", nodeKey, summary: reason, stepId: at, by: this.human(by) });
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onReopen);
     await this.deps.ledger.setNodeState(state);
-    this.log(`${nodeKey}: RETRY of ${at} by human: ${reason}`);
+    this.log(`${nodeKey}: RETRY of ${at} by human: ${reason}${at !== stopped ? ` (it stopped at ${stopped})` : ""}`);
+    await this.warnIfStillHeld(nodeKey);
     return at;
   }
 
@@ -851,6 +1004,7 @@ export class Controller {
     delete state.waiting;
     delete state.failures;
     delete state.loopbacks; // a person has looked: the same workspace is now a fresh start, not a lack of progress
+    delete state.recheck;
     state.generation = (state.generation ?? 0) + 1;
     state.lifetimeHops = (state.lifetimeHops ?? 0) + state.hops;
     state.hops = 0;
@@ -897,7 +1051,7 @@ export class Controller {
     const candidate = state.refs[step.acceptance.candidateRef];
     const observer = this.deps.observers[step.acceptance.observer];
     if (!candidate || !observer) return !!candidate;
-    return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "", ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}) })).satisfied;
+    return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "", ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}), ...(state.refs["base"] ? { base: state.refs["base"] } : {}) })).satisfied;
   }
 
   /** A done node's workspace is given back where keeping it costs something. Best effort: a failure is logged, never the node's. */
@@ -923,7 +1077,7 @@ export class Controller {
       const classes = this.spec.decisions?.classes;
       this.wide = (await this.deps.precedents.standing())
         .filter((p) => p.authority === "standing" && !p.validTo && p.scope.ref.id !== this.spec.name)
-        .filter((p) => !classes || classes.includes(p.class));
+        .filter((p) => !classes || classes.includes(p.class) || p.everyClass);
       if (this.wideFailed) this.log("precedents: the graph answers again");
       this.wideFailed = false;
     } catch (err) {
@@ -1179,9 +1333,10 @@ export class Controller {
    * Operator action: a person writes a standing rule for a class of decision.
    * It is in force at once (the person writing it is the one ratifying it) and
    * is handed to every later dispatch. It does not reopen anything: rule on the
-   * decisions it contradicts to send their work back.
+   * decisions it contradicts to send their work back. `everyClass`: a decision
+   * of any class may be filed under it (`applies`), not only one of its own.
    */
-  async addStandingRule(input: { class: string; statement: string; by?: string; from?: string[] }): Promise<Precedent> {
+  async addStandingRule(input: { class: string; statement: string; by?: string; from?: string[]; everyClass?: boolean }): Promise<Precedent> {
     const classes = this.spec.decisions?.classes;
     if (classes && !classes.includes(input.class)) throw new Error(`precedent: class "${input.class}" is not one of the engagement's decision classes (${classes.join(", ")})`);
     if (!input.statement.trim()) throw new Error("precedent: the rule needs a statement");
@@ -1197,6 +1352,7 @@ export class Controller {
     const rule: Precedent = {
       ref: { kind: "rule", id: `${this.spec.name}/${input.class}/${n}` },
       class: input.class,
+      ...(input.everyClass ? { everyClass: true } : {}),
       scope: { level: "engagement", ref: { kind: "engagement", id: this.spec.name } },
       statement: input.statement.trim(),
       turnedOn: (input.from ?? []).map((id) => index.get(id)!.record.question),
@@ -1422,7 +1578,7 @@ export class Controller {
     const role = this.spec.roles[step.role];
     const rules = this.precedentsInForce((await this.deps.ledger.load()).events)
       .filter((p) => p.authority === "standing")
-      .map((p) => ({ id: p.ref.id, class: p.class }));
+      .map((p) => ({ id: p.ref.id, class: p.class, ...(p.everyClass ? { everyClass: true } : {}) }));
     return normalizeDecisions(raw, {
       rules,
       engagement: this.spec.name,
@@ -1553,7 +1709,7 @@ export class Controller {
         await this.advanceCheck(node, state, step);
         return;
       case "human":
-        await this.advanceHuman(node, state, step);
+        await this.advanceHuman(node, state, step, states);
         return;
       case "judge":
         await this.advanceJudge(node, state, step);
@@ -1673,6 +1829,7 @@ export class Controller {
       const lastFail = state.refs["lastCheckFailure"];
       if (lastFail) context.facts["lastValidateFailure"] = lastFail;
       this.humanNote(state, context);
+      await this.priorFindings(state, step, context);
       // Work sent back because an earlier engagement changed is redone on that engagement's new result.
       if (step.readOnly) await this.reviewBase(adapter, ws, state, context);
       const { pinned, tip } = lastFail?.includes(UPSTREAM_CHANGED) ? await this.pinBase(adapter, ws, state) : {};
@@ -1747,6 +1904,14 @@ export class Controller {
       this.log(`${node.key}: ${step.id} exit demoted to failed: ${harvest.failure}`);
     }
 
+    // What the step found is what the next step has to answer: a single step
+    // that exits `failed` hands its findings on, as a member of a group does.
+    const found = await this.keepFindings(state, step, result.artifacts);
+    if (exit === "failed" && found) {
+      const own = result.violations?.length || (harvest && "failure" in harvest) ? state.refs["lastCheckFailure"] : undefined;
+      state.refs["lastCheckFailure"] = own ? `${own}\n\n${found}` : found;
+    }
+
     // Harvest refs: a `pr` artifact's first line is the PR URL/branch ref.
     const pr = result.artifacts.find((a) => a.kind === "pr");
     if (pr) {
@@ -1813,6 +1978,7 @@ export class Controller {
       const context = await this.deps.provider.nodeContext(this.providerConfig, node);
       context.briefRefs = [...this.specBriefs(), ...context.briefRefs];
       this.humanNote(state, context);
+      await this.priorFindings(state, m, context);
       if (m.readOnly) await this.reviewBase(adapter, ws, state, context);
       this.decisionBrief(m, context);
       const inputs = await this.decisionInputs(node, state, m.id, adapter, context);
@@ -1834,10 +2000,9 @@ export class Controller {
       this.log(`${node.key}: dispatched ${m.id} (${m.role}) ‖ group of ${members.length}`);
     }
 
-    // Poll; collect exits.
-    const { readFile } = await import("node:fs/promises");
+    // Poll; collect exits. Members exit on different ticks, so what a failing
+    // member hands on is kept with its entry until the group joins.
     let allExited = true;
-    const failureFeedback: string[] = [];
     for (const m of members) {
       const entry = state.groupTasks[m.id];
       if (!entry) { allExited = false; continue; }
@@ -1852,6 +2017,7 @@ export class Controller {
         if (v) state.spend[k] = (state.spend[k] ?? 0) + v;
       }
       let exit: ExitKind = result.exit;
+      const failureFeedback: string[] = [];
       const missing = m.produces.filter((kind) => !result.artifacts.some((a) => a.kind === kind));
       if (exit !== "failed" && missing.length > 0) exit = "failed";
       if (result.violations?.length) {
@@ -1871,17 +2037,14 @@ export class Controller {
       });
       this.log(`${node.key}: ${m.id} exited ${exit} (group member)`);
       if (harvest && "records" in harvest) await this.recordDecisions(node, m, harvest);
+      const found = await this.keepFindings(state, m, result.artifacts);
       if (exit === "failed") {
-        const findings = result.artifacts.find((a) => a.kind === "findings");
-        if (findings) {
-          try {
-            const body = await readFile(findings.ref, "utf8");
-            failureFeedback.push(`${m.id} findings:\n${body.trim().split("\n").slice(0, 30).join("\n")}`);
-          } catch { /* artifact unreadable; exit already failed */ }
-        }
+        if (found) failureFeedback.push(found);
+        if (failureFeedback.length) entry.feedback = failureFeedback.join("\n\n");
       }
     }
     if (!allExited) return;
+    const failureFeedback = members.flatMap((m) => state.groupTasks?.[m.id]?.feedback ?? []);
 
     const exits = members.map((m) => state.groupTasks?.[m.id]?.exit);
     const groupExit: ExitKind = exits.includes("failed")
@@ -1946,9 +2109,19 @@ export class Controller {
       detail: details.join(" | "),
     });
     this.log(`${node.key}: check ${step.id} ${pass ? "PASS" : "FAIL"}`);
+    // Run again at a gate after the base was brought in: a pass goes to the next check, then back to the gate.
+    const recheck = state.recheck?.steps[0] === step.id ? state.recheck : undefined;
+    delete state.recheck;
     if (escalate) {
       // The command said the failure is not the work's: no route, no round, no agent task.
       await this.escalate(node, state, `check ${step.id}: ${escalate}`);
+      return;
+    }
+    if (recheck && pass) {
+      const rest = recheck.steps.slice(1);
+      if (rest.length) state.recheck = { steps: rest, gate: recheck.gate };
+      else this.log(`${node.key}: still passes with its base brought in; back to ${recheck.gate}`);
+      await this.enterStep(node, state, rest[0] ?? recheck.gate);
       return;
     }
     const target = step.on[pass ? "done" : "failed"];
@@ -2138,6 +2311,7 @@ export class Controller {
     node: WorkNode,
     state: NodePipelineState,
     step: HumanStepSpec,
+    states: Map<string, NodePipelineState>,
   ): Promise<void> {
     const signOff = step.acceptance.observer === SIGN_OFF;
     const builtIn = isBuiltInGate(step.acceptance.observer);
@@ -2174,12 +2348,12 @@ export class Controller {
       this.log(`${node.key}: parked at ${step.id}: ${step.gate.summary}${signOff ? " (clear it with `percheron accept`)" : step.acceptance.observer === DECISIONS_RULED ? " (clears when every decision this node made has a ruling)" : ""}`);
       return;
     }
-    if (signOff) return; // only `acceptGates` clears it
+    if (signOff) return void (await this.baseMoved(node, state, step, states)); // only `acceptGates` clears it
     if (step.acceptance.observer === DECISIONS_RULED) {
       // The fact is on the ledger: every decision this node made that still stands has a ruling.
       const mine = [...foldDecisions((await this.deps.ledger.load()).events).values()].filter((st) => st.originNode === node.key && st.status !== "superseded");
       const unruled = mine.filter((st) => st.rulings.length === 0);
-      if (unruled.length) return; // stay parked; `percheron decisions` lists them
+      if (unruled.length) return void (await this.baseMoved(node, state, step, states)); // stay parked; `percheron decisions` lists them
       delete state.parked;
       await this.deps.ledger.append({
         kind: "gate-cleared",
@@ -2200,8 +2374,9 @@ export class Controller {
       verdicts: step.acceptance.verdicts,
       evidenceRef: step.gate.evidenceRef ?? "",
       ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}),
+      ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
     });
-    if (!check.satisfied) return; // stay parked — zero cost
+    if (!check.satisfied) return void (await this.baseMoved(node, state, step, states)); // stay parked
     delete state.parked;
     await this.deps.ledger.append({
       kind: "gate-cleared",
@@ -2212,6 +2387,115 @@ export class Controller {
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onGateCleared);
     this.log(`${node.key}: gate ${step.id} cleared by observed fact`);
     await this.route(node, state, step.id, step.on["done"] ?? "node-done");
+  }
+
+  /**
+   * A gate with `whenBaseMoves`, for a node that stays parked: bring the base
+   * into the node's branch, and if that changed the branch, run its checks
+   * again before the gate stands. Asked once on parking and once each time
+   * another node of the engagement finishes, which is when the base of a
+   * build moves; every parked branch was cut from the base as it was at
+   * dispatch, so without this two nodes that each pass alone meet for the
+   * first time at merge (a helper declared twice; a test that assumed its
+   * slice was alone on a shared route).
+   *
+   * It is the harness's doing, not the agent's: a new generation, so it spends
+   * no round and no hop of the work's own. A merge that conflicts goes to the
+   * `conflicts` route with the files named, at most `maxRounds` times running.
+   */
+  private async baseMoved(node: WorkNode, state: NodePipelineState, step: HumanStepSpec, states: Map<string, NodePipelineState>): Promise<void> {
+    const cfg = step.whenBaseMoves;
+    if (!cfg || !state.parked || !this.baseDue(state, states)) return;
+    state.parked.doneSeen = this.doneCount(states);
+    let based: Awaited<ReturnType<Controller["updateBase"]>>;
+    try {
+      based = await this.updateBase(node, state);
+      this.baseTrouble.delete(node.key);
+    } catch (err) {
+      const why = (err as Error).message.replace(/^reopen: /, "");
+      if (this.baseTrouble.get(node.key) !== why) this.log(`${node.key}: parked at ${step.id}, and its base could not be brought in: ${why}`);
+      this.baseTrouble.set(node.key, why);
+      return;
+    }
+    if (based.merged && based.from === based.to) {
+      delete state.refs["baseConflicts"];
+      return; // the base is already in the branch
+    }
+    await this.recordBase(node.key, based);
+    if (based.merged) {
+      delete state.refs["baseConflicts"];
+      this.newGeneration(state);
+      state.stepId = cfg.recheck[0]!;
+      state.recheck = { steps: cfg.recheck, gate: step.id };
+      state.waiting = true;
+      await this.deps.ledger.append({ kind: "reopened", nodeKey: node.key, summary: `the base ${based.base} moved and was merged into the branch (${based.from.slice(0, 12)} -> ${based.to.slice(0, 12)}); checks run again before ${step.id}`, stepId: state.stepId, by: this.self() });
+      this.log(`${node.key}: base ${based.base} merged into the branch at ${step.id}; running ${cfg.recheck.join(", ")} again`);
+      return;
+    }
+    const files = based.conflicts?.join(", ") || "(files not named)";
+    const times = Number(state.refs["baseConflicts"] ?? 0) + 1;
+    const target = cfg.conflicts ?? "escalate";
+    if (target === "escalate" || target === "node-done" || times > this.spec.pipeline.guards.maxRounds) {
+      delete state.parked;
+      delete state.refs["baseConflicts"];
+      state.refs["lastCheckFailure"] = this.conflictNote(based);
+      await this.escalate(node, state, `gate ${step.id}: the base ${based.base} has moved and no longer merges into the branch (conflicts in ${files})${times > this.spec.pipeline.guards.maxRounds ? `, after ${times - 1} attempt(s) to resolve it` : ""}. Merge it by hand in the node's workspace, then \`percheron retry\``);
+      return;
+    }
+    this.newGeneration(state);
+    state.refs["baseConflicts"] = String(times);
+    state.refs["lastCheckFailure"] = this.conflictNote(based);
+    state.stepId = target;
+    state.waiting = true;
+    await this.deps.ledger.append({ kind: "reopened", nodeKey: node.key, summary: `the base ${based.base} moved and conflicts with the branch in ${files}`, stepId: target, by: this.self() });
+    await this.transitionBusiness(node, state, this.spec.work.transitions?.onDispatch);
+    this.log(`${node.key}: base ${based.base} conflicts with the branch (${files}); sent to ${target} to resolve it`);
+  }
+
+  private doneCount(states: Map<string, NodePipelineState>): number {
+    let done = 0;
+    for (const s of states.values()) if (s.terminal === "done") done += 1;
+    return done;
+  }
+
+  /** Is it time for a parked node to ask whether its base moved? On parking, and whenever another node has finished since it last asked. */
+  private baseDue(state: NodePipelineState, states: Map<string, NodePipelineState>): boolean {
+    const step = state.parked ? this.steps.get(state.parked.gateStepId) : undefined;
+    if (!state.parked || step?.kind !== "human" || !step.whenBaseMoves) return false;
+    return state.parked.doneSeen === undefined || this.doneCount(states) > state.parked.doneSeen;
+  }
+
+  /**
+   * Remember what a step found, for its own next pass, and return it as the
+   * feedback the next step is given. A pass that found nothing forgets the
+   * earlier findings: there is nothing left to answer for.
+   */
+  private async keepFindings(state: NodePipelineState, step: AgentStepSpec, artifacts: Artifact[]): Promise<string | undefined> {
+    const findings = artifacts.find((a) => a.kind === "findings");
+    if (!findings) return undefined;
+    const { readFile } = await import("node:fs/promises");
+    const body = (await readFile(findings.ref, "utf8").catch(() => "")).trim();
+    if (!body || /^NO FINDINGS\b/i.test(body)) {
+      delete state.refs[`findings:${step.id}`];
+      return undefined;
+    }
+    state.refs[`findings:${step.id}`] = findings.ref;
+    return `${step.id} findings:\n${body.split("\n").slice(0, 30).join("\n")}`;
+  }
+
+  /**
+   * A step that reports findings is handed its own last ones, as the
+   * `priorFindings` fact: a second pass has to say of each whether it still
+   * holds, and why not if not. Without it two passes over unchanged work gave
+   * two verdicts. Only the step's own: what another reader found stays
+   * withheld (independence).
+   */
+  private async priorFindings(state: NodePipelineState, step: AgentStepSpec, context: NodeContext): Promise<void> {
+    const ref = step.produces.includes("findings") ? state.refs[`findings:${step.id}`] : undefined;
+    if (!ref) return;
+    const { readFile } = await import("node:fs/promises");
+    const body = (await readFile(ref, "utf8").catch(() => "")).trim();
+    if (body) context.facts["priorFindings"] = body.split("\n").slice(0, 40).join("\n");
   }
 
   // ----- routing, guards, terminals -----
@@ -2585,6 +2869,8 @@ export class Controller {
     states: Map<string, NodePipelineState>,
   ): Promise<boolean> {
     if (node.meta["held"]) return false; // provider hold (e.g. upstream outside engagement)
+    // Several nodes stopped on one question: no new node starts until it is answered. One a person sent back does.
+    if (this.waveHold && !(states.get(node.key)?.generation ?? 0)) return false;
     for (const dep of node.dependsOn) {
       if (states.get(dep)?.terminal !== "done") return false;
     }

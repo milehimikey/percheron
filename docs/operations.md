@@ -276,14 +276,26 @@ cause in the provider's world, or accept that this run will not build it.
 
 All four are run with the controller stopped.
 
-`percheron reopen <spec> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--by <name>]`
+`percheron reopen <spec> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]`
 takes a node back to the entry step in a new generation. Rounds and hops start at zero.
 The provider's state moves to `onReopen` first so a provider hold does not refuse the
 dispatch. The reason is recorded in the event log.
 
 - **Which nodes.** An escalated node, or one that is under way: stop the controller, then
-  reopen it. A task still running on it is cancelled first. A node that is done or has not
-  started has nothing to reopen.
+  reopen it. A task still running on it is cancelled first. A node that has not started
+  has nothing to reopen.
+- **Several at once.** Name as many nodes as the answer applies to. They get the same
+  reason and the same note, and every one is checked first: a mistyped key reopens
+  nothing. This is the way to answer a question that stopped several nodes.
+- **`--done`.** A node that is done is reopened only with `--done`, because its work was
+  accepted. It goes through the pipeline again on its own branch, and its gate wants an
+  acceptance newer than the reopen. Nodes that depend on it and have not started wait
+  until it is done again. Where the provider records the node as `merged`, the spec must
+  name `transitions.onReopen`, or the next run would adopt it as done again; the reopen is
+  refused until it does.
+- **A hold that stays.** After a reopen the controller asks the provider whether it still
+  holds the node, and warns if it does. That happens when the spec has `onEscalate` and no
+  `onReopen`: em keeps the node `held` and the next run will not start it.
 - **`--feedback`.** By default the last recorded failure rides along to the agent that
   redoes the work. `--feedback` replaces it with your note, prefixed "human note:", and
   also hands the note, as the fact `humanNote`, to every agent that works on or judges
@@ -296,8 +308,10 @@ dispatch. The reason is recorded in the event log.
   Use it when something the work is judged against changed on the base after the node
   began, such as a corrected document. If the merge conflicts it is undone, the files are
   named, and the agent is told to merge `origin/<base>` by hand before anything else. The
-  event `base-updated` records the branch's commit before and after. If the adapter cannot
-  do it (today only the sandbox adapter can), the reopen is refused and nothing changes.
+  event `base-updated` records the branch's commit before and after. The local adapter does
+  the same in the node's worktree, with a plain merge of the local base and no fetch or
+  push; the agent is then told to merge `<base>`. A worktree with uncommitted changes is
+  refused, and nothing changes.
 
 A note changes what the agents are told. It does not change the documents: where your
 note and a document disagree, also correct the document on the base and use
@@ -306,12 +320,19 @@ note and a document disagree, also correct the document on the base and use
 A node put back by `retry` takes a place under `scheduling.maxConcurrent` like a node that
 starts. Put five back with three places and two wait their turn.
 
-`percheron retry <spec> <node> --reason "<what was fixed>"` puts an escalated node back on
+`percheron retry <spec> <node> --reason "<what was fixed>" [--at <step>]` puts an escalated node back on
 the step it stopped at, in a new generation. Nothing before that step runs again: no agent
 task, no new plan, no new pull request. Use it when the cause lay outside the work and you
 have fixed it: you signed in again, installed the missing tool, added the exception or the
 price a script asked for. Use `reopen` when the work itself has to change. `status --json`
 shows the step as `escalatedAt`. The recorded failure is left as it was.
+
+`--at <step>` resumes at another step. A node whose check failed for a harness-side reason
+(a wrong path in the spec, a check that did not apply) usually stops at the agent step:
+the check sent it back, and the agent said `blocked`. A plain retry would run that agent
+again on finished work and spend a round. `--at validate` runs the check again and nothing
+before it. It cannot name a step beyond a human gate, and it cannot name an `irreversible`
+step other than the one the node stopped at.
 
 `retry` is also the only way an `irreversible` step runs a second time. That is safe only
 as far as the step's own commands make it so. `apply.sh` applies the saved plan whose hash
@@ -322,7 +343,10 @@ node needs `reopen`, a new plan and a new merge.
 
 `percheron reject <spec> <node> --reason "<why>" [--feedback "<note>"]` refuses a parked
 gate. The gate's `failed` route runs, usually `escalate`. A note is recorded the same way,
-so a following `reopen` carries it to the implementer.
+so a following `reopen` carries it to the implementer. With `failed: escalate` the reject
+does not send the work back by itself: the command says so and prints the `reopen` that
+does. To have a reject send the work straight back, route the gate's `failed` to the
+writing step.
 
 `percheron accept <spec> <node>... --by "<name>" [--note "<note>"]` signs off nodes parked
 at a `sign-off` gate. `--all` takes every node waiting at one. `--by` is required: the name
@@ -330,6 +354,43 @@ is recorded as the gate's evidence and handed to the steps after the gate. If an
 is not parked at a sign-off gate, nothing is changed. A gate that waits for a merge cannot
 be accepted this way; the merge has to happen. Then `percheron run <spec>` carries on from
 the gate.
+
+## When several nodes stop on one question
+
+Nodes built in parallel meet the same gap separately: a route several slices share, a
+field two shapers name differently. Each stop is right, and each costs a round.
+
+`scheduling.holdWhen` stops the controller from starting more nodes into it.
+`escalatedAtStep: 2` holds new nodes once two stand escalated at the same step;
+`unruledInClass: 2` once two nodes have an unruled decision of the same class. Nodes under
+way finish. The log says which nodes and why, and a run with nothing else to do stops
+instead of idling. Answer the question once, then send the nodes back together with
+`percheron reopen <spec> <node>... --feedback "<the answer>"`, or rule on the decisions.
+A node a person sent back always starts; the hold lifts when fewer than the threshold
+remain.
+
+A standing rule normally answers decisions of its own class. A rule about one mechanism
+that turns up under several classes is added with `precedent-add --every-class`; a decision
+of any class may then name it in `applies` and is filed under it without a review.
+
+## When the base moves under a parked node
+
+Every node's branch is cut from the base as it was at dispatch. Nodes that pass their
+checks alone can still conflict at merge, or break each other without conflicting. A gate
+with `whenBaseMoves` closes that gap: when a node parks, and again each time another node
+of the engagement finishes, the adapter merges the base into the parked node's branch.
+
+- Nothing new on the base: nothing happens.
+- The merge brought something in: the check steps named in `recheck` run again, with no
+  agent, and the node returns to the gate when they pass. One that fails takes its own
+  `on.failed`, so the writer gets the failure as usual.
+- The merge conflicts: it is undone, and the node goes to the `conflicts` step with the
+  conflicted files named, or escalates when there is none. After `maxRounds` attempts in
+  a row it escalates in any case.
+
+A refresh is the harness's doing: it starts a new generation and spends none of the
+node's rounds or hops. The ledger records `base-updated` and a `reopened` by the
+controller. The sandbox adapter pushes the merged branch, so an open pull request updates.
 
 ## Decisions and rulings
 
@@ -618,6 +679,24 @@ is snapshotted at dispatch and swept at collection; anything new is moved to
 `.percheron/quarantine/<task>/`, the checkout is restored, and the task exits `failed` with
 the escape named. Read-only roles get only `Read`, `Grep` and `Glob`.
 
+The sweep sees a path, not who wrote it. Two kinds of path are never taken for a task's:
+
+- what the provider itself writes there during a run: the work plan's `.state.json`, em's
+  `engagements/<slug>.md`;
+- anything, when the task being collected was read-only with tools that cannot write. Such
+  a task is not failed and nothing is moved.
+
+**Do not write in the main checkout while a controller is running.** A file you create or
+change there while a writing task is live is taken for that task's escape: the task fails,
+and your file is moved out. It is intact under `.percheron/quarantine/<task>/`, at the same
+relative path; the violation in the log and in the node's feedback names the directory.
+Move it back once no task is running. Write the next engagement's spec in another clone or
+worktree, or wait for the run to settle.
+
+em keeps its engagement ledger in the checkout and rewrites it on every transition, so the
+tree is dirty after a run. That is em recording state, not a stray write. Commit the
+ledger before you merge node branches, or the merge may refuse to run over it.
+
 Expect some permission denials in agent output. Reviewers in particular try to `cd` into the
 main checkout to diff against it. That is the harness doing its job.
 
@@ -629,12 +708,17 @@ main checkout to diff against it. That is the harness doing its job.
 | `em provider: ... schema ... not supported` | em is newer or older than the provider's pins | Check `em --version` against the `tools` block; upgrade one side |
 | A node never dispatches, log says `not ready (...)` | The provider's readiness check fails | Run the provider's own command, for em `em validate <model> --slice-ready <key>`, and fix what it names |
 | A node shows `HELD(...)` in the plan | Provider hold | Resolve it in the provider's world; percheron will not override a hold |
-| Gate never clears after merging | The observer compares against `main`; the merge went elsewhere, or the branch was rebased | Merge into `main` in the main checkout; the branch tip must be an ancestor of `main` |
-| `git worktree add` fails on dispatch | A worktree or branch with that name already exists | Remove the stale worktree, or set `branchPrefix` so names do not collide |
+| `stopping: ... is held by the provider` | Every node left is held, parked or escalated, or waits behind one | Release the hold in the provider, or add `transitions.onReopen` and `percheron reopen` the node. A reopen without `onReopen` leaves em holding it |
+| `no new node is started: N nodes ...` | `scheduling.holdWhen` saw several nodes stop on what is likely one question | Answer it once and `percheron reopen` them together, or rule on the decisions |
+| Gate never clears after merging | The observer compares against the node's base (`main` when it names none); the merge went elsewhere, or the branch was rebased | Merge into the node's base in the main checkout; the branch tip must be an ancestor of it |
+| `the base branch "main" does not exist` | em plans every slice on `main`, and this repository's default branch has another name | Set `work.config.base` (em) or `defaults.base` (work plan) to the branch the work starts from, such as `master` |
+| A check fails with `cannot read <path>` | The command names a file by a path that is right from the spec's directory and wrong from the workspace root | Use `{config.<key>}` for it: a value that names a file beside the spec is rewritten for the workspace. A literal path is written from the repository root |
+| A file you wrote in the checkout during a run is gone | The sweep took it for a task's escape | It is under `.percheron/quarantine/<task>/`; see Workspace confinement |
+| `git worktree add` fails on dispatch | A worktree with that name already exists | Remove the stale worktree, or set `branchPrefix` so names do not collide. A branch that already exists is reused |
 | Task exits failed with `indeterminate` | The `claude` process died without a parseable result | Read `.percheron/tasks/<id>/stdout.json`; reopen or let the retry run |
 | Every validate takes a quarter of an hour | Cold compile and a full suite per worktree | Share a build cache across worktrees, or add a cheaper check before the full suite |
 | Agent output full of permission denials | Confinement | Normal. Only a quarantine entry means something actually escaped |
-| `percheron: ... is not parked` / `is not escalated` | reopen, retry and reject apply to specific states | Check `status`; reject needs a parked node, reopen and retry an escalated one |
+| `percheron: ... is not parked` / `is not escalated` | reopen, retry and reject apply to specific states | Check `status`; reject needs a parked node, retry an escalated one, reopen one that is escalated or under way (or done, with `--done`) |
 | A check fails for a reason the agent cannot fix and loops to `maxRounds` | The step treats every non-zero exit as the work's fault | Have the command exit with a code of its own for those failures and list it in the step's `escalateOn` |
 | `retry: ... has no step to go back to` | The node escalated before it started (a provider `gap`), or the spec no longer has that step | `percheron reopen` |
 | Validate fails on a test in another slice's package | A shared test container or port, not this node's code | Set `retryUnrelated: 1` on the check; the implementer otherwise gets the failure as feedback and can declare done without changes |

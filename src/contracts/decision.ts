@@ -124,6 +124,13 @@ export interface Precedent {
   /** kind `rule`. */
   ref: Ref;
   class: string;
+  /**
+   * The rule holds whatever class a decision is recorded under, not only its
+   * own: for a mechanism that turns up under several classes (one field, named
+   * in a naming decision here and a field-shape decision there). Only a person
+   * writing a standing rule can say so.
+   */
+  everyClass?: boolean;
   scope: DecisionRecord["scope"];
   /** The rule as an agent should read it: one or two sentences, in the human's words where there are any. */
   statement: string;

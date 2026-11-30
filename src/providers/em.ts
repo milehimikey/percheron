@@ -17,7 +17,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+
+import { asWorkspacePath, repoRootOf } from "../paths.js";
 
 import type {
   Provider,
@@ -227,6 +229,14 @@ interface PlanSlice {
 }
 
 export class EmProvider implements Provider<EmConfig> {
+  /** The documents each engagement names for its implementers (`context:`), as the plan last gave them. */
+  private readonly context = new Map<string, string[]>();
+
+  /** em's engagement file, which `em engagement set` rewrites on every transition. */
+  statePaths(config: EmConfig): string[] {
+    return [join(dirname(config.model), "engagements", `${config.engagement}.md`)];
+  }
+
   info(): ProviderInfo {
     return {
       id: "em",
@@ -270,7 +280,12 @@ export class EmProvider implements Provider<EmConfig> {
     const issues: PreflightIssue[] = [];
 
     const plan = await this.plan(config);
+    const root = repoRootOf(dirname(resolve(config.model)));
     for (const p of (plan["preflight"] as Array<Record<string, unknown>> | undefined) ?? []) {
+      // em looks for a context document from the directory it was run in, which is the spec's.
+      // The engagement names it from the repository root, which is where every agent reads it:
+      // a document that is there is not missing.
+      if (p["kind"] === "context-missing" && root && typeof p["subject"] === "string" && (await exists(join(root, p["subject"])))) continue;
       issues.push({
         code: String(p["kind"]),
         detail: `${String(p["message"])} [${(p["slices"] as string[] | undefined)?.join(", ") ?? ""}]`,
@@ -360,11 +375,19 @@ export class EmProvider implements Provider<EmConfig> {
 
   async nodeContext(config: EmConfig, node: WorkNode): Promise<NodeContext> {
     const modelDir = dirname(config.model);
+    // An agent starts at the root of its workspace, a checkout of the repository: each path is
+    // written as it is read from there, not from the spec's directory this process runs in.
+    const root = repoRootOf(resolve(modelDir));
+    const seen = (p: string) => asWorkspacePath(p, process.cwd(), root);
     const briefRefs: string[] = [];
     const sliceDoc = join(modelDir, node.specs?.[0]?.path ?? join("slices", `${node.key}.md`));
-    if (await exists(sliceDoc)) briefRefs.push(sliceDoc);
+    if (await exists(sliceDoc)) briefRefs.push(seen(sliceDoc));
     const constitution = join(modelDir, "constitution.md");
-    if (await exists(constitution)) briefRefs.push(constitution);
+    if (await exists(constitution)) briefRefs.push(seen(constitution));
+    // What the engagement says implementers need beyond the slice doc; em names these from the repository root.
+    for (const doc of this.context.get(config.engagement) ?? []) {
+      if (!briefRefs.includes(doc) && (await exists(root ? join(root, doc) : doc))) briefRefs.push(doc);
+    }
 
     const facts: Record<string, string> = {};
     if (node.tracking) facts["tracking"] = node.tracking;
@@ -425,6 +448,8 @@ export class EmProvider implements Provider<EmConfig> {
       "--json",
     ]);
     checkSchema("engagementPlan", plan["engagementPlanSchemaVersion"]);
+    const context = plan["context"];
+    if (Array.isArray(context)) this.context.set(config.engagement, context.filter((c): c is string => typeof c === "string" && c.length > 0));
     return plan;
   }
 }

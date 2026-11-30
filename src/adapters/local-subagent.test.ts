@@ -295,3 +295,109 @@ test("a worktree left on another branch by other work is refused, not reused", a
   assert.ok(existsSync(again.location), "the same work gets its worktree back");
   await assert.rejects(a.provisionWorkspace("shared-key", { branch: "second/shared-key", base: "main" }), /is on branch "first\/shared-key".*own .*stateDir/s);
 });
+
+test(
+  "sweep: a file a person writes in the main checkout while a read-only task runs is left alone and nobody is blamed (#49)",
+  withEnv({ FAKE_SLEEP: "0.4" }, async () => {
+    const a = adapter();
+    const ws = await a.provisionWorkspace("reader");
+    const ref = await a.createTask(request("reader", { workspace: ws, readOnly: true, role: "reviewer" }));
+    // The operator writes the next engagement's spec while the reviewer is reading.
+    await writeFile(join(repo, "next-spec.yaml"), "name: next\n");
+    try {
+      const s = await settle(a, ref);
+      assert.ok(s.state === "exited");
+      assert.equal(s.result.exit, "done", `a task that cannot write is not failed for a file it cannot have written: ${s.result.violations?.join("; ")}`);
+      assert.equal(s.result.violations, undefined);
+      assert.equal(await readFile(join(repo, "next-spec.yaml"), "utf8"), "name: next\n", "the person's file is where they put it");
+      assert.ok(!existsSync(join(repo, ".percheron", "quarantine", ref.id)));
+    } finally {
+      await rm(join(repo, "next-spec.yaml"), { force: true });
+      await a.releaseWorkspace(ws);
+    }
+  }),
+);
+
+test(
+  "sweep: the provider's own state file, rewritten during a task, is never quarantined or put back (#49)",
+  withEnv({ FAKE_SLEEP: "0.4" }, async () => {
+    // Tracked in git and clean at dispatch, as the work plan's sidecar was when three tasks were failed for it.
+    const state = join(repo, "plan.yaml.state.json");
+    const git = (...args: string[]) => execFileAsync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: repo });
+    await writeFile(state, '{"nodes":{}}\n');
+    await git("add", "plan.yaml.state.json");
+    await git("commit", "-q", "-m", "state");
+    try {
+      const a = new LocalSubagentAdapter({ repoRoot: repo, claudeBin: fakeClaude, harnessPaths: [state] });
+      const ws = await a.provisionWorkspace("writer");
+      const ref = await a.createTask(request("writer", { workspace: ws }));
+      await writeFile(state, '{"nodes":{"writer":{"state":"building"}}}\n'); // the controller records a transition
+      const s = await settle(a, ref);
+      assert.ok(s.state === "exited");
+      assert.equal(s.result.exit, "done", s.result.violations?.join("; ") ?? "");
+      assert.equal(await readFile(state, "utf8"), '{"nodes":{"writer":{"state":"building"}}}\n', "the provider's record stands");
+      await a.releaseWorkspace(ws);
+
+      // Without being told, the adapter cannot know whose file it is: this is what happened.
+      const blind = adapter();
+      const ws2 = await blind.provisionWorkspace("writer2");
+      await git("commit", "-q", "-am", "state moved");
+      const ref2 = await blind.createTask(request("writer2", { workspace: ws2 }));
+      await writeFile(state, '{"nodes":{"writer2":{"state":"building"}}}\n');
+      const s2 = await settle(blind, ref2);
+      assert.ok(s2.state === "exited");
+      assert.match(s2.result.violations?.[0] ?? "", /workspace-escape: 1 path\(s\).*plan\.yaml\.state\.json.*If you did not write them, a person did/s);
+      await blind.releaseWorkspace(ws2);
+    } finally {
+      await git("rm", "-q", "-f", "--ignore-unmatch", "plan.yaml.state.json").catch(() => {});
+      await git("commit", "-q", "-m", "state removed").catch(() => {});
+    }
+  }),
+);
+
+test("updateBase: the base is merged into the node's branch in its worktree; a conflict is undone and named (#52)", async () => {
+  const a = adapter();
+  const git = (cwd: string, ...args: string[]) => execFileAsync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd });
+  const ws = await a.provisionWorkspace("based", { branch: "impl/based", base: "main" });
+  await writeFile(join(ws.location, "mine.txt"), "mine\n");
+  await git(ws.location, "add", "mine.txt");
+  await git(ws.location, "commit", "-q", "-m", "work");
+
+  assert.deepEqual(await a.updateBase("based", { branch: "impl/based", base: "main" }).then((r) => [r.merged, r.from === r.to, r.mergeRef]), [true, true, "main"], "nothing new on the base: nothing to do");
+
+  // A sibling merges into main.
+  await writeFile(join(repo, "sibling.txt"), "sibling\n");
+  await git(repo, "add", "sibling.txt");
+  await git(repo, "commit", "-q", "-m", "sibling merged");
+  const merged = await a.updateBase("based", { branch: "impl/based", base: "main" });
+  assert.equal(merged.merged, true);
+  assert.notEqual(merged.to, merged.from);
+  assert.ok(existsSync(join(ws.location, "sibling.txt")), "the branch now holds what the base gained");
+  assert.ok(existsSync(join(ws.location, "mine.txt")));
+
+  // The base and the branch change the same line.
+  await writeFile(join(repo, "sibling.txt"), "base says this\n");
+  await git(repo, "commit", "-q", "-am", "base edits");
+  await writeFile(join(ws.location, "sibling.txt"), "branch says that\n");
+  await git(ws.location, "commit", "-q", "-am", "branch edits");
+  const clash = await a.updateBase("based", { branch: "impl/based", base: "main" });
+  assert.deepEqual({ merged: clash.merged, conflicts: clash.conflicts, same: clash.from === clash.to }, { merged: false, conflicts: ["sibling.txt"], same: true });
+  assert.equal((await git(ws.location, "status", "--porcelain", "--untracked-files=no")).stdout.trim(), "", "the failed merge was undone");
+
+  await assert.rejects(a.updateBase("based", { branch: "impl/other", base: "main" }), /is on "impl\/based", not on its branch "impl\/other"/);
+  await writeFile(join(ws.location, "mine.txt"), "half done\n");
+  await assert.rejects(a.updateBase("based", { branch: "impl/based", base: "main" }), /has uncommitted changes/);
+  await assert.rejects(a.updateBase("nobody", { branch: "impl/nobody", base: "main" }), /has no worktree/);
+  await a.releaseWorkspace(ws);
+});
+
+test("a base branch the repository does not have is refused with what to set, not with git's error (#58)", async () => {
+  const a = adapter();
+  await assert.rejects(a.provisionWorkspace("nobase", { branch: "impl/nobase", base: "master" }), /the base branch "master" does not exist.*work\.config\.base.*this repository has `main`/s);
+  // A branch that already exists is the node's earlier work: its worktree is put back on it.
+  const ws = await a.provisionWorkspace("again", { branch: "impl/again", base: "main" });
+  await a.releaseWorkspace(ws);
+  const back = await a.provisionWorkspace("again", { branch: "impl/again", base: "main" });
+  assert.ok(existsSync(back.location));
+  await a.releaseWorkspace(back);
+});

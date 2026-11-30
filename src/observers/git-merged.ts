@@ -25,12 +25,15 @@ export class GitMergedObserver implements AcceptanceObserver {
   async check(
     acceptance: AcceptanceSpec,
   ): Promise<{ satisfied: boolean; evidence: Artifact[] }> {
+    // The node's own base when it names one: work cut from `master` or a feature branch is merged there, not into `main`.
+    const base = acceptance.base ?? this.base;
     try {
       // A merge on the forge reaches this checkout only by a fetch. The local
       // base is tried first; if it has not been pulled, the fetched one counts.
-      await execFileAsync("git", ["merge-base", "--is-ancestor", acceptance.candidate, this.base], { cwd: this.repoRoot }).catch(async () => {
-        await execFileAsync("git", ["fetch", "--quiet", "origin", this.base], { cwd: this.repoRoot, timeout: 30_000 });
-        await execFileAsync("git", ["merge-base", "--is-ancestor", acceptance.candidate, `origin/${this.base}`], { cwd: this.repoRoot });
+      await execFileAsync("git", ["merge-base", "--is-ancestor", acceptance.candidate, base], { cwd: this.repoRoot }).catch(async () => {
+        const name = base.replace(/^origin\//, "");
+        await execFileAsync("git", ["fetch", "--quiet", "origin", name], { cwd: this.repoRoot, timeout: 30_000 });
+        await execFileAsync("git", ["merge-base", "--is-ancestor", acceptance.candidate, `origin/${name}`], { cwd: this.repoRoot });
       });
       const { stdout } = await execFileAsync(
         "git",
@@ -41,7 +44,7 @@ export class GitMergedObserver implements AcceptanceObserver {
         {
           kind: "report",
           ref: `git:${acceptance.candidate}@${stdout.trim()}`,
-          summary: `branch ${acceptance.candidate} is an ancestor of ${this.base}`,
+          summary: `branch ${acceptance.candidate} is an ancestor of ${base}`,
         },
       ];
       return { satisfied: true, evidence };

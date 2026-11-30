@@ -839,3 +839,18 @@ test("abandoned: a status() that rejects with a bare string is read like any oth
   assert.equal(ledger.nodes.get("a")!.abandoned, undefined);
   assert.match(ledger.of("abandoned-exited")[0]!.violations?.[0] ?? "", /^abandoned-lost: the adapter no longer knows task .* \(fake: unknown task /);
 });
+
+test("a standing rule written for every class takes a decision of another class; one that is not stays within its own (#55)", async () => {
+  const { adapter, ledger, controller, settle } = await setup(spec(["naming", "field-shape"]));
+  const wide = await controller.addStandingRule({ class: "naming", statement: "The request id is `requestId` wherever it appears.", everyClass: true });
+  const narrow = await controller.addStandingRule({ class: "naming", statement: "Screens are named for what the user does." });
+  const d = (key: string, cls: string, applies: string) => ({ key, class: cls, question: `${key}?`, options: [{ id: "x", text: "X" }, { id: "y", text: "Y" }], choice: "x", basis: ["a.md:1"], confidence: "high", reversibility: "cheap", applies });
+  adapter.decisionText.set("a", JSON.stringify([d("id-field", "field-shape", wide.ref.id), d("screen-field", "field-shape", narrow.ref.id)]));
+  await settle();
+  const queue = await controller.decisions();
+  assert.deepEqual(queue.filter((q) => q.status === "in-force").map((q) => q.record.ref.id), ["t/a/screen-field"], "only the decision the narrow rule cannot take is left for a person");
+  assert.equal(queue.find((q) => q.record.ref.id === "t/a/id-field")!.rulings[0]!.ruledBy.id, `rule/${wide.ref.id}`);
+  assert.equal(ledger.of("decided").find((e) => e.nodeKey === "a")!.dropped!.length, 1);
+  const handed = (await controller.precedents()).precedents.find((p) => p.ref.id === wide.ref.id)!;
+  assert.equal(handed.everyClass, true);
+});

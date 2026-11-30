@@ -17,7 +17,9 @@ The adapter builds one prompt per task. It is short on purpose. The agent is tol
 - a few named facts, such as `branch`, `base`, `tracking`, and after a failed round
   `lastValidateFailure`, the verdict on the previous attempt. A read-only task also gets
   `baseRevision`, the commit its branch left its base at: what the node changed is
-  `git diff <baseRevision>...HEAD`, whatever the base branch is;
+  `git diff <baseRevision>...HEAD`, whatever the base branch is. A step that reports
+  findings gets `priorFindings` on its second and later passes: what that same step
+  reported last time, and nobody else's. It has to say of each whether it still holds;
 - whether it is read-only, or that writes outside the current directory are denied and
   swept;
 - the artifacts it must write and where, one file per declared kind;
@@ -32,8 +34,9 @@ point: the contract and the project's own documents carry the rules, not the pro
 Builds exactly one node in its git worktree. The contract tells it to read the node's spec
 as read-only truth, follow the project's rules, and study two or three implemented
 neighbours before writing anything. Every invariant and scenario in the spec gets a test
-that cites it. It commits its own files by path, never with `git add -A`, and never merges,
-pushes or rebases. It does not run the project's verification suite: the harness does, as
+that cites it. Where the spec names a part outside the node's main folder, such as a button
+on a shared screen, that part is the node's to build too. It commits its own files by path,
+never with `git add -A`, and never merges, pushes or rebases. It does not run the project's verification suite: the harness does, as
 the verdict, after it exits. If the spec contradicts the project's rules it stops and exits
 `blocked` with the question in its continuation note.
 
@@ -45,10 +48,12 @@ Exits: `done`, `blocked`, `failed`.
 
 ## reviewer
 
-Reads the node's spec, the project's rules, and the diff against `main`. Checks four
-things: spec fidelity, slice isolation, conformance to the project's rules, and test
-honesty, meaning each cited test really exercises the invariant it claims. It makes no
-edits. Every finding must cite a line of the spec or a rule of the project, or it is
+Reads the node's spec, the project's rules, and the diff against the node's base. Checks
+five things: spec fidelity; that nothing the spec says the node provides was left out,
+including a part it names outside the node's main folder (passing tests prove what was
+built, not that everything was); slice isolation; conformance to the project's rules; and
+test honesty, meaning each cited test really exercises the invariant it claims. It makes
+no edits. Every finding must cite a line of the spec or a rule of the project, or it is
 dropped. `NO FINDINGS` is a valid and expected outcome.
 
 It writes `findings.md`: one line per finding with a severity of `blocker`, `major`,
@@ -57,6 +62,13 @@ It writes `findings.md`: one line per finding with a severity of `blocker`, `maj
 right: an input the spec never names rejected as bad, a value the spec leaves open fixed in
 code. It never fails the node. It exists so the human at the gate sees that the spec owes a
 delta when the code merges, instead of an audit finding it later.
+
+Each finding names both ends: the code line and the spec line or rule it is held against.
+Two more kinds of line can open the file. A `note-conflict` says that a person's reopen
+note and the node's own spec disagree, quoting both; the note still wins for the node, but
+no longer in silence, and the exit summary says so. With `priorFindings`, each earlier
+finding is answered first: resolved, with the line that shows it, or raised again. That is
+what keeps two passes over unchanged work from giving two verdicts.
 
 Exits: `done` when there is nothing above `minor` (model-gap counts as nothing above),
 `failed` when a blocker or major stands.
@@ -92,8 +104,17 @@ its own engagement, and each later engagement lists the earlier ones under `upst
 
 `examples/em-shaping/` holds the check scripts these stages use:
 
-- `check-model.sh` compares the model in the workspace with its base.
-- `check-shape.sh` checks one shaped slice doc. Pass it `{node.base}` as the base.
+- `check-model.sh` compares the model in the workspace with its base. A base with no model
+  is a first model: every slice is new. With the model in its own directory, anything
+  changed outside that directory fails the check.
+- `check-shape.sh` checks one shaped slice doc, and fails it on anything `em validate`
+  warns about for that slice. Pass it `{node.base}` as the base.
+- Both compare with the commit the branch left its base at (`git merge-base`), also when
+  they are given a branch name: what was committed to the base afterwards is not the
+  node's change.
+- `gather-branches.sh <target> <prefix> [base]` merges every local branch with that prefix
+  into one branch, one merge each, and names any that conflict. Run it in the main
+  checkout once a wave of `shape/*` nodes is done, instead of merging each by hand.
 - `review-slices.sh` runs `em slice review` for a list of slices and commits the result.
 - `ratify-slices.sh` runs `em slice ratify` in the name given at a sign-off gate, and
   commits. Call it with `{node.signedBy}` after a `sign-off` step.

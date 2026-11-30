@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { asWorkspacePath, namesAPath, repoRootOf } from "../paths.js";
 import { parse as parseYaml } from "yaml";
 
 /** A file percheron ships (roles/, rubrics/), resolved from the installed package, not the cwd. */
@@ -89,6 +90,8 @@ const isNonNegNum = (v: unknown): v is number => typeof v === "number" && Number
 
 class Ctx {
   issues: SpecIssue[] = [];
+  /** The root of the repository a node's workspace is a checkout of, when known. */
+  workspaceRoot: string | null = null;
   constructor(readonly baseDir: string) {}
   error(path: string, message: string, fix: string): void {
     this.issues.push({ severity: "error", path, message, fix });
@@ -225,6 +228,10 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
           if (v === undefined) continue;
           if (isStr(v)) transitions[k] = v;
           else ctx.error(`work.transitions.${k}`, "must be a provider business-state name", "Use the provider's own state vocabulary (em: building, awaiting-merge, merged, held).");
+        }
+        // A provider that holds an escalated node goes on holding it after `percheron reopen` unless the spec says where to move it.
+        if (transitions.onEscalate && !transitions.onReopen) {
+          ctx.warn("work.transitions.onReopen", `\`onEscalate: ${transitions.onEscalate}\` has no \`onReopen\`: a reopened node stays "${transitions.onEscalate}" in the provider, and a provider that holds such a node will not let it start again`, "Add `onReopen` with the state a reopened node returns to (em: `planned`).");
         }
       }
     }
@@ -370,7 +377,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
   // --- scheduling ---
   let scheduling: EngagementSpec["scheduling"];
   const sch = doc["scheduling"];
-  if (sch !== undefined && ctx.only("scheduling", sch, ["dispatchWhen", "maxConcurrent", "levels"])) {
+  if (sch !== undefined && ctx.only("scheduling", sch, ["dispatchWhen", "maxConcurrent", "levels", "holdWhen"])) {
     scheduling = {};
     if (sch["dispatchWhen"] !== undefined && sch["dispatchWhen"] !== "upstreamsMerged && ready") {
       ctx.error("scheduling.dispatchWhen", `only \`upstreamsMerged && ready\` is implemented`, "Set `dispatchWhen: upstreamsMerged && ready` (dependsOn terminal + provider readiness are the only routing inputs).");
@@ -381,6 +388,16 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     if (sch["maxConcurrent"] !== undefined) {
       if (isPosInt(sch["maxConcurrent"])) scheduling.maxConcurrent = sch["maxConcurrent"];
       else ctx.error("scheduling.maxConcurrent", "must be a positive integer", "e.g. `maxConcurrent: 4`.");
+    }
+    const hw = sch["holdWhen"];
+    if (hw !== undefined && ctx.only("scheduling.holdWhen", hw, ["escalatedAtStep", "unruledInClass"])) {
+      const holdWhen: NonNullable<NonNullable<EngagementSpec["scheduling"]>["holdWhen"]> = {};
+      for (const k of ["escalatedAtStep", "unruledInClass"] as const) {
+        if (hw[k] === undefined) continue;
+        if (isPosInt(hw[k]) && (hw[k] as number) >= 2) holdWhen[k] = hw[k] as number;
+        else ctx.error(`scheduling.holdWhen.${k}`, "must be a whole number, 2 or more", k === "escalatedAtStep" ? "How many nodes escalated at the same step stop new nodes from starting, e.g. `escalatedAtStep: 2`." : "How many nodes with an unruled decision of one class stop new nodes from starting, e.g. `unruledInClass: 2`.");
+      }
+      if (Object.keys(holdWhen).length) scheduling.holdWhen = holdWhen;
     }
   }
 
@@ -405,6 +422,15 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
       }
     } else ctx.error("observers", `expected a mapping, got ${describe(doc["observers"])}`, "Map observer ids to their config blocks.");
   }
+
+  // Where a node's workspace is entered: the repository the adapters work in.
+  // Paths handed to check commands are rewritten to be read from there.
+  let workspaceRoot: string | null = null;
+  for (const cfg of Object.values(adapters ?? {})) {
+    if (isObj(cfg) && isStr(cfg["repoRoot"])) workspaceRoot = ctx.resolvePath(cfg["repoRoot"]);
+  }
+  workspaceRoot ??= repoRootOf(ctx.baseDir);
+  ctx.workspaceRoot = workspaceRoot;
 
   // --- roles ---
   const roles: Record<string, RoleBinding> = {};
@@ -525,6 +551,21 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
             if (JSON.stringify(o.on) !== JSON.stringify(s.on)) ctx.error(`pipeline.steps[${i}].on`, `parallel group members "${s.id}" and "${other}" must share an identical \`on\` map`, "Give both members the same routes; the group joins and routes once.");
           }
         }
+      });
+      steps.forEach((s, i) => {
+        if (s.kind !== "human" || !s.whenBaseMoves) return;
+        const at = `pipeline.steps[${i}].whenBaseMoves`;
+        for (const id of s.whenBaseMoves.recheck) {
+          const o = steps.find((x) => x.id === id);
+          if (!o && declared.has(id)) continue; // already reported on its own step
+          if (!o || o.kind !== "check") ctx.error(`${at}.recheck`, `"${id}" is not a check step`, "Only check steps are run again at a gate: they need no agent and cost nothing but time.");
+          else if (o.irreversible) ctx.error(`${at}.recheck`, `"${id}" is irreversible`, "Name a check that can be run again, such as the test step.");
+        }
+        const c = s.whenBaseMoves.conflicts;
+        if (c === undefined || c === "escalate") return;
+        const o = steps.find((x) => x.id === c);
+        if (!o && declared.has(c)) return;
+        if (!o || o.kind !== "agent" || o.readOnly) ctx.error(`${at}.conflicts`, `"${c}" is not an agent step that writes`, "Route a conflict to the step that does the work (it is told which files conflict), or to `escalate`.");
       });
       const humans = steps.filter((s) => s.kind === "human" && !isBuiltInGate(s.acceptance.observer));
       // An irreversible step is entered only from a gate that waits for an observed fact.
@@ -666,6 +707,9 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
               if (inner === "node.signedBy") return "{signedBy}";
               if (inner.startsWith("config.")) {
                 const v = lookup(config, inner.slice("config.".length));
+                // A value that names a file beside the spec is written here as the check will find it:
+                // checks run at the root of the node's workspace, not in the spec's directory.
+                if (typeof v === "string" && namesAPath(v, ctx.baseDir)) return asWorkspacePath(v, ctx.baseDir, ctx.workspaceRoot);
                 if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
                 ctx.error(rp, `placeholder {${inner}} does not resolve to a scalar in work.config`, `Add \`${inner.slice("config.".length)}\` to \`work.config\`, or fix the placeholder.`);
                 bad = true;
@@ -729,7 +773,7 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
       return step;
     }
     case "human": {
-      if (!ctx.only(path, raw, ["id", "kind", "gate", "acceptance", "on"], ["gate", "acceptance"])) return null;
+      if (!ctx.only(path, raw, ["id", "kind", "gate", "acceptance", "whenBaseMoves", "on"], ["gate", "acceptance"])) return null;
       let gate: HumanStepSpec["gate"] | null = null;
       if (ctx.only(`${path}.gate`, raw["gate"], ["summary", "evidenceRef"], ["summary"])) {
         const g = raw["gate"];
@@ -760,6 +804,14 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
       const on = parseOn(ctx, `${path}.on`, raw["on"], ["done", "failed"] as const, false);
       if (!gate || !acceptance || !on) return null;
       const step: HumanStepSpec = { id, kind: "human", gate, acceptance, on };
+      const wb = raw["whenBaseMoves"];
+      if (wb !== undefined && ctx.only(`${path}.whenBaseMoves`, wb, ["recheck", "conflicts"], ["recheck"])) {
+        const rc = wb["recheck"];
+        const recheck = isStr(rc) ? [rc] : Array.isArray(rc) && rc.length > 0 && rc.every(isStr) ? (rc as string[]) : null;
+        if (!recheck && rc !== undefined) ctx.error(`${path}.whenBaseMoves.recheck`, "must be a check step id, or a list of them", "Name the check steps to run again once the base is merged in, e.g. `recheck: validate`.");
+        if (wb["conflicts"] !== undefined && !isStr(wb["conflicts"])) ctx.error(`${path}.whenBaseMoves.conflicts`, "must be a step id or `escalate`", "Name the writing step that resolves a conflict, e.g. `conflicts: implement`.");
+        else if (recheck) step.whenBaseMoves = { recheck, ...(isStr(wb["conflicts"]) ? { conflicts: wb["conflicts"] } : {}) };
+      }
       return step;
     }
     default:

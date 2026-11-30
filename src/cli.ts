@@ -5,15 +5,15 @@
  *   percheron validate <engagement.yaml> [--json]
  *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
  *   percheron status   <engagement.yaml> [--json]
- *   percheron reopen   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--by <name>]
- *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--by <name>]
+ *   percheron reopen   <engagement.yaml> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]
+ *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
  *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
  *   percheron decisions <engagement.yaml> [--all] [--json] [--template]
  *   percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]
  *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --overrule-with "<text>" | --except) [--reason "<why>"] [--class-wide] [--by <name>] [--dry-run]
  *   percheron precedents <engagement.yaml> [--json]
- *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--from <decision-id>] [--by <name>]
+ *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--every-class] [--from <decision-id>] [--by <name>]
  *   percheron precedent-retire <engagement.yaml> <rule-id> --reason "<why>" [--by <name>]
  *   percheron stop     <engagement.yaml>
  *   percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]
@@ -52,15 +52,15 @@ const USAGE = [
   "  percheron validate <engagement.yaml> [--json]",
   "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   "  percheron status   <engagement.yaml> [--json]",
-  "  percheron reopen   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--by <name>]   (any node under way or escalated; controller stopped)",
-  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--by <name>]   (escalated node goes back to the step it stopped at, no new agent task before it; controller stopped)",
-  "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; controller stopped)",
+  "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; controller stopped)",
+  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; controller stopped)",
+  "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; controller stopped)",
   "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
   "  percheron decisions <engagement.yaml> [--all] [--json] [--template]   (the review queue; --all includes ruled and superseded; --template prints a review file to fill in)",
   "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; controller stopped)",
   "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (controller stopped)",
   "  percheron precedents <engagement.yaml> [--json]          (rules in force, and how rulings have gone per decision class)",
-  "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--from <decision-id>] [--by <name>]   (a standing rule; controller stopped)",
+  "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--every-class] [--from <decision-id>] [--by <name>]   (a standing rule; --every-class lets a decision of any class be filed under it; controller stopped)",
   "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (controller stopped)",
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
   "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
@@ -270,35 +270,47 @@ async function status(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
+/** The words of a command line that are not the spec, not a flag and not a flag's value. */
+function positional(file: string, args: string[], valued: string[]): string[] {
+  return args.filter((a, i) => !a.startsWith("--") && a !== file && !valued.includes(args[i - 1] ?? ""));
+}
+
 async function reopen(file: string, args: string[]): Promise<number> {
-  const node = args.filter((a) => !a.startsWith("--")).find((a) => a !== file && !/^\d+$/.test(a));
+  const nodes = positional(file, args, ["--reason", "--feedback", "--by"]);
   const reason = flag(args, "--reason");
-  if (!node || !reason) {
+  if (nodes.length === 0 || !reason) {
     process.stderr.write(USAGE);
     return 2;
   }
   const rt = await buildRuntime(file);
   const feedback = args.includes("--clear-feedback") ? null : flag(args, "--feedback");
   const by = flag(args, "--by");
-  await rt.controller.reopen(node, reason, { ...(feedback === undefined ? {} : { feedback }), ...(by ? { by } : {}), ...(args.includes("--update-base") ? { updateBase: true } : {}) });
+  const done = await rt.controller.reopenMany(nodes, reason, {
+    ...(feedback === undefined ? {} : { feedback }),
+    ...(by ? { by } : {}),
+    ...(args.includes("--update-base") ? { updateBase: true } : {}),
+    ...(args.includes("--done") ? { done: true } : {}),
+  });
+  process.stdout.write(`${rt.spec.name}: reopened ${done.length} node(s): ${done.join(", ")}; \`percheron run\` starts them again\n`);
   return 0;
 }
 
 async function retry(file: string, args: string[]): Promise<number> {
-  const node = args.filter((a) => !a.startsWith("--")).find((a) => a !== file && !/^\d+$/.test(a));
+  const node = positional(file, args, ["--reason", "--by", "--at"])[0];
   const reason = flag(args, "--reason");
   if (!node || !reason) {
     process.stderr.write(USAGE);
     return 2;
   }
   const rt = await buildRuntime(file);
-  const at = await rt.controller.retry(node, reason, flag(args, "--by"));
+  const from = flag(args, "--at");
+  const at = await rt.controller.retry(node, reason, flag(args, "--by"), from ? { at: from } : {});
   process.stdout.write(`${rt.spec.name}: ${node} is back at ${at}; \`percheron run\` continues from there\n`);
   return 0;
 }
 
 async function reject(file: string, args: string[]): Promise<number> {
-  const node = args.filter((a) => !a.startsWith("--")).find((a) => a !== file && !/^\d+$/.test(a));
+  const node = positional(file, args, ["--reason", "--feedback"])[0];
   const reason = flag(args, "--reason");
   if (!node || !reason) {
     process.stderr.write(USAGE);
@@ -307,6 +319,14 @@ async function reject(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file);
   const feedback = flag(args, "--feedback");
   await rt.controller.rejectGate(node, reason, feedback === undefined ? {} : { feedback });
+  // Say where the node went: `reject` reads as "send back", and the usual route is `escalate`.
+  const after = (await rt.ledger.load()).nodes.find((n) => n.nodeKey === node);
+  process.stdout.write(
+    after?.terminal === "escalated"
+      ? `${rt.spec.name}: ${node} is escalated: this gate's \`failed\` route is \`escalate\`, so nothing reruns yet.${feedback === undefined ? "" : " Your note is kept."} ` +
+        `Send it back with \`percheron reopen ${file} ${node} --reason "<why>"\`${feedback === undefined ? ' --feedback "<note>"' : " (the note goes with it)"}\n`
+      : `${rt.spec.name}: ${node} was sent back to ${after?.stepId ?? "the pipeline"}; \`percheron run\` continues from there\n`,
+  );
   return 0;
 }
 
@@ -495,7 +515,7 @@ async function precedentAdd(file: string, args: string[]): Promise<number> {
   const from = args.flatMap((a, i) => (a === "--from" && args[i + 1] ? [args[i + 1] as string] : []));
   const by = flag(args, "--by");
   const rt = await buildRuntime(file);
-  const rule = await rt.controller.addStandingRule({ class: cls, statement: text, ...(from.length ? { from } : {}), ...(by ? { by } : {}) });
+  const rule = await rt.controller.addStandingRule({ class: cls, statement: text, ...(from.length ? { from } : {}), ...(by ? { by } : {}), ...(args.includes("--every-class") ? { everyClass: true } : {}) });
   process.stdout.write(`standing rule ${rule.ref.id} is in force\n`);
   return 0;
 }
@@ -557,6 +577,14 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write(USAGE);
       return 2;
   }
+}
+
+// A reader that closes early (`percheron precedents spec.yaml | head`) is not an error: stop writing and leave.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit(0);
+    throw err;
+  });
 }
 
 main(process.argv.slice(2)).then(

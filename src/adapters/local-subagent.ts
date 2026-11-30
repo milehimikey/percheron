@@ -34,6 +34,14 @@
  *      named — the controller feeds it back into the retry. This catches what
  *      rules cannot (a Node script, a gradle task, `git -C ..`).
  *
+ *      The sweep sees a path, not who wrote it, so it is applied only where a
+ *      path can be the task's: never to the files the harness itself writes
+ *      there (`harnessPaths`: the provider's ledger or state file), and never
+ *      on behalf of a read-only task whose tools cannot write, which leaves
+ *      what it finds for the task that can have written it. A write by a
+ *      person in the main checkout while a writing task runs is still taken
+ *      for that task's: do not work there during a run (see operations.md).
+ *
  * Durability: every task has a disk record under `<stateDir>/tasks/`, and the
  * child's stdout streams to a file. If the controller dies, `status()` on a
  * fresh adapter recovers the result from disk; a dead pid with no parseable
@@ -98,6 +106,12 @@ export interface LocalSubagentConfig {
    * about — there is no "trust the agent" setting in between.
    */
   confine?: boolean;
+  /**
+   * Files in the main checkout that the harness itself writes during a run
+   * (the provider's own state), absolute or relative to `repoRoot`. The sweep
+   * leaves them alone: restoring one would undo the provider's record.
+   */
+  harnessPaths?: string[];
 }
 
 interface TaskRecord {
@@ -115,6 +129,8 @@ interface TaskRecord {
   deadlineAt?: string;
   /** `git status --porcelain` of the main checkout at dispatch (`XY path` lines). */
   mainSnapshot?: string[];
+  /** The task was dispatched read-only with tools that cannot write: a stray path cannot be its own. */
+  cannotWrite?: boolean;
   /** Set when the adapter killed the process; names the reason. */
   killedFor?: "timeout";
   result?: TaskResult;
@@ -179,11 +195,23 @@ export class LocalSubagentAdapter implements Adapter {
       const branch = opts?.branch ?? `impl/${nodeKey}`;
       const base = opts?.base ?? "main";
       await mkdir(join(this.cfg.stateDir, "worktrees"), { recursive: true });
-      await execFileAsync(
-        "git",
-        ["worktree", "add", location, "-b", branch, base],
-        { cwd: this.cfg.repoRoot },
-      );
+      // A branch that already exists is the node's earlier work (a done node sent back, a worktree removed by hand): stand on it.
+      const has = async (ref: string) => execFileAsync("git", ["rev-parse", "--quiet", "--verify", `${ref}^{commit}`], { cwd: this.cfg.repoRoot }).then(() => true, () => false);
+      if (await has(`refs/heads/${branch}`)) {
+        await execFileAsync("git", ["worktree", "add", location, branch], { cwd: this.cfg.repoRoot });
+      } else {
+        if (!(await has(base))) {
+          const { stdout } = await execFileAsync("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], { cwd: this.cfg.repoRoot }).catch(() => ({ stdout: "" }));
+          const local = stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+          const likely = ["main", "master", "trunk", "develop"].find((b) => local.includes(b));
+          throw new Error(
+            `local-subagent: the base branch "${base}" does not exist in ${this.cfg.repoRoot}, so no workspace can be cut for "${nodeKey}". ` +
+              `Name the branch the work starts from in the spec: \`work.config.base\` for the em provider (its plan always says \`main\`), \`defaults.base\` for a work plan` +
+              `${likely ? `; this repository has \`${likely}\`` : ""}.`,
+          );
+        }
+        await execFileAsync("git", ["worktree", "add", location, "-b", branch, base], { cwd: this.cfg.repoRoot });
+      }
     } else if (opts?.branch) {
       // A worktree is kept by node key. One left by another engagement that used the same key is someone else's work.
       const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: location });
@@ -239,6 +267,7 @@ export class LocalSubagentAdapter implements Adapter {
       }
       mainSnapshot = await this.mainStatus();
     }
+    const cannotWrite = !!request.readOnly && this.info().guarantees.readOnly === "harness";
 
     const out = await open(stdoutFile, "w");
     const child = spawn(this.cfg.claudeBin, args, {
@@ -265,6 +294,7 @@ export class LocalSubagentAdapter implements Adapter {
         ? { deadlineAt: new Date(startedAt.getTime() + limits.timeoutMs).toISOString() }
         : {}),
       ...(mainSnapshot ? { mainSnapshot } : {}),
+      ...(cannotWrite ? { cannotWrite } : {}),
     };
     await this.writeRecord(record);
     return { adapterId: "local-subagent", id };
@@ -320,6 +350,35 @@ export class LocalSubagentAdapter implements Adapter {
     const file = join(dir, name.replace(/[^\w.-]/g, "_"));
     await writeFile(file, content);
     return file;
+  }
+
+  /**
+   * Merge the base into the node's branch, in its worktree. The base is the
+   * local branch when there is one, else what was last fetched of it; nothing
+   * is fetched here, since a local base is moved by local merges. A merge
+   * that conflicts is undone and its files named.
+   */
+  async updateBase(nodeKey: string, request: { branch: string; base: string }): Promise<{ from: string; to: string; merged: boolean; conflicts?: string[]; mergeRef?: string }> {
+    const location = join(this.cfg.stateDir, "worktrees", nodeKey);
+    if (!(await exists(location))) throw new Error(`local-subagent: "${nodeKey}" has no worktree at ${location}; there is no branch checkout to bring the base into`);
+    const git = (args: string[]) => execFileAsync("git", args, { cwd: location, maxBuffer: 16 * 1024 * 1024 });
+    const on = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
+    if (on !== request.branch) throw new Error(`local-subagent: ${nodeKey} is on "${on}", not on its branch "${request.branch}"`);
+    const dirty = (await git(["status", "--porcelain", "--untracked-files=no"])).stdout.trim();
+    if (dirty) throw new Error(`local-subagent: ${nodeKey} has uncommitted changes; the base is not merged over them:\n${dirty.split("\n").slice(0, 10).join("\n")}`);
+    const known = (ref: string) => git(["rev-parse", "--quiet", "--verify", `${ref}^{commit}`]).then(() => true, () => false);
+    const mergeRef = request.base.startsWith("origin/") || (await known(request.base)) ? request.base : `origin/${request.base}`;
+    if (!(await known(mergeRef))) throw new Error(`local-subagent: the base "${request.base}" is not a branch this repository knows`);
+    const head = async () => (await git(["rev-parse", "HEAD"])).stdout.trim();
+    const from = await head();
+    try {
+      await git(["merge", "--no-edit", "--quiet", mergeRef]);
+    } catch {
+      const conflicts = (await git(["diff", "--name-only", "--diff-filter=U"]).catch(() => ({ stdout: "" }))).stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+      await git(["merge", "--abort"]).catch(() => {});
+      return { from, to: from, merged: false, conflicts, mergeRef };
+    }
+    return { from, to: await head(), merged: true, mergeRef };
   }
 
   async exec(
@@ -403,11 +462,20 @@ export class LocalSubagentAdapter implements Adapter {
     );
     const stateRel = relative(this.cfg.repoRoot, this.cfg.stateDir);
     const insideRepo = stateRel && !stateRel.startsWith("..");
+    const own = this.harnessRels();
     return stdout
       .split("\0")
       .filter((l) => l.length > 3)
       .filter((l) => !(insideRepo && (l.slice(3) === stateRel || l.slice(3).startsWith(stateRel + "/"))))
+      .filter((l) => !own.some((o) => l.slice(3) === o || l.slice(3) === `${o}.tmp`))
       .sort();
+  }
+
+  /** `harnessPaths` as git names them: relative to the main checkout, those outside it dropped. */
+  private harnessRels(): string[] {
+    return (this.cfg.harnessPaths ?? [])
+      .map((p) => relative(this.cfg.repoRoot, resolve(this.cfg.repoRoot, p)).split(sep).join("/"))
+      .filter((r) => r && !r.startsWith(".."));
   }
 
   /**
@@ -415,7 +483,9 @@ export class LocalSubagentAdapter implements Adapter {
    * snapshot; quarantine and restore anything new; name the violation.
    */
   private async sweepMainCheckout(record: TaskRecord): Promise<string[]> {
-    if (!record.mainSnapshot) return [];
+    // A task that could not write cannot have written these: they are a person's, or a
+    // writing task's, whose own sweep still finds them. Nothing is moved and nobody is blamed.
+    if (!record.mainSnapshot || record.cannotWrite) return [];
     const before = new Set(record.mainSnapshot.map((l) => l.slice(3)));
     const escaped = (await this.mainStatus()).filter((l) => !before.has(l.slice(3)));
     if (!escaped.length) return [];
@@ -452,7 +522,8 @@ export class LocalSubagentAdapter implements Adapter {
       ? ` (tasks ${concurrent.join(", ")} were live at the same time; the escape is attributed to the first task collected)`
       : "";
     return [
-      `workspace-escape: ${rels.length} path(s) written to the main checkout ${this.cfg.repoRoot} instead of the workspace ${record.workspace.location}; quarantined to ${qdir}, checkout restored: ${rels.join(", ")}${attribution}`,
+      `workspace-escape: ${rels.length} path(s) written to the main checkout ${this.cfg.repoRoot} instead of the workspace ${record.workspace.location}; quarantined to ${qdir}, checkout restored: ${rels.join(", ")}${attribution}. ` +
+        `If you did not write them, a person did while this task ran: they are intact in the quarantine directory, and can be moved back once no task is running`,
     ];
   }
 
@@ -467,7 +538,7 @@ export class LocalSubagentAdapter implements Adapter {
     for (const id of ids) {
       if (id === exceptId) continue;
       const r = await this.readRecord(id);
-      if (r && !r.result && r.pid !== null && pidAlive(r.pid)) live.push(id);
+      if (r && !r.result && !r.cannotWrite && r.pid !== null && pidAlive(r.pid)) live.push(id);
     }
     return live;
   }
