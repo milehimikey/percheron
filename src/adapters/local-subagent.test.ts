@@ -357,6 +357,19 @@ test(
 
 test("updateBase: the base is merged into the node's branch in its worktree; a conflict is undone and named (#52)", async () => {
   const a = adapter();
+  // The adapter's merge is a commit, made as whoever git is configured for on the machine. A machine with no
+  // identity (a CI runner) cannot make one: that is an error naming git's reason, never a conflict with no files.
+  const ident = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] as const;
+  const saved = ident.map((k) => process.env[k]);
+  for (const k of ident) process.env[k] = k.endsWith("EMAIL") ? "t@t" : "t";
+  try {
+    await updateBaseCases(a);
+  } finally {
+    ident.forEach((k, i) => (saved[i] === undefined ? delete process.env[k] : (process.env[k] = saved[i])));
+  }
+});
+
+async function updateBaseCases(a: LocalSubagentAdapter): Promise<void> {
   const git = (cwd: string, ...args: string[]) => execFileAsync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd });
   const ws = await a.provisionWorkspace("based", { branch: "impl/based", base: "main" });
   await writeFile(join(ws.location, "mine.txt"), "mine\n");
@@ -389,7 +402,7 @@ test("updateBase: the base is merged into the node's branch in its worktree; a c
   await assert.rejects(a.updateBase("based", { branch: "impl/based", base: "main" }), /has uncommitted changes/);
   await assert.rejects(a.updateBase("nobody", { branch: "impl/nobody", base: "main" }), /has no worktree/);
   await a.releaseWorkspace(ws);
-});
+}
 
 test("a base branch the repository does not have is refused with what to set, not with git's error (#58)", async () => {
   const a = adapter();

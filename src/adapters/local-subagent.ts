@@ -373,9 +373,15 @@ export class LocalSubagentAdapter implements Adapter {
     const from = await head();
     try {
       await git(["merge", "--no-edit", "--quiet", mergeRef]);
-    } catch {
+    } catch (err) {
       const conflicts = (await git(["diff", "--name-only", "--diff-filter=U"]).catch(() => ({ stdout: "" }))).stdout.split("\n").map((l) => l.trim()).filter(Boolean);
       await git(["merge", "--abort"]).catch(() => {});
+      // Only unmerged files make it a conflict. Anything else (no committer identity on this
+      // machine, a hook that refused) is a merge that could not be made, and is said as that.
+      if (conflicts.length === 0) {
+        const e = err as { stderr?: string; message?: string };
+        throw new Error(`local-subagent: could not merge ${mergeRef} into ${request.branch} for ${nodeKey}: ${(e.stderr?.trim() || e.message || "git merge failed").split("\n").slice(0, 4).join(" / ")}`);
+      }
       return { from, to: from, merged: false, conflicts, mergeRef };
     }
     return { from, to: await head(), merged: true, mergeRef };
