@@ -24,4 +24,4 @@ Read in this order if you are new:
 9. [Benchmark: a cloud machine, November 2026](benchmark-toolshed-2026-11.md). The same
    five slices again on one AWS machine, then a new feature of seven slices.
 
-Version: these pages describe percheron 0.0.5. The spec format is `0.2` and will change.
+Version: these pages describe percheron 0.0.6. The spec format is `0.2` and will change.
