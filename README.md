@@ -7,7 +7,7 @@ they act. It sits above any agent harness, local or cloud.
 
 Named for the draft workhorse breed: the animal harnesses exist for, and they pull in teams.
 
-**Status: 0.0.5.** It runs, it has been benchmarked twice on a real codebase, its output
+**Status: 0.0.6.** It runs, it has been benchmarked twice on a real codebase, its output
 has been audited once by em's conformance loop, and the documentation is new. Expect the spec format and the contracts to move. The first work
 provider is [em](https://github.com/milehimikey/em), the event modeling CLI, because an
 event model with hundreds of slices is the canonical case. Providers are pluggable;
