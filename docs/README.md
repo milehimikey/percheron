@@ -23,5 +23,7 @@ Read in this order if you are new:
    run, on a laptop, with numbers and what it changed.
 9. [Benchmark: a cloud machine, November 2026](benchmark-toolshed-2026-11.md). The same
    five slices again on one AWS machine, then a new feature of seven slices.
+10. [Releasing](release.md). How a version reaches npm: staged by CI under trusted
+    publishing, approved by a person with 2FA, and the one-time setup on npmjs.com.
 
 Version: these pages describe percheron 0.0.6. The spec format is `0.2` and will change.
