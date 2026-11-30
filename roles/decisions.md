@@ -54,6 +54,8 @@ If your reading list includes a `precedents-in-force` file, or your facts includ
   applying the rule here took real judgment that a reviewer should be able to see, record
   the decision and add `"applies": "<the rule's id>"`. It is then filed under the rule
   and not sent for review. Never use `applies` for a choice the rule does not settle.
+  A rule answers decisions of its own class; one marked `everyClass` answers its question
+  under whatever class your decision is recorded.
 - A `case` is what a person ruled on one earlier question of that class. If your question
   is the same kind, decide the same way and cite the case in your basis. If yours differs
   in a way that matters, record your decision, cite the case, and say what differs.

@@ -21,6 +21,7 @@ work:                               # G1: the graph is DERIVED by the provider
     onGateParked: awaiting-merge
     onGateCleared: merged
     onEscalate: held
+    onReopen: planned               # without it em goes on holding a node `percheron reopen` put back
 
 tools:                              # S4 pins: carried for the host's CI check
   em: ">=1.19.5 <2.0.0"
@@ -40,6 +41,7 @@ scheduling:                         # G2: no level barriers
   dispatchWhen: upstreamsMerged && ready
   maxConcurrent: 4
   levels: orderingHintOnly
+  # holdWhen: { escalatedAtStep: 2, unruledInClass: 2 }   # stop starting nodes when several stop on one question
 
 roles:                              # role -> executor binding (G5)
   implementer: { adapter: local-subagent, model: sonnet }
@@ -68,7 +70,7 @@ pipeline:                           # per-node template, applied to every derive
     - id: validate                  # deterministic, adapter-located, controller-judged
       kind: check
       run:
-        - em validate {config.model} --slice-ready {node.key} --json
+        - em validate {config.model} --slice-ready {node.key} --json   # the path is rewritten to be read from the workspace root
         - ["./gradlew", "test", "--quiet"]
       retryUnrelated: 1               # a shared-suite flake outside this node's diff is re-run once before it costs a round
       on: { done: judge, failed: implement }
@@ -103,4 +105,5 @@ pipeline:                           # per-node template, applied to every derive
         summary: "Slice ready: validate PASS, review and critique done"
         evidenceRef: evidence/bundle.md
       acceptance: { observer: git-merged, candidateRef: branch, verdicts: [merged] }
+      whenBaseMoves: { recheck: validate, conflicts: implement }   # a sibling merged: merge the base in and validate again
       on: { done: node-done, failed: escalate }

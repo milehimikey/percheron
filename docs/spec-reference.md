@@ -45,18 +45,18 @@ Relative paths resolve against the directory the spec file is in.
 |---|---|---|
 | `provider` | yes | A registered provider id. Only `em` exists. |
 | `config` | yes | A mapping the provider parses itself. See the em block below. |
-| `transitions` | no | A mapping of the five controller moments to the provider's own state names. Keys: `onDispatch`, `onGateParked`, `onGateCleared`, `onEscalate`, `onReopen`. Values must be strings. For em the usual values are `building`, `awaiting-merge`, `merged`, `held`, `planned`. |
+| `transitions` | no | A mapping of the five controller moments to the provider's own state names. Keys: `onDispatch`, `onGateParked`, `onGateCleared`, `onEscalate`, `onReopen`. Values must be strings. For em the usual values are `building`, `awaiting-merge`, `merged`, `held`, `planned`. `onEscalate` without `onReopen` is a warning: em holds a `held` node, so a node put back with `percheron reopen` would never start again. |
 
 ### work.config for the em provider
 
 | Key | Required | Rule |
 |---|---|---|
-| `model` | yes | Path to the `.em` model file. Resolved from the spec's directory at run time. |
+| `model` | yes | Path to the `.em` model file. Resolved from the spec's directory at run time. The slice document, the constitution and the engagement's context documents are handed to agents as paths from the repository root, which is where an agent's workspace starts. |
 | `engagement` | yes | The em engagement slug. It must already exist. |
 | `code` | no | Path to the code repository for em's foundation check. Omitted means the foundation is not checked. |
 | `emBin` | no | The em binary. Default `em` on `PATH`. |
 | `branchPrefix` | no | A branch name fragment such as `percheron/`. Nodes then build on `<prefix><key>` instead of em's `impl/<key>`. Letters, digits, `.`, `_`, `-`, `/` only. |
-| `base` | no | The branch every node is cut from and merged into. Default: em's own, which is always `main`. Name a feature branch here to keep the slices off `main` until the whole feature is merged. |
+| `base` | no | The branch every node is cut from and merged into. Default: em's own, which is always `main`. Name a feature branch here to keep the slices off `main` until the whole feature is merged. A repository whose default branch is not `main` (`master`, say) must name it here: em does not look, and a node cannot be cut from a branch that does not exist. |
 
 ### work.config for the workplan provider
 
@@ -122,6 +122,7 @@ finished nodes should stay finished.
 | `dispatchWhen` | no | Only `upstreamsMerged && ready` is implemented. |
 | `maxConcurrent` | no | Positive integer. Default 4. Live, unparked nodes at once. |
 | `levels` | no | Only `orderingHintOnly`. Levels never gate dispatch. |
+| `holdWhen` | no | When to stop starting new nodes because several have stopped on what is likely one question. `escalatedAtStep: N`: N nodes stand escalated at the same step. `unruledInClass: N`: N nodes have an unruled decision of the same class. N is 2 or more. Nodes under way finish, and a node a person reopened still starts. Absent: never held. |
 
 ## decisions
 
@@ -355,7 +356,7 @@ is bounded by `maxRounds`.
 
 | Key | Required | Rule |
 |---|---|---|
-| `run` | yes | A non-empty list of commands. Each is an argv list, or a string split shell-style with no shell at run time. `{node.key}` is replaced at run time with the node's key, `{node.base}` with the commit the node's branch left its base at, and `{node.signedBy}` with the name given at the node's sign-off gate. `{config.<path>}` is replaced at load time from `work.config` and must resolve to a scalar. Any other brace placeholder is an error. |
+| `run` | yes | A non-empty list of commands. Each is an argv list, or a string split shell-style with no shell at run time. `{node.key}` is replaced at run time with the node's key, `{node.base}` with the commit the node's branch left its base at, and `{node.signedBy}` with the name given at the node's sign-off gate. `{config.<path>}` is replaced at load time from `work.config` and must resolve to a scalar. A value that names a file or directory beside the spec (it exists, and is written with a `/` or is a file) is replaced with its path from the repository root, because a check runs at the root of the node's workspace and not in the spec's directory; a file outside the repository is given absolutely. A slug or a branch name is left as written. Any other brace placeholder is an error. |
 | `retryUnrelated` | no | A non-negative integer, default 0. When a command fails and every test it names as failing lies outside the node's diff, the command is run again, up to this many times, before the failure is routed. 1 is the usual value. |
 | `irreversible` | no | Boolean. Mark a step whose commands cannot be taken back: applying a plan, running a migration, publishing a release. See the rules below. |
 | `escalateOn` | no | A non-empty list of exit codes, each from 1 to 255. A command that exits with one of them says the failure is not the work's to fix. See below. |
@@ -416,9 +417,10 @@ in. The controller's own diff for `retryUnrelated` is taken the same way.
 |---|---|---|
 | `gate.summary` | yes | One line telling the person what they are accepting. Printed when the node parks. |
 | `gate.evidenceRef` | no | Path or URL to the evidence. |
-| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of `main`, locally or on `origin` after a fetch. `pr-merged`: the forge has reported the candidate pull request merged, in a signed delivery the ledger service recorded; no checkout and no forge credential is needed, and a squash merge counts. `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. `decisions-ruled`: the gate clears when every decision the node made has a ruling. With the last two, leave out the candidate and the verdicts. |
+| `acceptance.observer` | yes | `git-merged`: the candidate branch must become an ancestor of the node's base (`main` when the node names none), locally or on `origin` after a fetch. `pr-merged`: the forge has reported the candidate pull request merged, in a signed delivery the ledger service recorded; no checkout and no forge credential is needed, and a squash merge counts. `sign-off`: a named person clears the gate with `percheron accept`, and nothing else does. `decisions-ruled`: the gate clears when every decision the node made has a ruling. With the last two, leave out the candidate and the verdicts. |
 | `acceptance.candidateRef` | yes, or `candidate` | Which harvested node ref is the candidate: `branch` or `pr`. `candidate: "{branch}"` is accepted and means the same. |
 | `acceptance.verdicts` | yes | A non-empty list of verdicts that clear the gate, such as `[merged]`. |
+| `whenBaseMoves` | no | What a node parked here does when its base has moved. `recheck`: a check step id, or a list of them, run again in order once the base is merged into the node's branch; the node returns to this gate when they pass. `conflicts`: the writing agent step a node goes to when the merge conflicts, told which files; absent, it escalates. The base is merged on parking and each time another node of the engagement finishes. See "When the base moves under a parked node" in operations. |
 | `on` | yes | Exits `done` and `failed`. `failed` runs when a human rejects the gate. |
 
 A pipeline should have one human step that waits for an observed fact. With more than one,

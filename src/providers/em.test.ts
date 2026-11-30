@@ -94,3 +94,44 @@ test("parseConfig: base is optional and must be a branch name", () => {
   assert.equal(p.parseConfig({ model: "m.em", engagement: "e" }).base, undefined);
   assert.throws(() => p.parseConfig({ model: "m.em", engagement: "e", base: "not a branch" }), /base/);
 });
+
+test("paths are handed over as a workspace reads them, and a context document that is there is not reported missing (#53)", async () => {
+  const { mkdtemp, mkdir, writeFile, chmod } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  // A repository with the spec in one directory and the model in another, as in the run that found this.
+  const root = await mkdtemp(join(tmpdir(), "em-paths-"));
+  await mkdir(join(root, ".git"));
+  await mkdir(join(root, "percheron"));
+  await mkdir(join(root, "model", "slices"), { recursive: true });
+  await mkdir(join(root, "docs"));
+  await writeFile(join(root, "model", "slices", "place-hold.md"), "# Place Hold\n");
+  await writeFile(join(root, "model", "constitution.md"), "# Rules\n");
+  await writeFile(join(root, "docs", "nfr.md"), "# NFR\n");
+  const plan = {
+    engagementPlanSchemaVersion: "1.4",
+    slices: [],
+    context: ["docs/nfr.md", "docs/gone.md"],
+    preflight: [
+      { kind: "context-missing", subject: "docs/nfr.md", slices: ["place-hold"], message: 'context document "docs/nfr.md" does not exist' },
+      { kind: "context-missing", subject: "docs/gone.md", slices: ["place-hold"], message: 'context document "docs/gone.md" does not exist' },
+    ],
+  };
+  const em = join(root, "em");
+  await writeFile(em, `#!/bin/sh\ncat <<'JSON'\n${JSON.stringify(plan)}\nJSON\n`);
+  await chmod(em, 0o755);
+
+  const cwd = process.cwd();
+  process.chdir(join(root, "percheron")); // the controller runs the provider from the spec's directory
+  try {
+    const p = new EmProvider();
+    const config = p.parseConfig({ model: "../model/shop.em", engagement: "build", emBin: em });
+    const issues = await p.preflight(config);
+    assert.deepEqual(issues.map((i) => i.detail.split(" [")[0]), ['context document "docs/gone.md" does not exist'], "only the document that is really absent is reported");
+    const ctx = await p.nodeContext(config, { key: "place-hold", dependsOn: [], meta: {}, specs: [{ ref: { kind: "spec", id: "shop/place-hold" }, path: "slices/place-hold.md" }] });
+    assert.deepEqual(ctx.briefRefs, ["model/slices/place-hold.md", "model/constitution.md", "docs/nfr.md"], "each path is read from the repository root, where the agent starts");
+    assert.deepEqual(p.statePaths(config), ["../model/engagements/build.md"]);
+  } finally {
+    process.chdir(cwd);
+  }
+});

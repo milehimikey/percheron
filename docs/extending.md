@@ -25,6 +25,7 @@ an em file directly; everything goes through `--json` commands with pinned schem
 | `readiness(config, key)` | Say whether one node may start now and, if not, the codes that block it. |
 | `nodeContext(config, node)` | Return the small set of things an agent on this node must read first and the named facts it needs. Keep it minimal; this is not a dumping ground. |
 | `onTransition(config, key, transition)` | The only write. Record the business state the spec's `transitions` block named, with any refs such as a branch or PR. Idempotent per node and state. |
+| `statePaths(config)` | Optional. The files the provider itself writes during a run, as paths. An adapter that sweeps the main checkout for stray writes leaves them alone. A provider that writes inside the checkout and omits this has its own state quarantined and put back. |
 
 Two providers ship. `em` derives the graph from an event model. `workplan` derives it from
 a plain YAML list of nodes and dependencies, for work no domain tool describes; it is also
@@ -49,6 +50,7 @@ on a local Claude Code process, a cloud session, or a CI job by swapping this la
 | `cancel(ref)` | Stop a task, if `guarantees.cancel` says it can. |
 | `exec(ws, argv, {timeoutMs})` | Run a command in the workspace and return exit code, stdout and stderr. The controller judges; the adapter only locates and executes. |
 | `recordEvidence(key, name, content)` | Optional. File a controller-produced artifact, such as a failing check's full output, with the node's evidence and return a reference. |
+| `updateBase(key, {branch, base})` | Optional. Merge the base into the node's branch and say what happened: the commit before and after, and on a conflict the files, with the merge undone. `mergeRef` is the name an agent gives `git merge` to reach the same base. Needed for `reopen --update-base` and for a gate's `whenBaseMoves`. |
 
 Rules the local adapter follows and any adapter should: limits are enforced by the
 harness, not requested in the prompt. Read-only means the harness denies writes. A task's

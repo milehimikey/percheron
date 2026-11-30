@@ -80,4 +80,12 @@ export interface Provider<C = unknown> {
     nodeKey: string,
     transition: NodeTransition,
   ): Promise<void>;
+
+  /**
+   * Optional: the files this provider itself writes while a run is under way
+   * (its business ledger, a state sidecar), as absolute paths. An adapter that
+   * sweeps the main checkout for stray writes leaves them alone: they are the
+   * harness's own, never a task's.
+   */
+  statePaths?(config: C): string[];
 }

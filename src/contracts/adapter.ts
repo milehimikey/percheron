@@ -292,8 +292,10 @@ export interface Adapter {
    * with the fetched base left in place so the agent can merge it by hand.
    * It is how a change made on the base after a node began (a corrected
    * document, a ruling written down) reaches work already in progress.
+   * `mergeRef` is the name an agent in the workspace gives `git merge` to
+   * reach the same base (`origin/<base>` when absent).
    */
-  updateBase?(nodeKey: string, request: { branch: string; base: string }): Promise<{ from: string; to: string; merged: boolean; conflicts?: string[] }>;
+  updateBase?(nodeKey: string, request: { branch: string; base: string }): Promise<{ from: string; to: string; merged: boolean; conflicts?: string[]; mergeRef?: string }>;
 
   /**
    * The controller is about to exit on purpose (`percheron stop`, SIGTERM):
