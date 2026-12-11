@@ -76,4 +76,15 @@ In November the same five slices and a new seven-slice feature ran on one AWS ma
 - More providers, and a plugin registry; today the registry is a `switch` in `src/run.ts`.
 - A stable spec format. `specVersion: "0.2"` is validated strictly, but it will change.
 
-MIT.
+## Why this is open
+
+percheron is published as a worked example of building a harness: one person's attempt,
+with the reasoning left in. The docs say why each piece exists, the benchmarks say what it
+cost and where it failed, and the "Not yet" list above is honest. Read it, run it, take
+what is useful, and build your own. Issues and pull requests are welcome; the spec format
+and the contracts are not stable, so expect them to move under you.
+
+## Licence
+
+[MIT](https://github.com/milehimikey/percheron/blob/main/LICENSE). The one vendored file,
+the Kotlin grammar in `vendor/`, is also MIT and carries its own notice beside it.
