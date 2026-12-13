@@ -90,6 +90,32 @@ HTML report path, the excerpt begins with one `FAILED <class>.<test>: <message>`
 failing test read from the JUnit XML, even when the runner itself printed nothing but
 "12 tests completed, 1 failed".
 
+### What an agent was given
+
+`checks/case-<step>-g<generation>r<round>.json` is written at every agent dispatch, before
+the task starts. It is the dispatch as the agent met it:
+
+| Field | What it holds |
+|---|---|
+| `contract` | The role contract's path, the SHA-256 of its content, and the content itself |
+| `context.briefs` | Each brief's path and the SHA-256 of its content at that moment. `null` when it could not be read |
+| `context.facts` | The facts handed over, with the feedback of earlier rounds among them |
+| `role`, `model`, `readOnly`, `produces`, `limits` | The task as it was asked for |
+| `inputs` | The decisions handed over, by id and version |
+| `workspace.head` | The commit the workspace stood at |
+| `workspace.patch` | Uncommitted changes to tracked files, as `git diff HEAD --binary`. Past 1 MB it is left out and `patchBytes` says how large it was |
+| `workspace.untracked` | Untracked files, by name. Their content is not kept |
+
+The `dispatched` event names the file and its SHA-256 in `case`, so a case changed
+afterwards is seen to have been. Use it to answer "what did the agent actually read?":
+whether a brief changed between two rounds, which feedback a retry carried, what the
+contract said that day.
+
+A case is a record and nothing reads it to decide anything. If it cannot be written, the
+log says `could not file the case for <step>` and the task is dispatched without one. A
+case holds whatever the facts hold, so treat the evidence directory as you treat the
+ledger.
+
 ## The knobs
 
 **Guards** live under `pipeline.guards` and bound one traversal of the pipeline.

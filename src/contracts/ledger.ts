@@ -130,6 +130,12 @@ export type LedgerEvent =
        * in `madeBy.run`), who it ran as, and where in the node's life it fell.
        */
       run?: Ref; role?: string; model?: string; round?: number; generation?: number; readOnly?: boolean;
+      /**
+       * Where the case for this dispatch was filed (what the agent was
+       * given, and where the workspace stood), and the hash of that file, so
+       * a case that was changed afterwards is seen to have been.
+       */
+      case?: { ref: string; sha256: string };
     }
   | {
       kind: "exited"; nodeKey: string; stepId: string; exit: ExitKind; artifacts: Artifact[];

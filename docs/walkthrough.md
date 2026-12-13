@@ -383,7 +383,7 @@ is reported as a failed exit marked indeterminate, never silently retried.
 | `.percheron/worktrees/<key>/` | The node's git worktree on its branch |
 | `.percheron/tasks/<id>/` | One record per dispatched task, with the agent's raw output |
 | `.percheron/evidence/<key>/<role>-<id>/` | The artifacts each agent step wrote |
-| `.percheron/evidence/<key>/checks/` | Full output of failing checks |
+| `.percheron/evidence/<key>/checks/` | Full output of failing checks, and one `case-<step>-g<generation>r<round>.json` per agent dispatch: what the agent was given |
 | `.percheron/quarantine/<id>/` | Files an agent wrote outside its worktree, if that ever happens |
 | `engagements/<slug>.md` | em's engagement file and ledger, the business state |
 

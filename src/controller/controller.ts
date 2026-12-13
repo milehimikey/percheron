@@ -84,6 +84,7 @@ import type {
 import { isBuiltInGate } from "./spec.js";
 import { SYMBOL_LANGUAGES, changedLines, kotlinDeclarations, touchedDeclarations } from "../symbols.js";
 import type { Notice, NoticeKind, Notifier } from "./notify.js";
+import { buildCase, serializeCase } from "./cases.js";
 
 /** The acceptance a person gives by name with `percheron accept`; see `HumanStepSpec`. */
 const SIGN_OFF = "sign-off";
@@ -131,6 +132,12 @@ export interface ControllerDeps {
    * evidence directory per node, named in the notice when given.
    */
   notify?: { notifier: Notifier; on?: readonly NoticeKind[]; evidenceRoot?: string };
+  /**
+   * File a case at every dispatch: what the agent was given and where the
+   * workspace stood. See `cases.ts`. The CLI switches it on; a host that
+   * builds a Controller itself opts in.
+   */
+  cases?: boolean;
   /** Progress lines for a human tail; default console.error. */
   log?: (line: string) => void;
 }
@@ -1758,7 +1765,7 @@ export class Controller {
       this.humanNote(state, context);
       await this.reviewBase(adapter, ws, state, context);
       context.facts["rubrics"] = step.rubrics.join(",");
-      state.activeTask = await adapter.createTask({
+      const request: TaskRequest = {
         idempotencyKey: this.taskKey(node, state, step.id),
         role: step.role,
         ...(role.model ? { model: role.model } : {}),
@@ -1768,9 +1775,11 @@ export class Controller {
         readOnly: true,
         produces: ["verdict"],
         ...(Object.keys(limits).length ? { limits } : {}),
-      });
+      };
+      const filed = await this.recordCase(adapter, ws, node, state, step.id, request);
+      state.activeTask = await adapter.createTask(request);
       this.watchDeadline(state, adapter, state.activeTask, limits);
-      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: step.id, task: state.activeTask, ...this.runFacts(node, state, step.id, step.role, true) });
+      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: step.id, task: state.activeTask, ...this.runFacts(node, state, step.id, step.role, true), ...filed });
       this.log(`${node.key}: dispatched ${step.id} (${step.role}, rubrics ${step.rubrics.join(", ")}) round ${state.round}`);
       return;
     }
@@ -1864,6 +1873,7 @@ export class Controller {
         produces: step.produces,
         ...(Object.keys(limits).length ? { limits } : {}),
       };
+      const filed = await this.recordCase(adapter, ws, node, state, step.id, request);
       state.activeTask = await adapter.createTask(request);
       this.watchDeadline(state, adapter, state.activeTask, limits);
       await this.deps.ledger.append({
@@ -1873,6 +1883,7 @@ export class Controller {
         task: state.activeTask,
         ...(inputs ? { inputs } : {}),
         ...this.runFacts(node, state, step.id, step.role, !!step.readOnly),
+        ...filed,
       });
       this.log(`${node.key}: dispatched ${step.id} (${step.role}) round ${state.round}`);
       return;
@@ -1993,7 +2004,7 @@ export class Controller {
       if (m.readOnly) await this.reviewBase(adapter, ws, state, context);
       this.decisionBrief(m, context);
       const inputs = await this.decisionInputs(node, state, m.id, adapter, context);
-      const ref = await adapter.createTask({
+      const request: TaskRequest = {
         idempotencyKey: this.taskKey(node, state, m.id),
         role: m.role,
         ...(role.model ? { model: role.model } : {}),
@@ -2004,10 +2015,12 @@ export class Controller {
         ...(m.readOnly ? { readOnly: true } : {}),
         produces: m.produces,
         ...(limits && Object.keys(limits).length ? { limits } : {}),
-      });
+      };
+      const filed = await this.recordCase(adapter, ws, node, state, m.id, request);
+      const ref = await adapter.createTask(request);
       state.groupTasks[m.id] = { ref };
       this.watchDeadline(state, adapter, ref, limits);
-      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref, ...(inputs ? { inputs } : {}), ...this.runFacts(node, state, m.id, m.role, !!m.readOnly) });
+      await this.deps.ledger.append({ kind: "dispatched", nodeKey: node.key, stepId: m.id, task: ref, ...(inputs ? { inputs } : {}), ...this.runFacts(node, state, m.id, m.role, !!m.readOnly), ...filed });
       this.log(`${node.key}: dispatched ${m.id} (${m.role}) ‖ group of ${members.length}`);
     }
 
@@ -2717,6 +2730,25 @@ export class Controller {
 
   /** Stable across controller crashes; distinct across reopen generations. */
   /** What a `dispatched` event says about the run beyond its task: who it ran as and where in the node's life it fell. */
+  /**
+   * Files what this dispatch hands the agent, and returns what the
+   * `dispatched` event says of it. Off unless the host asked for cases and
+   * the adapter can file evidence. A case that cannot be written is one log
+   * line: the dispatch goes ahead without it.
+   */
+  private async recordCase(adapter: Adapter, ws: WorkspaceRef, node: WorkNode, state: NodePipelineState, stepId: string, request: TaskRequest): Promise<{ case?: { ref: string; sha256: string } }> {
+    if (!this.deps.cases || !adapter.recordEvidence) return {};
+    try {
+      const built = await buildCase(adapter, ws, request, { engagement: this.spec.name, node: node.key, step: stepId, run: this.taskKey(node, state, stepId), refs: state.refs });
+      const { text, sha256 } = serializeCase(built);
+      const ref = await adapter.recordEvidence(node.key, `case-${stepId}-g${state.generation ?? 0}r${state.round}.json`, text);
+      return { case: { ref, sha256 } };
+    } catch (err) {
+      this.log(`${node.key}: could not file the case for ${stepId}: ${(err as Error).message}`);
+      return {};
+    }
+  }
+
   private runFacts(node: WorkNode, state: NodePipelineState, stepId: string, roleName: string, readOnly: boolean) {
     const model = this.spec.roles[roleName]?.model;
     return {
