@@ -14,8 +14,8 @@
 #                 "-e", "DOCKER_HOST=tcp://percheron-dind:2375",
 #                 "-e", "TESTCONTAINERS_HOST_OVERRIDE=percheron-dind"]
 #
-# The network holds the nested daemon and the sandboxes and nothing else: Axon
-# Server and the ledger service are on `percheron`, which sandboxes do not join.
+# The network holds the nested daemon and the sandboxes and nothing else: the
+# event store and the ledger service are on `percheron`, which sandboxes do not join.
 # The daemon listens without TLS, so every sandbox on the network can use it,
 # and it runs privileged. One sandbox can therefore reach containers another
 # one started. That is acceptable for one owner's runs and not beyond that.

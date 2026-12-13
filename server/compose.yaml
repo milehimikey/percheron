@@ -1,20 +1,12 @@
-# Axon Server for development. The free plan is for non-production use: run it
-# while you work and bring it down afterwards (`docker compose down`).
+# UmaDB, the event store, for development. One file in the `events` volume.
+# A fixed version: UmaDB is at 0.x and its file format may change between releases.
 services:
-  axon-server:
-    image: axoniq/axonserver:2026.0.6
-    hostname: axon-server
+  umadb:
+    image: umadb/umadb:0.8.7
     ports:
-      - "8024:8024"   # HTTP API and dashboard
-      - "8124:8124"   # gRPC, what the ledger service connects to
-    environment:
-      AXONIQ_AXONSERVER_HOSTNAME: axon-server
-      AXONIQ_AXONSERVER_STANDALONE_DCB: "true"    # the ledger is tags and append conditions: it needs DCB
-      AXONIQ_AXONSERVER_DEVMODE_ENABLED: "true"   # lets tests purge events; never in production
+      - "127.0.0.1:50051:50051"   # gRPC, what the ledger service connects to
     volumes:
-      - data:/axonserver/data
-      - events:/axonserver/events
-      - log:/axonserver/log         # the replication log; without it a restart finds data it cannot account for
+      - events:/data
   # The graph the ledger service projects into, when `percheron.graph.uri` is set.
   # Community edition; no password here because it listens on this machine only.
   neo4j:
@@ -28,7 +20,5 @@ services:
     volumes:
       - graph:/data
 volumes:
-  data: { driver: local }
   events: { driver: local }
-  log: { driver: local }
   graph: { driver: local }
