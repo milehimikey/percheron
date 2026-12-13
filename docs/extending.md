@@ -83,10 +83,8 @@ reads too, so `percheron validate` can refuse a spec without building anything:
 | `sandbox` | harness¹ | harness | harness | harness | yes | harness |
 | `t3` | sweep | none | none | sweep³ | no | sweep² |
 
-1. `none` when the spec's `readOnlyTools` adds a write-capable tool, scoped or not:
-   `Bash(git diff:*)` counts. A read-only step on such a role is refused, since `readOnly`
-   cannot be accepted as `none`. This is a breaking change for specs that granted scoped
-   Bash to reviewers.
+1. `none` when the spec's `readOnlyTools` adds a write-capable tool. A read-only step on
+   such a role is refused, since `readOnly` cannot be accepted as `none`.
 2. Deny rules prevent most stray writes, but not a script or a build tool, so the guarantee
    rests on the sweep. `none` with `confine: false`. (`t3` has the sweep and no deny rules.)
 3. The controller's sweep: the `t3` CLI cannot stop a thread.
