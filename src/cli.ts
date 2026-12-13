@@ -36,6 +36,7 @@
  */
 
 import { readFile } from "node:fs/promises";
+import { flakyTests } from "./controller/flakes.js";
 import { join, resolve } from "node:path";
 
 import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-loader.js";
@@ -249,10 +250,12 @@ async function status(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
   const summary = await rt.controller.summary();
-  const nodes: NodePipelineState[] = (await rt.ledger.load()).nodes;
+  const loaded = await rt.ledger.load();
+  const nodes: NodePipelineState[] = loaded.nodes;
+  const flaky = flakyTests(loaded.events);
   const upstream = await rt.controller.upstreamStatus();
   if (args.includes("--json")) {
-    process.stdout.write(JSON.stringify({ summary, nodes, ...(upstream.length ? { upstream } : {}) }, null, 2) + "\n");
+    process.stdout.write(JSON.stringify({ summary, nodes, ...(upstream.length ? { upstream } : {}), ...(flaky.length ? { flaky } : {}) }, null, 2) + "\n");
     return 0;
   }
   const spend = nodes.reduce((a, n) => a + (n.spend.usd ?? 0), 0);
@@ -266,6 +269,10 @@ async function status(file: string, args: string[]): Promise<number> {
   for (const u of upstream) {
     process.stdout.write(`builds on ${u.engagement}: ${u.settled}/${u.nodes} node(s) finished · ${u.decisions} decision(s) standing, ${u.unruled} without a ruling\n`);
     for (const w of u.waiting) process.stdout.write(`  ${w.nodeKey.padEnd(26)} waiting: ${w.why.join("; ")}\n`);
+  }
+  if (flaky.length) {
+    process.stdout.write(`flaky tests (failed, then passed when run again unchanged):\n`);
+    for (const f of flaky) process.stdout.write(`  ${f.test}  ${f.times}x, in ${f.nodes.join(", ")}${f.evidence ? `  ${f.evidence}` : ""}\n`);
   }
   return 0;
 }

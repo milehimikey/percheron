@@ -13,6 +13,7 @@ import { Controller } from "./controller.js";
 import type { EngagementSpec } from "./spec.js";
 
 import type { Precedent } from "../contracts/decision.js";
+import { flakyTests } from "./flakes.js";
 
 class MemLedger implements Ledger {
   nodes = new Map<string, NodePipelineState>();
@@ -489,6 +490,49 @@ test("retryUnrelated: a failure naming only tests outside the node's diff is re-
   assert.deepEqual(adapter.evidence.map((e) => e.name), ["validate-g0r0-try1.log"], "the first attempt's output is still filed");
   const check = ledger.events.map((e) => e.event).find((e) => e.kind === "check");
   assert.ok(check && check.kind === "check" && check.pass && /re-running \(1\/1\)/.test(check.detail));
+  assert.deepEqual(ledger.events.map((e) => e.event).filter((e) => e.kind === "flaked"), [
+    { kind: "flaked", nodeKey: "n1", stepId: "validate", command: "./gradlew test --quiet", tests: ["com.toolshed.placehold.PlaceHoldEndpointTest.initializationError"], evidence: "/ev/n1/validate-g0r0-try1.log" },
+  ], "failed, nothing changed, passed: the flake is written down as a fact");
+  assert.deepEqual(flakyTests(ledger.events).map((f) => [f.test, f.times, f.nodes]), [["com.toolshed.placehold.PlaceHoldEndpointTest.initializationError", 1, ["n1"]]]);
+});
+
+test("flaked: a re-run that fails again is a failure and records no flake", async () => {
+  const xml = `<testsuite name="com.toolshed.placehold.PlaceHoldEndpointTest" tests="1" failures="0" errors="1">
+  <testcase name="initializationError" classname="com.toolshed.placehold.PlaceHoldEndpointTest" time="0">
+    <error message="ConditionTimeoutException" type="E">trace</error>
+  </testcase>
+</testsuite>`;
+  const quiet = "\n975 tests completed, 1 failed\nSee the report at: file:///ws/n1/build/reports/tests/test/index.html\nBUILD FAILED in 20m 45s\n";
+  const adapter = new ExecAdapter([done(0.1)], {
+    "./gradlew": [{ exitCode: 1, stdout: quiet }, { exitCode: 1, stdout: quiet }],
+    grep: [{ exitCode: 0, stdout: "/ws/n1/build/test-results/test/TEST-com.toolshed.placehold.PlaceHoldEndpointTest.xml\n" }],
+    cat: [{ exitCode: 0, stdout: xml }],
+    git: [{ exitCode: 0, stdout: "src/main/kotlin/com/toolshed/myaccount/MyAccountProjection.kt\n" }],
+  });
+  const s = pipelineWithCheck();
+  const validate = s.pipeline.steps.find((st) => st.id === "validate")!;
+  if (validate.kind === "check") { validate.retryUnrelated = 1; validate.on = { done: "node-done", failed: "escalate" }; }
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 12; i++) await c.tick();
+  assert.deepEqual((await c.summary()).escalated, ["n1"]);
+  assert.deepEqual(ledger.events.filter((e) => e.event.kind === "flaked"), []);
+});
+
+test("flakyTests: counted per test across nodes, most often first, from flaked events only", () => {
+  const at = (n: number) => `2026-12-13T00:00:0${n}.000Z`;
+  const events: LedgerEventRecord[] = [
+    { at: at(1), event: { kind: "flaked", nodeKey: "a", stepId: "validate", command: "./gradlew test", tests: ["T.one", "T.two"], evidence: "/e/a-try1.log" } },
+    { at: at(2), event: { kind: "check", nodeKey: "a", stepId: "validate", pass: false, detail: "T.three failed" } },
+    { at: at(3), event: { kind: "flaked", nodeKey: "b", stepId: "validate", command: "./gradlew test", tests: ["T.two"] } },
+    { at: at(4), event: { kind: "flaked", nodeKey: "a", stepId: "validate", command: "./gradlew test", tests: ["T.two"], evidence: "/e/a-try2.log" } },
+  ];
+  assert.deepEqual(flakyTests(events), [
+    { test: "T.two", times: 3, nodes: ["a", "b"], lastAt: at(4), evidence: "/e/a-try2.log" },
+    { test: "T.one", times: 1, nodes: ["a"], lastAt: at(1), evidence: "/e/a-try1.log" },
+  ]);
+  assert.deepEqual(flakyTests([]), []);
 });
 
 test("retryUnrelated: a failure that names a test the diff touches is routed as failed at once", async () => {

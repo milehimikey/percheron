@@ -47,7 +47,8 @@ hops from earlier generations after a reopen.
 
 `events` is append-only, one record per thing that happened, each with an ISO timestamp.
 Kinds: `dispatched`, `exited`, `check`, `gate-parked`, `gate-cleared`, `gate-rejected`,
-`guard-exceeded`, `escalated`, `reopened`, `pr-opened`, `graph-derived`, `configured`. A
+`guard-exceeded`, `escalated`, `reopened`, `pr-opened`, `graph-derived`, `configured`,
+`flaked`. A
 `check` event carries a one-line detail per command with its exit code and duration, plus
 the first line of the failure excerpt and the path of the full output when a check failed.
 
@@ -128,6 +129,13 @@ With `retryUnrelated: 1`, a failure whose named tests all lie outside the node's
 once more before it costs an implement round. The first attempt's output is still filed as
 evidence with a `-try1` suffix. A failure that names no test, names a test in a package the
 node changed, or is a lint failure, is never re-run.
+
+When the re-run passes, the controller has seen a flaky test for itself: the same command
+failed and passed with nothing changed between. It writes a `flaked` event naming the
+command, the tests and the filed output. `percheron status` lists those tests, most often
+first, with the nodes they interrupted; `status --json` carries the same list as `flaky`.
+A re-run that fails again is an ordinary failure and records no flake. Only this is
+counted: a test is never called flaky from how its failure reads.
 
 **Dispatch** requires every `dependsOn` node to be done, the provider to report the node
 ready, no provider hold on the node, and a free slot. A held node is never dispatched; the
