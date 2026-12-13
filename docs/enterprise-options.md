@@ -19,7 +19,7 @@ against the AWS documentation or tried.
 | Deliveries from the forge | A repository webhook with a shared secret | A GitHub App installed by the organisation, which also issues short-lived repository tokens for sandboxes |
 | Secrets | Environment variables | A secrets manager, read at start |
 | Transport | Plain HTTP on localhost | TLS in front of the service, with only `/v1/webhooks/` reachable from outside |
-| Event store licence | Axon Server free plan, short runs | The organisation's own Axoniq licence |
+| Event store | UmaDB: one node, one file, plain gRPC on a private Docker network, a shared key | TLS to the store (`https://` and `PERCHERON_STORE_CA`), the key from a secrets manager, scheduled backups of the file, and a view on running a 0.x single-node store as a system of record. The service reaches the store through one four-function interface (`EventLog`), so another DCB store is one new class. |
 
 ## Model credential: Amazon Bedrock
 

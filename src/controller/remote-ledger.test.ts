@@ -1,7 +1,7 @@
 /**
  * The ledger contract against a running ledger service. Skipped unless
- * PERCHERON_LEDGER_URL is set: it needs the service in `server/` and the Axon
- * Server behind it (`docker compose up -d` there, then `./gradlew bootRun`).
+ * PERCHERON_LEDGER_URL is set: it needs the service in `server/` and the
+ * UmaDB behind it (`docker compose up -d` there, then `./gradlew bootRun`).
  *
  *   PERCHERON_LEDGER_URL=http://localhost:8090 npm test
  */

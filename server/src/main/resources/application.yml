@@ -1,15 +1,14 @@
 server:
   port: 8090
 
-axon:
-  axonserver:
-    servers: localhost:8124
-    context: default
-
-# The graph projection. Off while `uri` is empty.
+# The event store: UmaDB. `https://` for a store behind TLS; `ca` is a PEM file to trust for a store with its own certificate.
 percheron:
+  store:
+    uri: ${PERCHERON_STORE_URI:http://localhost:50051}
+    api-key: ${PERCHERON_STORE_API_KEY:}
+    ca: ${PERCHERON_STORE_CA:}
+  # The graph projection. Off while `uri` is empty.
   graph:
     uri: ${PERCHERON_GRAPH_URI:}
     user: ${PERCHERON_GRAPH_USER:neo4j}
     password: ${PERCHERON_GRAPH_PASSWORD:}
-    legacy-engagements: ${PERCHERON_GRAPH_LEGACY_ENGAGEMENTS:}

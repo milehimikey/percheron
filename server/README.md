@@ -1,21 +1,20 @@
 # percheron ledger service
 
-An optional ledger for percheron, kept in a DCB event store (Axon Server) and served over
+An optional ledger for percheron, kept in a DCB event store ([UmaDB](https://umadb.io)) and served over
 HTTP. Use it when more than one writer shares an engagement: two controllers, or a
 controller and a person ruling while it runs. On one machine with one controller, the file
 ledger needs none of this.
 
 ## Licence
 
-This module depends on `io.axoniq.framework:axon-server-connector`, part of the commercial
-Axoniq Framework, and on Axon Server. Both are free for development. Running either in
-production, which includes a server left running for more than 14 days, needs your own
-Axoniq licence. The rest of percheron has no such dependency.
+Everything this module depends on is open source. UmaDB is licensed under MIT or
+Apache-2.0, and the service talks to it over gRPC with a client generated at build time
+from UmaDB's own protocol definition, kept with its notice in `src/main/proto/umadb/v1`.
 
 ## Run it
 
-1. `docker compose up -d` starts Axon Server with DCB switched on. Its dashboard is at
-   http://localhost:8024.
+1. `docker compose up -d` starts UmaDB on port 50051. Without Docker,
+   `uvx umadb --db-path ./uma.db` runs the same server.
 2. `./gradlew bootRun` starts the service on port 8090. It needs Java 21.
 3. Point an engagement at it in the spec:
 
@@ -24,7 +23,18 @@ Axoniq licence. The rest of percheron has no such dependency.
      remote: http://localhost:8090
    ```
 
-4. `docker compose down` stops Axon Server when you are done. Add `-v` to delete its data.
+4. `docker compose down` stops UmaDB when you are done. Add `-v` to delete its data.
+
+The store is named by three settings:
+
+| Variable | What it is |
+|---|---|
+| `PERCHERON_STORE_URI` | `http://host:port` or, for a store behind TLS, `https://host:port`. Default `http://localhost:50051`. |
+| `PERCHERON_STORE_API_KEY` | The store's API key, when it was started with one. Over `http://` the key crosses the network in the clear. |
+| `PERCHERON_STORE_CA` | A PEM file to trust, for a store with its own certificate. |
+
+The service starts whether or not the store is up. While the store is down, a call
+answers `503` and says so.
 
 ## What it stores
 
@@ -72,19 +82,19 @@ starts a Neo4j there) and the service keeps a graph of everything in the event s
 `PERCHERON_GRAPH_USER` and `PERCHERON_GRAPH_PASSWORD` are for a Neo4j with a password.
 Without the URI there is no graph and nothing else changes.
 
-The graph is a projection, kept by an Axon pooled-streaming event processor: it can be
+The graph is a projection, kept by one thread that follows the event store: it can be
 emptied and built again from the events at any time, and nothing reads it to decide what
-the ledger says. The processor handles every event name under percheron's prefixes, so a
+the ledger says. It takes every event name under percheron's prefixes, so a
 kind of event the controller starts writing is projected without a change to the service.
 An event the graph already holds is never applied twice, whatever delivers it again. If
-the event store or the graph database is not up yet when the service starts, the
-processor waits for it and the ledger is served meanwhile. It is for looking at what happened
+the event store or the graph database is down, when the service starts or later, the
+projection tries again every few seconds and the ledger is served meanwhile. It is for looking at what happened
 and for asking questions across engagements.
 
 | Call | What it does |
 |---|---|
-| `GET /v1/graph` | where the projection stands: `position` (last event applied), `head` (last event stored), counts, the last error |
-| `POST /v1/graph/rebuild` | resets the graph's event processor: the graph is emptied and every event is read again. `GET /v1/graph` shows `replaying: true` while it catches up |
+| `GET /v1/graph` | where the projection stands: `position` (last event applied), `head` (last event stored), counts, `running` (following the store now), the last error |
+| `POST /v1/graph/rebuild` | rebuilds the graph: it is emptied and every event is read again. `GET /v1/graph` shows `replaying: true` while it catches up |
 | `GET /v1/graph/ask` | the questions the graph answers by name |
 | `GET /v1/graph/ask/{name}?engagement=<name>` | one named question about one engagement, with `node` or `class` where the question needs it. Rows, plus `position` and `head`. `percheron graph <spec> <question>` is the same call from the CLI |
 
@@ -159,10 +169,7 @@ and `exited` events themselves. Events recorded before they carried those fields
 `Run` its round and generation from the work item's last recorded state, close it by step
 rather than by task, and leave its role, cost and commit empty.
 
-Events written before the engagement was put in each event's metadata name it only in a
-tag, which a read does not return. Name those engagements in
-`PERCHERON_GRAPH_LEGACY_ENGAGEMENTS` (comma separated) and the projection places them by
-asking the store for each tag. An event it cannot place is counted in `skipped`.
+An event the projection has no translation for is counted in `skipped`.
 
 ## Access
 
@@ -184,20 +191,26 @@ variable those tests are skipped. Add `PERCHERON_GITHUB_WEBHOOK_SECRET`, with th
 the service was started with, to also send signed deliveries and read the facts back. Add
 `PERCHERON_LEDGER_TOKEN` if the service was started with one.
 
-`./gradlew test` runs the service's own tests, which need no Axon Server. The graph
-projection's tests start a Neo4j container and are skipped when Docker is not running.
+`./gradlew test` runs the service's own tests, which need no event store: the ledger's
+rules run on a store in memory. Set `PERCHERON_TEST_STORE_URI=http://localhost:50051` to
+also hold a running UmaDB to the contract the service relies on
+(`PERCHERON_TEST_STORE_API_KEY` and `PERCHERON_TEST_STORE_CA` for one with a key or its
+own certificate). The graph projection's tests start a Neo4j container and are skipped
+when Docker is not running.
 
 ## Limits
 
 - A read sources the engagement's whole stream every time. Fine for an engagement of a few
   thousand events; a long one wants a projection or a cached read.
-- The service uses the storage engine directly. There are no commands, entities or event
-  processors yet.
-- The graph is kept by one Axon event processor, `Projection_WorkRecord_Processor`
-  (pooled-streaming, one segment). Its token store is in memory: the graph holds its own
-  position, written in the same transaction as each event's writes, and the processor is
-  told to begin there when the service starts. One instance of the service may run it; a
-  second would need a token store both can claim from.
+- The service uses the event store directly, through the four functions of `EventLog`.
+  There are no commands, entities or event processors.
+- UmaDB is one node keeping one file, at version 0.x. There is no replication: back the
+  file up with the store stopped. The store keeps no time of its own, so each event's
+  time is the service's clock, carried in the event's metadata.
+- The graph is kept by one thread in the service. The graph holds its own position,
+  written in the same transaction as each batch's writes, and the thread begins there
+  when the service starts. One instance of the service may run it: a second would apply
+  nothing twice, but both would do the work.
 - One shared token, and no notion of who a caller is. Enough to keep strangers out; not
   an identity system. The service speaks plain HTTP: put TLS in front of it.
 - A delivery that never arrives is never noticed. Nothing asks the forge what was missed.

@@ -1,6 +1,6 @@
 # Deploying the control plane on one machine
 
-This directory runs percheron's shared parts on one machine with Docker: Axon Server, the
+This directory runs percheron's shared parts on one machine with Docker: UmaDB (the event store), the
 ledger service, and the controller as an image you run on demand. It is the small setup.
 [Enterprise options](../docs/enterprise-options.md) records what an organisation would
 change.
@@ -9,18 +9,18 @@ change.
 
 | Container | Image | Reachable from |
 |---|---|---|
-| `percheron-axon` | `axoniq/axonserver` | The `percheron` Docker network only |
+| `percheron-umadb` | `umadb/umadb` | The `percheron` Docker network only, with the key in `$PERCHERON_ETC/store.env` |
 | `percheron-ledger` | built from `server/` | The address in `PERCHERON_BIND`, port 8090. Default: this machine only. |
 | the controller | built from `src/` | Started by `percheron.sh`, exits when its run ends |
 | one sandbox per node | `percheron-sandbox:base`, or `:jvm` with a JDK and `em` | Started by the controller through the Docker socket |
 | `percheron-dind` (optional) | `docker:27-dind` | The `percheron-sandbox` network only: sandboxes, for tests that start containers |
 
-Axon Server's files are under `$PERCHERON_DATA/axon` (default `/srv/percheron`).
+The event store is one file under `$PERCHERON_DATA/umadb` (default `/srv/percheron`).
 Engagement checkouts go under `$PERCHERON_DATA/work`.
 
 ## Commands
 
-1. `sh deploy/up.sh` builds the three images and starts Axon Server and the ledger
+1. `sh deploy/up.sh` builds the three images and starts UmaDB and the ledger
    service. Run it again after a change: it replaces the service and keeps the data.
 2. `cd $PERCHERON_DATA/work/<repo> && sh /opt/percheron/deploy/percheron.sh run <spec>`
    runs the CLI. In the spec, the ledger is `http://percheron-ledger:8090`.
@@ -37,9 +37,7 @@ Engagement checkouts go under `$PERCHERON_DATA/work`.
 When a Neo4j container named `percheron-neo4j` is running on the machine and its
 credentials are in `$PERCHERON_ETC/neo4j.env` (`NEO4J_AUTH=neo4j/<password>`), `up.sh`
 joins it to the `percheron` network and starts the ledger service with the graph
-projection on. `up.sh` neither installs nor starts Neo4j. Give
-`PERCHERON_GRAPH_LEGACY_ENGAGEMENTS` (comma separated) once, for engagements recorded
-before events carried their engagement in metadata. See `server/README.md` for what the
+projection on. `up.sh` neither installs nor starts Neo4j. See `server/README.md` for what the
 graph holds and how to ask it questions.
 
 ## Secrets
@@ -67,5 +65,6 @@ A model credential and a git token are not in that file. Two ways to supply them
 
 - The images are built on the machine that runs them. There is no registry.
 - The controller holds the Docker socket, which is root on the machine.
-- Axon Server is free for development. Read `server/README.md` before leaving it running.
+- UmaDB is one node and one file, at version 0.x. Nothing here copies the file anywhere:
+  back up `$PERCHERON_DATA/umadb` yourself, with the store stopped.
 - Nothing restarts a controller that dies. Its claims lapse and the next run carries on.
