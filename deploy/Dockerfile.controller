@@ -11,7 +11,7 @@ RUN npm run build && npm prune --omit=dev
 
 FROM node:22-bookworm-slim
 # em is what the `em` provider calls to read a model's build plan. An engagement on another provider does not use it.
-ARG EM_VERSION=1.22.1
+ARG EM_VERSION=1.25.1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
