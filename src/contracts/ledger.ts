@@ -141,6 +141,12 @@ export type LedgerEvent =
       task?: TaskRef; run?: Ref; spend?: BudgetSpend; summary?: string; commit?: Ref; reported?: ExitKind; violations?: string[];
     }
   | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string }
+  /**
+   * A check command failed on tests outside the node's diff, was run again
+   * with nothing changed, and passed: those tests failed for no reason in the
+   * work. `evidence` is where the failed attempt's output was filed.
+   */
+  | { kind: "flaked"; nodeKey: string; stepId: string; command: string; tests: string[]; evidence?: string }
   | { kind: "judged"; nodeKey: string; stepId: string; rubrics: string[]; verdict: JudgeVerdict | null; detail: string }
   | { kind: "gate-parked"; nodeKey: string; stepId: string }
   | { kind: "gate-cleared"; nodeKey: string; stepId: string; evidence: Artifact[] }

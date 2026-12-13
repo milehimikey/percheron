@@ -379,6 +379,8 @@ interface CheckOutcome {
   baseRevision?: string;
   /** Set when a command exited with one of the step's `escalateOn` codes: why the node escalates instead of taking `on.failed`. */
   escalate?: string;
+  /** Commands that failed on tests outside the node's diff and passed when run again unchanged. */
+  flakes?: Array<{ command: string; tests: string[]; evidence?: string }>;
 }
 
 export interface SettleSummary {
@@ -2107,9 +2109,11 @@ export class Controller {
     }
     if (!running.done || !running.result) return; // still running
     this.checks.delete(key);
-    const { pass, details, lastFailure, baseRevision, escalate } = running.result;
+    const { pass, details, lastFailure, baseRevision, escalate, flakes } = running.result;
     if (lastFailure) state.refs["lastCheckFailure"] = lastFailure;
     if (baseRevision) state.refs["baseRevision"] = baseRevision;
+    // Recorded whatever the check's verdict: a command that flaked and passed stays a fact when a later command fails.
+    for (const f of flakes ?? []) await this.deps.ledger.append({ kind: "flaked", nodeKey: node.key, stepId: step.id, ...f });
     await this.deps.ledger.append({
       kind: "check",
       nodeKey: node.key,
@@ -2153,6 +2157,8 @@ export class Controller {
       ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
     });
     const details: string[] = [];
+    const flakes: NonNullable<CheckOutcome["flakes"]> = [];
+    const seen = () => (flakes.length ? { flakes } : {});
     // Resolved only when a command asks for it: a check that does not compare against the base costs nothing extra.
     const usesBase = step.run.some((argv) => argv.some((a) => a.includes("{base}")));
     const pinned = usesBase ? (await this.pinBase(adapter, ws, state)).pinned : undefined;
@@ -2163,11 +2169,18 @@ export class Controller {
         return { pass: false, details: ["no sign-off recorded"], lastFailure: `${argv.join(" ")} needs the name of the person who signed off, and no sign-off gate has been cleared for this node.`, ...pin };
       }
       const cmd = argv.map((a) => a.replaceAll("{key}", node.key).replaceAll("{base}", baseArg).replaceAll("{signedBy}", state.refs["signedBy"] ?? ""));
+      // The tests the last attempt failed on, when that attempt was put down to chance and run again.
+      let suspect: { tests: string[]; evidence?: string } | undefined;
       for (let attempt = 0; ; attempt++) {
         const started = Date.now();
         const res = await adapter.exec(ws, cmd);
         details.push(`${cmd.join(" ")} -> ${res.exitCode} (${Math.round((Date.now() - started) / 1000)}s)`);
-        if (res.exitCode === 0) break;
+        if (res.exitCode === 0) {
+          // Failed, nothing changed, passed: that is what a flaky test is. A re-run that fails again proves nothing.
+          if (suspect) flakes.push({ command: cmd.join(" "), tests: suspect.tests, ...(suspect.evidence ? { evidence: suspect.evidence } : {}) });
+          break;
+        }
+        suspect = undefined;
         const raw = `${res.stdout}\n${res.stderr}`;
         if (step.escalateOn?.includes(res.exitCode)) {
           const ref = await this.persistCheckOutput(adapter, node, state, step, cmd, res.exitCode, raw);
@@ -2179,6 +2192,7 @@ export class Controller {
             details,
             escalate: `${cmd.join(" ")} exited ${res.exitCode}, which this step reads as not the work's to fix${said ? `: ${said}` : ""}${ref ? ` (full output: ${ref})` : ""}. Fix the cause, then \`percheron retry\`.`,
             ...pin,
+            ...seen(),
           };
         }
         // Name the failing tests even when the runner's output does not
@@ -2195,7 +2209,8 @@ export class Controller {
             const note = `${junit.length} failing test(s) outside this node's diff: ${junit.map((l) => l.split(":")[0]!.replace(/^FAILED\s+/, "")).join(", ")}`;
             details.push(`${note}; re-running (${attempt + 1}/${step.retryUnrelated})`);
             this.log(`${node.key}: check ${step.id} failed on ${note}; re-running (${attempt + 1}/${step.retryUnrelated})`);
-            await this.persistCheckOutput(adapter, node, state, step, cmd, res.exitCode, raw, `-try${attempt + 1}`);
+            const filed = await this.persistCheckOutput(adapter, node, state, step, cmd, res.exitCode, raw, `-try${attempt + 1}`);
+            suspect = { tests: junit.map((l) => l.split(":")[0]!.replace(/^FAILED\s+/, "")), ...(filed ? { evidence: filed } : {}) };
             continue;
           }
         }
@@ -2209,10 +2224,11 @@ export class Controller {
           details,
           lastFailure: `${cmd.join(" ")} exited ${res.exitCode}:\n${excerpt}${ref ? `\n\nfull output: ${ref}` : ""}`,
           ...pin,
+          ...seen(),
         };
       }
     }
-    return { pass: true, details, ...pin };
+    return { pass: true, details, ...pin, ...seen() };
   }
 
   private async lintFailures(adapter: Adapter, ws: WorkspaceRef, output: string): Promise<string[]> {
