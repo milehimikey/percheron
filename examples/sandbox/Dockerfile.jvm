@@ -15,7 +15,7 @@
 # Tests that start containers need a Docker daemon: see deploy/dind.sh.
 FROM percheron-sandbox:base
 
-ARG EM_VERSION=1.22.1
+ARG EM_VERSION=1.25.1
 USER root
 COPY --from=eclipse-temurin:21-jdk /opt/java/openjdk /opt/java/openjdk
 ENV JAVA_HOME=/opt/java/openjdk
