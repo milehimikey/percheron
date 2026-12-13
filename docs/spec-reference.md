@@ -25,6 +25,7 @@ Relative paths resolve against the directory the spec file is in.
 | `symbols` | no | See below |
 | `upstream` | no | See below |
 | `ledger` | no | See below |
+| `notify` | no | See below |
 | `roles` | yes | See below |
 | `adapters` | no | A mapping of adapter id to its config. When present, every adapter a role names must appear here. |
 | `observers` | no | A mapping of observer id to its config. See below |
@@ -176,6 +177,40 @@ spec.
 
 The store behind the service is UmaDB, which is open source. It is one node keeping one
 file, at version 0.x: read the limits in `server/README.md` before you depend on it.
+
+## notify
+
+| Key | Required | Rule |
+|---|---|---|
+| `webhook.urlEnv` | yes | The name of the environment variable that holds the webhook's URL, for example `PERCHERON_NOTIFY_URL`. |
+| `webhook.format` | no | `json` (the default) or `slack`. |
+| `on` | no | A list of `escalated` and `gate-parked`. Default: both. |
+
+Leave `notify` out and a node that stops for a person is on the ledger, in the log and in
+`percheron status`, and nowhere else. Set it and the controller sends one HTTP POST when a
+node escalates or parks at a gate:
+
+```yaml
+notify:
+  webhook:
+    urlEnv: PERCHERON_NOTIFY_URL
+    format: slack
+```
+
+The URL is a secret: whoever holds a Slack webhook URL can post to its channel. It is read
+from the environment of the process that runs `percheron`, and is never written in a spec,
+a log line or an error.
+
+With `format: json` the body is the notice: `kind`, `engagement`, `node`, `title`, `step`,
+`reason`, `pullRequest`, `evidence`, `next`, `at`, and `text`, the same thing as a few
+lines to read. A field with nothing to say is left out. `evidence` is a path on the
+machine that ran the node. With `format: slack` the body is `{ "text": ... }`, which is
+what a Slack incoming webhook takes.
+
+A notice is a courtesy, not a guarantee. It is sent once, by the controller that wrote the
+stop to the ledger, after the ledger has it. A webhook that refuses, cannot be reached or
+does not answer in 5 seconds is one line in the log, and the notice is not sent again. A
+run is never held up or failed by it. Nothing is read back from the webhook.
 
 ## observers
 

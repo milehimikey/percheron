@@ -35,6 +35,7 @@ import { BUILT_IN_GATES, isBuiltInGate } from "./controller/spec.js";
 import { GitMergedObserver } from "./observers/git-merged.js";
 import { PrMergedObserver } from "./observers/pr-merged.js";
 import { EmProvider } from "./providers/em.js";
+import { webhookNotifier } from "./controller/notify.js";
 
 export interface Runtime {
   spec: EngagementSpec;
@@ -274,7 +275,15 @@ export async function buildRuntime(
 
   const ledgerPath = spec.ledger ? `${spec.ledger.remote} (engagement ${spec.name})` : join(stateDir, `ledger-${spec.name}.json`);
   const ledger = ledgerOf(spec, stateDir);
+  if (spec.notify && !process.env[spec.notify.webhook.urlEnv]) {
+    log(`notify: ${spec.notify.webhook.urlEnv} is not set, so nobody will be told when a node escalates or parks; set it to the webhook's URL`);
+  }
   const controller = new Controller(spec, { provider, adapters, observers, ledger, log, ...(upstream.length ? { upstream } : {}), ...(spec.ledger ? { claims: {} } : {}),
+    ...(spec.notify ? { notify: {
+      notifier: webhookNotifier({ urlEnv: spec.notify.webhook.urlEnv, ...(spec.notify.webhook.format ? { format: spec.notify.webhook.format } : {}) }),
+      ...(spec.notify.on ? { on: spec.notify.on } : {}),
+      evidenceRoot: join(stateDir, "evidence"),
+    } } : {}),
     // Standing rules from other engagements come from the graph the ledger service keeps; with a file ledger there is none.
     ...(spec.ledger && spec.decisions?.fromGraph !== "off" ? { precedents: new GraphPrecedents(spec.ledger.remote, spec.name) } : {}),
   });

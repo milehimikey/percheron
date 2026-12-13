@@ -434,3 +434,19 @@ test("scheduling.holdWhen takes thresholds of two or more (#55)", () => {
   assert.deepEqual(paths(check((d) => { d["scheduling"] = { holdWhen: { escalatedAtStep: 1 } }; })), ["scheduling.holdWhen.escalatedAtStep"]);
   assert.deepEqual(paths(check((d) => { d["scheduling"] = { holdWhen: { blocked: 2 } }; })), ["scheduling.holdWhen.blocked"]);
 });
+
+test("notify: a webhook is named by the variable that holds its URL, never by the URL", () => {
+  const ok = validateSpecDocument({ ...base(), notify: { webhook: { urlEnv: "PERCHERON_NOTIFY_URL", format: "slack" }, on: ["escalated", "escalated"] } }, { baseDir: repoRoot });
+  assert.deepEqual(errors(ok), []);
+  assert.deepEqual(ok.spec?.notify, { webhook: { urlEnv: "PERCHERON_NOTIFY_URL", format: "slack" }, on: ["escalated"] });
+  assert.deepEqual(validateSpecDocument({ ...base(), notify: { webhook: { urlEnv: "HOOK" } } }, { baseDir: repoRoot }).spec?.notify, { webhook: { urlEnv: "HOOK" } });
+  assert.equal(validateSpecDocument(base(), { baseDir: repoRoot }).spec?.notify, undefined);
+
+  const bad = (notify: unknown) => paths(validateSpecDocument({ ...base(), notify }, { baseDir: repoRoot }));
+  assert.deepEqual(bad({}), ["notify.webhook"]);
+  assert.deepEqual(bad({ webhook: { url: "https://hooks.slack.com/services/T/B/x" } }), ["notify.webhook.url", "notify.webhook.urlEnv"]);
+  assert.deepEqual(bad({ webhook: { urlEnv: "https://hooks.slack.com/services/T/B/x" } }), ["notify.webhook.urlEnv"]);
+  assert.deepEqual(bad({ webhook: { urlEnv: "HOOK", format: "teams" } }), ["notify.webhook.format"]);
+  assert.deepEqual(bad({ webhook: { urlEnv: "HOOK" }, on: ["done"] }), ["notify.on"]);
+  assert.deepEqual(bad({ webhook: { urlEnv: "HOOK" }, on: [] }), ["notify.on"]);
+});

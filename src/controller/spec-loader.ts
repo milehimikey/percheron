@@ -179,7 +179,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "symbols", "upstream", "ledger", "roles", "adapters", "observers", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "symbols", "upstream", "ledger", "notify", "roles", "adapters", "observers", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -372,6 +372,29 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
   if (led !== undefined && ctx.only("ledger", led, ["remote"], ["remote"])) {
     if (isStr(led["remote"]) && /^https?:\/\/\S+$/.test(led["remote"])) ledger = { remote: led["remote"] };
     else if (led["remote"] !== undefined) ctx.error("ledger.remote", "must be an http or https URL", "Point it at the ledger service, e.g. `remote: http://localhost:8090`, or remove `ledger` to use the file ledger.");
+  }
+
+  // --- notify ---
+  let notify: EngagementSpec["notify"];
+  const nfy = doc["notify"];
+  if (nfy !== undefined && ctx.only("notify", nfy, ["webhook", "on"], ["webhook"])) {
+    const hook = nfy["webhook"];
+    let webhook: NonNullable<EngagementSpec["notify"]>["webhook"] | undefined;
+    if (hook !== undefined && ctx.only("notify.webhook", hook, ["urlEnv", "format"], ["urlEnv"])) {
+      if (isStr(hook["urlEnv"]) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(hook["urlEnv"])) webhook = { urlEnv: hook["urlEnv"] };
+      else if (hook["urlEnv"] !== undefined) ctx.error("notify.webhook.urlEnv", "must be the name of an environment variable", "The webhook's URL is a secret and is never written in a spec. Name the variable that holds it, e.g. `urlEnv: PERCHERON_NOTIFY_URL`.");
+      if (hook["format"] !== undefined) {
+        if (hook["format"] === "json" || hook["format"] === "slack") { if (webhook) webhook.format = hook["format"]; }
+        else ctx.error("notify.webhook.format", "must be `json` or `slack`", "`json` (the default) posts the notice's fields; `slack` posts the body a Slack incoming webhook takes.");
+      }
+    }
+    let on: NonNullable<EngagementSpec["notify"]>["on"];
+    if (nfy["on"] !== undefined) {
+      const kinds = nfy["on"];
+      if (Array.isArray(kinds) && kinds.length > 0 && kinds.every((k) => k === "escalated" || k === "gate-parked")) on = [...new Set(kinds as Array<"escalated" | "gate-parked">)];
+      else ctx.error("notify.on", "must be a list of `escalated` and `gate-parked`", "Leave `on` out to be told of both, or name the ones you want, e.g. `on: [escalated]`.");
+    }
+    if (webhook) notify = { webhook, ...(on ? { on } : {}) };
   }
 
   // --- scheduling ---
@@ -618,6 +641,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(symbols ? { symbols } : {}),
     ...(upstream?.length ? { upstream } : {}),
     ...(ledger ? { ledger } : {}),
+    ...(notify ? { notify } : {}),
   };
   return { ok: true, issues: ctx.issues, spec, ...(guarantees ? { guarantees } : {}) };
 }
