@@ -86,5 +86,7 @@ and the contracts are not stable, so expect them to move under you.
 
 ## Licence
 
-[MIT](https://github.com/milehimikey/percheron/blob/main/LICENSE). The one vendored file,
-the Kotlin grammar in `vendor/`, is also MIT and carries its own notice beside it.
+[MIT](https://github.com/milehimikey/percheron/blob/main/LICENSE). Two files are vendored,
+each with its own notice beside it: the Kotlin grammar in `vendor/` (MIT), and UmaDB's
+protocol definition in `server/src/main/proto/umadb/v1` (MIT or Apache-2.0), which only
+the optional ledger service uses.

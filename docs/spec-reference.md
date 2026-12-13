@@ -174,8 +174,8 @@ If the service asks for a token, put it in the environment variable
 `PERCHERON_LEDGER_TOKEN` of every process that runs `percheron`. It is never written in a
 spec.
 
-The service and the store behind it carry a commercial licence beyond development. Read
-`server/README.md` before you depend on it.
+The store behind the service is UmaDB, which is open source. It is one node keeping one
+file, at version 0.x: read the limits in `server/README.md` before you depend on it.
 
 ## observers
 
