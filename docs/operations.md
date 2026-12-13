@@ -21,6 +21,8 @@ a node usually meets them:
 | `parked at <gate>: <summary>` | The node is waiting on a human |
 | `gate <gate> cleared by observed fact` | The observer saw the fact the gate waited for; the evidence is in the `gate-cleared` event |
 | `gate <gate> REJECTED by human: <reason>` | `percheron reject` was run |
+| `could not send the <kind> notice: <why>` | The spec sets `notify` and the webhook failed. The stop is on the ledger; nobody was told. It is not sent again |
+| `notify: <VAR> is not set, ...` | The spec sets `notify` and the variable that holds the webhook's URL is empty in this process |
 | `DONE` | The node routed to `node-done` |
 | `ESCALATED: <why>` | The node is terminal until a human reopens or retries it |
 | `ESCALATED: check <step>: <command> exited N, which this step reads as not the work's to fix: ...` | The command exited with one of the step's `escalateOn` codes. No agent was sent back. Fix the cause, then `percheron retry` |

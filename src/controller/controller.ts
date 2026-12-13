@@ -83,6 +83,7 @@ import type {
 } from "./spec.js";
 import { isBuiltInGate } from "./spec.js";
 import { SYMBOL_LANGUAGES, changedLines, kotlinDeclarations, touchedDeclarations } from "../symbols.js";
+import type { Notice, NoticeKind, Notifier } from "./notify.js";
 
 /** The acceptance a person gives by name with `percheron accept`; see `HumanStepSpec`. */
 const SIGN_OFF = "sign-off";
@@ -124,6 +125,12 @@ export interface ControllerDeps {
    * `ttlMs` is how long a claim lasts unrenewed (default 60 s).
    */
   claims?: { id?: string; ttlMs?: number };
+  /**
+   * Tell a person when a node stops for them. `on` narrows which stops are
+   * told (default: all). `evidenceRoot` is the directory that holds one
+   * evidence directory per node, named in the notice when given.
+   */
+  notify?: { notifier: Notifier; on?: readonly NoticeKind[]; evidenceRoot?: string };
   /** Progress lines for a human tail; default console.error. */
   log?: (line: string) => void;
 }
@@ -1672,6 +1679,7 @@ export class Controller {
         await this.deps.ledger.append({
           kind: "escalated", nodeKey: node.key, summary: 'adopted provider state "gap"',
         });
+        await this.announce("escalated", node, { reason: "the provider reports this node as a gap in the plan" });
         return;
       }
       if (biz === "awaiting-merge") {
@@ -1682,6 +1690,7 @@ export class Controller {
           state.parked = { gateStepId: gateStep.id, since: new Date().toISOString() };
           await this.deps.ledger.append({ kind: "gate-parked", nodeKey: node.key, stepId: gateStep.id });
           this.log(`${node.key}: adopted provider state "awaiting-merge": re-parked at ${gateStep.id}`);
+          await this.announce("gate-parked", node, { step: gateStep.id, reason: gateStep.kind === "human" ? gateStep.gate.summary : `waiting at ${gateStep.id}` });
           return;
         }
       }
@@ -2346,6 +2355,14 @@ export class Controller {
       // The business transitions describe the delivery gate (em: awaiting-merge); a sign-off is not that.
       if (!builtIn) await this.transitionBusiness(node, state, this.spec.work.transitions?.onGateParked);
       this.log(`${node.key}: parked at ${step.id}: ${step.gate.summary}${signOff ? " (clear it with `percheron accept`)" : step.acceptance.observer === DECISIONS_RULED ? " (clears when every decision this node made has a ruling)" : ""}`);
+      await this.announce("gate-parked", node, {
+        step: step.id,
+        reason: step.gate.summary,
+        ...(state.refs["pr"] ? { pullRequest: state.refs["pr"] } : {}),
+        ...(signOff ? { next: "Clear it with `percheron accept`, or send it back with `percheron reject`." }
+          : step.acceptance.observer === DECISIONS_RULED ? { next: "It clears when every decision this node made has a ruling: `percheron decisions`." }
+          : {}),
+      });
       return;
     }
     if (signOff) return void (await this.baseMoved(node, state, step, states)); // only `acceptGates` clears it
@@ -2860,6 +2877,30 @@ export class Controller {
     await this.deps.ledger.append({ kind: "escalated", nodeKey: node.key, summary });
     await this.transitionBusiness(node, state, this.spec.work.transitions?.onEscalate);
     this.log(`${node.key}: ESCALATED: ${summary}`);
+    await this.announce("escalated", node, { ...(state.escalatedAt ? { step: state.escalatedAt } : {}), reason: summary });
+  }
+
+  /**
+   * Tells a person a node has stopped for them, after the ledger has it. A
+   * notice that cannot be sent is a log line and nothing more: the stop is
+   * already on the ledger, and a run is never held up or failed by a webhook.
+   */
+  private async announce(kind: NoticeKind, node: WorkNode, what: Pick<Notice, "reason" | "step" | "pullRequest" | "next">): Promise<void> {
+    const cfg = this.deps.notify;
+    if (!cfg || (cfg.on && !cfg.on.includes(kind))) return;
+    try {
+      await cfg.notifier.notify({
+        kind,
+        engagement: this.spec.name,
+        node: node.key,
+        ...(node.title ? { title: node.title } : {}),
+        ...what,
+        ...(cfg.evidenceRoot ? { evidence: `${cfg.evidenceRoot.replace(/\/+$/, "")}/${node.key}` } : {}),
+        at: new Date().toISOString(),
+      });
+    } catch (err) {
+      this.log(`${node.key}: could not send the ${kind} notice: ${(err as Error).message}`);
+    }
   }
 
   // ----- helpers -----

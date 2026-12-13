@@ -257,6 +257,14 @@ export interface EngagementSpec {
    * engagement; node claims are then switched on.
    */
   ledger?: { remote: string };
+  /**
+   * Tell a person when a node stops for them: one POST to a webhook when a
+   * node escalates or parks at a gate. The URL is a secret and lives in the
+   * environment variable `urlEnv` names. `format: slack` sends the body a
+   * Slack incoming webhook takes. `on` narrows which stops are told. A
+   * courtesy, not a guarantee: a failed notice is logged and not retried.
+   */
+  notify?: { webhook: { urlEnv: string; format?: "json" | "slack" }; on?: Array<"escalated" | "gate-parked"> };
   budgets?: {
     /**
      * Node-wide cap. Checked AT DISPATCH: a step is not dispatched when the
