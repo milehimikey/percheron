@@ -105,10 +105,17 @@ class GraphProjector(
                     store.prepare()
                     replayUntil = events.head()
                     rebuild.set(false)
+                    // Whatever was wrong was wrong with the graph that is now gone.
+                    lastError = null
                 }
                 val after = store().position()
                 // Asked before following, which says nothing until there is an event: a store that is down fails here.
-                events.head()
+                val head = events.head() ?: 0
+                // A graph past the end of the store was built from another store. It would take none of this one's
+                // events until they passed its position, and say nothing: so it stops here and says why.
+                check(after == null || after <= head) {
+                    "the graph is at event $after and the event store ends at $head: the graph was built from a different store. Rebuild it (POST /v1/graph/rebuild)"
+                }
                 if (storeFailed) {
                     storeFailed = false
                     lastError = null

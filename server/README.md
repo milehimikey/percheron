@@ -171,6 +171,10 @@ rather than by task, and leave its role, cost and commit empty.
 
 An event the projection has no translation for is counted in `skipped`.
 
+A graph belongs to the store it was built from. When the service is pointed at a
+different store, the graph's position can be past that store's last event; the projection
+then stops, `GET /v1/graph` says so in `error`, and a rebuild puts it right.
+
 ## Access
 
 Set `PERCHERON_LEDGER_TOKEN` and every call except a webhook delivery must carry
