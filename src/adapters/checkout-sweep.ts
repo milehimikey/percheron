@@ -9,18 +9,28 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { access, copyFile, mkdir, rename, rm } from "node:fs/promises";
+import { appendFile, copyFile, lstat, mkdir, readlink, rename, rm, symlink } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
+
+import { realDirUnder } from "./workspace-sweep.js";
 
 const execFileAsync = promisify(execFile);
 
+/** A file name is a name: git never reads one as a pattern or as pathspec magic. */
+const GIT_ENV = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
+
+/** Something stands at `p`, a dangling link included. */
 async function exists(p: string): Promise<boolean> {
-  try {
-    await access(p);
-    return true;
-  } catch {
-    return false;
-  }
+  return (await lstat(p).catch(() => null)) !== null;
+}
+
+/** Keep what stands at `abs` as `dest`, never reading through a link: a link is kept as a link. */
+async function keep(abs: string, dest: string): Promise<void> {
+  const st = await lstat(abs).catch(() => null);
+  if (!st) return;
+  await rm(dest, { force: true });
+  if (st.isSymbolicLink()) await symlink(await readlink(abs), dest).catch(() => {});
+  else if (st.isFile()) await copyFile(abs, dest).catch(() => {});
 }
 
 /**
@@ -32,7 +42,7 @@ export async function checkoutStatus(repoRoot: string, stateDir: string, own: st
   const { stdout } = await execFileAsync(
     "git",
     ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
-    { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 },
+    { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024, env: GIT_ENV },
   );
   const stateRel = relative(repoRoot, stateDir);
   const insideRepo = stateRel && !stateRel.startsWith("..");
@@ -59,30 +69,38 @@ export async function sweepCheckout(o: {
   concurrent: () => Promise<string[]>;
   /** Paths the harness itself writes in the checkout, relative to it. */
   own?: string[];
+  /** A file the escaped paths are appended to before any is moved, for a caller that may die before recording the result. */
+  journal?: string;
 }): Promise<string[]> {
   const before = new Set(o.snapshot.map((l) => l.slice(3)));
   const escaped = (await checkoutStatus(o.repoRoot, o.stateDir, o.own)).filter((l) => !before.has(l.slice(3)));
   if (!escaped.length) return [];
 
   const qdir = join(o.stateDir, "quarantine", o.taskId);
+  if (o.journal) {
+    await mkdir(dirname(o.journal), { recursive: true });
+    await appendFile(o.journal, `${escaped.length} path(s) written to the main checkout: ${escaped.map((l) => l.slice(3)).join(", ")}\n`);
+  }
   const rels: string[] = [];
   for (const line of escaped) {
     const code = line.slice(0, 2);
     const rel = line.slice(3);
     const abs = join(o.repoRoot, rel);
     const dest = join(qdir, rel);
-    await mkdir(dirname(dest), { recursive: true });
+    // Real directories only: a link planted where the quarantine will be is removed, not written through.
+    await realDirUnder(o.stateDir, dirname(dest));
     if (code === "??") {
       await rename(abs, dest).catch(async () => {
-        await copyFile(abs, dest);
+        await keep(abs, dest);
         await rm(abs, { force: true });
       });
     } else {
       // Tracked path touched (modified / staged / deleted): keep the stray
       // content as evidence, then put HEAD back.
-      if (await exists(abs)) await copyFile(abs, dest).catch(() => {});
+      await keep(abs, dest);
       await execFileAsync("git", ["restore", "--staged", "--worktree", "--source=HEAD", "--", rel], {
         cwd: o.repoRoot,
+        env: GIT_ENV,
       }).catch(() => {});
       // A staged-new file becomes untracked after restore; remove it too.
       const still = (await checkoutStatus(o.repoRoot, o.stateDir, o.own)).some((l) => l.slice(3) === rel);

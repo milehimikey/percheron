@@ -253,6 +253,13 @@ interface TaskRecord {
   supersededBy?: string;
   supersededViolations?: string[];
   mainSnapshot?: string[];
+  /**
+   * The run was waiting on a question or approval when the task was
+   * collected. Kept apart from `result.exit`, which a violation found at
+   * that collection turns into `failed`: the run itself is still open, and
+   * goes on writing once answered.
+   */
+  runBlocked?: boolean;
   result?: TaskResult;
 }
 
@@ -379,6 +386,7 @@ export interface WriterRecord {
   runId?: string;
   launchError?: string;
   result?: { exit?: string };
+  runBlocked?: boolean;
 }
 
 /**
@@ -387,6 +395,8 @@ export interface WriterRecord {
  *  - uncollected, and its run not ended by `runState`;
  *  - collected as `blocked` (a question or approval was open), and its run
  *    not ended: answered, it goes on writing, and its task is long closed.
+ *    `runBlocked` says the same of a task whose `blocked` was demoted to
+ *    `failed` by a violation found at its collection: the run is as open.
  * Any other result was read from a run that had ended. A turn whose launch
  * failed never ran. One with no run id yet (a start whose response was lost)
  * and any candidate while the thread cannot be read (`slice` null) are
@@ -394,12 +404,18 @@ export interface WriterRecord {
  */
 export function liveWriters(records: WriterRecord[], slice: ThreadShow | null): string[] {
   return records
-    .filter((r) => r.kind === "turn" && (!r.result || r.result.exit === "blocked"))
+    .filter((r) => r.kind === "turn" && (!r.result || r.result.exit === "blocked" || r.runBlocked === true))
     .filter((r) => (r.runId ? !slice || runState(slice, r.runId).state !== "ended" : !r.result && !r.launchError))
     .map((r) => r.id);
 }
 
 const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+
+/** The lines of a sweep journal, or none when there is no journal. */
+async function readJournal(path: string): Promise<string[]> {
+  const text = await readFile(path, "utf8").catch(() => "");
+  return text.split("\n").filter((l) => l.trim().length > 0);
+}
 
 /** `<providerInstanceId>/<model>` or an alias → the `--provider/--model` pair. */
 export function resolveT3Model(model: string, aliases: Record<string, string>): { provider: string; model: string } {
@@ -997,20 +1013,30 @@ export class T3Adapter implements Adapter {
       await this.leaveWindow(window, record.nodeKey, record.id);
     }
     if (record.mainSnapshot) {
-      violations.push(
-        ...(await sweepCheckout({
-          repoRoot: this.cfg.repoRoot,
-          stateDir: this.cfg.stateDir,
-          snapshot: record.mainSnapshot,
-          taskId: record.id,
-          workspace: (await this.readSlice(record.nodeKey))?.worktreePath ?? `the slice of ${record.nodeKey}`,
-          concurrent: () => this.otherLiveTasks(record.id),
-        })),
-      );
+      // What an earlier collection of this task found before it died: the checkout is clean now, and would say nothing.
+      const journal = this.journalPath(record.id, "checkout");
+      const earlier = await readJournal(journal);
+      const escapes = await sweepCheckout({
+        repoRoot: this.cfg.repoRoot,
+        stateDir: this.cfg.stateDir,
+        snapshot: record.mainSnapshot,
+        taskId: record.id,
+        workspace: (await this.readSlice(record.nodeKey))?.worktreePath ?? `the slice of ${record.nodeKey}`,
+        concurrent: () => this.otherLiveTasks(record.id),
+        journal,
+      });
+      if (earlier.length) {
+        violations.push(`workspace-escape: a collection of this task that did not finish found ${earlier.join("; ")}; quarantined to ${join(this.cfg.stateDir, "quarantine", record.id)}, checkout restored`);
+      }
+      violations.push(...escapes);
     }
+    if (result.exit === "blocked") record.runBlocked = true;
     const final: TaskResult = { ...result, ...(violations.length ? { exit: "failed" as ExitKind, violations } : {}) };
     record.result = final;
     await this.writeRecord(record);
+    // The findings are on the record now; the journals have done their work.
+    await rm(this.journalPath(record.id, "workspace"), { force: true });
+    await rm(this.journalPath(record.id, "checkout"), { force: true });
     return { state: "exited", result: final };
   }
 
@@ -1108,7 +1134,11 @@ export class T3Adapter implements Adapter {
     const loc = (await this.readSlice(record.nodeKey))?.worktreePath;
     if (!loc) return [];
     const qdir = join(this.cfg.stateDir, "quarantine", record.id, "workspace");
-    const { notes, unrestored } = await sweepWorkspaceReport({ location: loc, snapshot: window.snapshot, taskDir: this.windowDir(record.nodeKey, window.id), qdir });
+    // What a sweep of this task that did not finish had found: undone already, so this sweep cannot see it.
+    const journal = this.journalPath(record.id, "workspace");
+    const earlier = await readJournal(journal);
+    const { notes, unrestored } = await sweepWorkspaceReport({ location: loc, snapshot: window.snapshot, taskDir: this.windowDir(record.nodeKey, window.id), qdir, journal, qroot: this.cfg.stateDir });
+    if (earlier.length) notes.unshift(`a sweep that did not finish had found: ${earlier.join("; ")}`);
     if (!notes.length && !unrestored.length) return [];
     // Parallel verifications share the slice's worktree and its baseline: a change is attributed to the first one collected.
     const shared = await this.otherLiveTasks(record.id, record.nodeKey);
@@ -1146,6 +1176,7 @@ export class T3Adapter implements Adapter {
       if (r === first) r.supersededViolations = [...(r.supersededViolations ?? []), ...found];
       await this.writeRecord(r);
     }
+    if (first) await rm(this.journalPath(first.id, "workspace"), { force: true });
     await this.dropWindow(nodeKey, window);
   }
 
@@ -1224,6 +1255,11 @@ export class T3Adapter implements Adapter {
   // ----- records -----
 
   private writes = 0;
+
+  /** Where a sweep writes what it finds before undoing it, until the finding is on the task's record. */
+  private journalPath(id: string, which: "workspace" | "checkout"): string {
+    return join(this.cfg.stateDir, "tasks", id, `sweep-${which}.journal`);
+  }
 
   private recordPath(id: string): string {
     return join(this.cfg.stateDir, "tasks", id, "record.json");

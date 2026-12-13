@@ -245,6 +245,8 @@ test("live writers: an uncollected writing turn whose run has not ended holds a 
   assert.deepEqual(liveWriters([turn("w", { runId: RUN(3), result: { exit: "blocked" } })], null), ["w"], "the thread cannot be read: wait");
   assert.deepEqual(liveWriters([turn("w", { runId: RUN(3), result: { exit: "blocked" } })], quiet), [], "its run has ended: over at last");
   assert.deepEqual(liveWriters([turn("w", { runId: RUN(3), result: { exit: "failed" } })], busy), [], "any other result was read from a run that had ended");
+  assert.deepEqual(liveWriters([turn("w", { runId: RUN(3), result: { exit: "failed" }, runBlocked: true })], busy), ["w"], "blocked, then failed by a violation at its collection: the run is as open");
+  assert.deepEqual(liveWriters([turn("w", { runId: RUN(3), result: { exit: "failed" }, runBlocked: true })], quiet), [], "and over once its run has ended");
   assert.deepEqual(liveWriters([{ id: "r", kind: "delegated", runId: RUN(3) }], busy), [], "another read-only step is no writer");
   assert.deepEqual(liveWriters([turn("w", { launchError: "exit 1" })], busy), [], "a turn that never launched never ran");
   assert.deepEqual(liveWriters([turn("w")], quiet), ["w"], "a start whose response was lost may be running: wait");
@@ -726,4 +728,49 @@ test("live: one project, one thread per slice; verification is checked subagents
 
   await a.releaseWorkspace(ws);
   assert.ok(!existsSync(ws.location), "release removes the slice's worktree");
+});
+
+// ----- the limits the last verifier pass left open, through the adapter -----
+
+test("a finding survives a collection that died after the sweep: the next collection reports what the journal kept", async () => {
+  const f = await sliceFixture();
+  try {
+    const ref = await f.review(0);
+    // The first collection swept (the write is undone, the journal written) and died before the record had its result.
+    await mkdir(join(f.repo, ".percheron", "tasks", ref.id), { recursive: true });
+    await writeFile(join(f.repo, ".percheron", "tasks", ref.id, "sweep-workspace.journal"), "1 path(s) changed: hello.txt\n");
+    assert.equal(await readFile(join(f.repo, "hello.txt"), "utf8"), "hello\n", "the worktree looks untouched");
+    const r = await f.exited(ref);
+    assert.equal(r.exit, "failed");
+    assert.match(r.violations?.find((v) => v.startsWith("read-only-write: ")) ?? "", /a sweep that did not finish had found: 1 path\(s\) changed: hello\.txt/);
+    assert.ok(!existsSync(join(f.repo, ".percheron", "tasks", ref.id, "sweep-workspace.journal")), "the journal goes once the finding is on the record");
+    assert.deepEqual((await f.exited(ref)).violations, r.violations, "and the record keeps it");
+  } finally {
+    await f.done();
+  }
+});
+
+test("a clean collection leaves no journal and no violation", async () => {
+  const f = await sliceFixture();
+  try {
+    const ref = await f.review(0);
+    const r = await f.exited(ref);
+    assert.equal(r.violations?.find((v) => v.startsWith("read-only-write: ")), undefined);
+    assert.ok(!existsSync(join(f.repo, ".percheron", "tasks", ref.id, "sweep-workspace.journal")));
+  } finally {
+    await f.done();
+  }
+});
+
+test("a writer blocked on a question and failed by a violation at its collection still holds a review back", async () => {
+  const f = await sliceFixture();
+  try {
+    // Collected while its question was open, and demoted to failed (an escape into the main checkout): the run is still open.
+    await f.writerOnRecord("demotedwriter0000", { runBlocked: true, result: { exit: "failed", artifacts: [], spend: {}, violations: ["workspace-escape: 1 path(s) written to the main checkout"] } });
+    const review = await f.review(0);
+    assert.deepEqual(await f.a.status(review), { state: "queued" });
+    assert.equal(await f.window(), null, "no baseline while the answered writer may still write");
+  } finally {
+    await f.done();
+  }
 });

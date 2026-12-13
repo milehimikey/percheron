@@ -394,7 +394,9 @@ says so with `accept`:
   (commits as `commits.patch`), the worktree is put back, and the step fails with
   `read-only-write`. A branch switch is put back by re-pointing HEAD; the branch that was
   switched to is left where it is, and a branch renamed or deleted during the step is
-  made again at the commit it stood on. A path is put back as what it was (a file with
+  made again at the commit it stood on. A file hidden from `git status` during the step
+  (`assume-unchanged`, `skip-worktree`) is shown again first, so its edit is found; a file
+  name is never read as a pattern; and nothing is kept in quarantine through a link. A path is put back as what it was (a file with
   its permission bits, or a symbolic link with its target) and never through a link:
   whatever stands there is removed first, and a path whose parent directory has become a
   link is not written at all. What could not be put back is named in the violation, which

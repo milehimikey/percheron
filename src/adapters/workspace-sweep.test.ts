@@ -497,3 +497,110 @@ test("sweep: a restore that cannot reach the dispatch commit fails loudly; it is
     await f.done();
   }
 });
+
+// ----- the five limits the last verifier pass left open -----
+
+test("sweep: a new file whose name is a pattern removes only itself; the files the pattern matches are untouched", async () => {
+  const f = await fixture();
+  try {
+    await f.write("b.txt", "b, dirty at dispatch\n");
+    const snap = await snapshotWorkspace(f.repo, f.taskDir);
+    const status = await f.git("status", "--porcelain");
+    await f.write("*.txt", "named like a pattern\n");
+    await f.write(":(top)a.txt", "named like pathspec magic\n");
+    const notes = await f.sweep(snap);
+    assert.deepEqual(notes, ["2 path(s) changed: *.txt, :(top)a.txt"]);
+    assert.ok(!existsSync(join(f.repo, "*.txt")) && !existsSync(join(f.repo, ":(top)a.txt")), "both are gone");
+    assert.equal(await f.read("a.txt"), "a\n");
+    assert.equal(await f.read("b.txt"), "b, dirty at dispatch\n", "the dirty file the pattern matches keeps its dispatch content");
+    assert.equal(await f.git("status", "--porcelain"), status, "and the index still tracks both");
+  } finally {
+    await f.done();
+  }
+});
+
+test("sweep: an edit hidden with assume-unchanged or skip-worktree is shown again, found and undone", async () => {
+  const f = await fixture();
+  try {
+    const snap = await snapshotWorkspace(f.repo, f.taskDir);
+    assert.deepEqual(snap.hidden, []);
+    await f.git("update-index", "--assume-unchanged", "a.txt");
+    await f.git("update-index", "--skip-worktree", "b.txt");
+    await f.write("a.txt", "a\nhidden edit\n");
+    await f.write("b.txt", "b\nhidden edit\n");
+    assert.equal(await f.git("status", "--porcelain"), "", "git status says nothing");
+    const notes = await f.sweep(snap);
+    assert.match(notes[0] ?? "", /^2 path\(s\) were hidden from git status .*shown again: a\.txt, b\.txt$/);
+    assert.equal(notes[1], "2 path(s) changed: a.txt, b.txt");
+    assert.equal(await f.read("a.txt"), "a\n");
+    assert.equal(await f.read("b.txt"), "b\n");
+    assert.equal(await readFile(join(f.qdir, "a.txt"), "utf8"), "a\nhidden edit\n", "what was written is kept");
+    assert.doesNotMatch(await f.git("ls-files", "-v"), /^[a-zS] /m, "no bit is left set");
+  } finally {
+    await f.done();
+  }
+});
+
+test("sweep: a bit that was set before the step is left as it was", async () => {
+  const f = await fixture();
+  try {
+    await f.git("update-index", "--assume-unchanged", "a.txt");
+    const snap = await snapshotWorkspace(f.repo, f.taskDir);
+    assert.deepEqual(snap.hidden, ["a.txt"]);
+    assert.deepEqual(await f.sweep(snap), []);
+    assert.match(await f.git("ls-files", "-v"), /^h a\.txt$/m);
+  } finally {
+    await f.done();
+  }
+});
+
+test("sweep: a link planted where the quarantine will be is removed; nothing is kept through it", async () => {
+  const f = await fixture();
+  try {
+    const snap = await snapshotWorkspace(f.repo, f.taskDir);
+    const outside = join(f.root, "outside");
+    await mkdir(join(outside, "sub"), { recursive: true });
+    // The reviewer knows its task id, so it knows the directory: the quarantine itself, and a directory inside it.
+    await mkdir(join(f.root, "state", "quarantine"), { recursive: true });
+    await symlink(outside, join(f.root, "state", "quarantine", "t1"));
+    await f.write("a.txt", "a\nreviewer\n");
+    const notes = await sweepWorkspace({ location: f.repo, snapshot: snap, taskDir: f.taskDir, qdir: f.qdir, qroot: join(f.root, "state") });
+    assert.deepEqual(notes, ["1 path(s) changed: a.txt"]);
+    assert.deepEqual((await lstat(join(f.root, "state", "quarantine", "t1"))).isDirectory(), true, "a real directory now");
+    assert.equal(await readFile(join(f.qdir, "a.txt"), "utf8"), "a\nreviewer\n");
+    assert.ok(!existsSync(join(outside, "workspace")), "nothing was written outside");
+
+    // The same one level down, with the default root: the quarantine directory itself is the link.
+    const snap2 = await snapshotWorkspace(f.repo, f.taskDir);
+    await rm(f.qdir, { recursive: true, force: true });
+    await symlink(join(outside, "sub"), f.qdir);
+    await f.write("b.txt", "b\nreviewer\n");
+    await f.sweep(snap2);
+    assert.ok(!existsSync(join(outside, "sub", "b.txt")), "nor through the quarantine directory");
+    assert.equal(await readFile(join(f.qdir, "b.txt"), "utf8"), "b\nreviewer\n");
+  } finally {
+    await f.done();
+  }
+});
+
+test("sweep: with a journal, what was found is written down as well as undone", async () => {
+  const f = await fixture();
+  try {
+    const snap = await snapshotWorkspace(f.repo, f.taskDir);
+    await f.write("a.txt", "a\nreviewer\n");
+    await f.git("commit", "-q", "-am", "reviewer");
+    await f.write("new.txt", "new\n");
+    const journal = join(f.taskDir, "sweep.journal");
+    await sweepWorkspaceReport({ location: f.repo, snapshot: snap, taskDir: f.taskDir, qdir: f.qdir, journal });
+    const lines = (await readFile(journal, "utf8")).trim().split("\n");
+    assert.match(lines.join("\n"), /^HEAD moved from [0-9a-f]{12} to [0-9a-f]{12}$/m);
+    assert.match(lines.join("\n"), /path\(s\) changed: .*new\.txt/);
+
+    // Nothing found: no journal.
+    const quiet = join(f.taskDir, "quiet.journal");
+    await sweepWorkspaceReport({ location: f.repo, snapshot: await snapshotWorkspace(f.repo, f.taskDir), taskDir: f.taskDir, qdir: f.qdir, journal: quiet });
+    assert.ok(!existsSync(quiet));
+  } finally {
+    await f.done();
+  }
+});

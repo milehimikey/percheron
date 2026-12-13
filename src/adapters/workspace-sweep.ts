@@ -29,8 +29,22 @@
  *    switched to keeps its pointer and whatever was committed on it.
  *  - Nothing is touched when nothing changed, and the notes are then empty.
  *
+ *  - A file name is a name, never a pattern: git is run with literal
+ *    pathspecs, so a file called `*` or `:(top)` restores only itself.
+ *  - A file hidden from `git status` during the step (`git update-index
+ *    --assume-unchanged` or `--skip-worktree`) is shown again first: the bits
+ *    set since the snapshot are cleared, said in the notes, and its edit is
+ *    then found and undone like any other.
+ *  - Nothing is kept through a link either: a quarantine directory, or a
+ *    directory inside it, that turns out to be a symbolic link is removed
+ *    and made again as a directory before anything is copied there.
+ *  - With `journal`, each thing found is written there BEFORE it is undone,
+ *    so a caller that dies between the sweep and recording its result can
+ *    still say what was found: the worktree would otherwise look untouched.
+ *
  * Not covered: paths git ignores. `git status` does not list them, so a
- * write to one is neither seen nor undone.
+ * write to one is neither seen nor undone. Bits already set at the snapshot
+ * stay: an edit to a file that was hidden before the step is not seen.
  *
  * A snapshot is good only until the next writer: sweeping against it later
  * takes that writer's work for a breach and undoes it. The caller must sweep
@@ -39,7 +53,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { chmod, copyFile, lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 
 const execFileAsync = promisify(execFile);
@@ -69,6 +83,12 @@ export interface WorkspaceSnapshot {
    * whose mode is not compared.
    */
   entries?: Record<string, PathEntry>;
+  /**
+   * Tracked paths git was told not to look at when the snapshot was taken
+   * (`assume-unchanged` or `skip-worktree`), sorted. Absent in a snapshot
+   * older than this field: the bits are then neither compared nor cleared.
+   */
+  hidden?: string[];
 }
 
 export type PathEntry = { type: "file"; mode: number } | { type: "symlink"; target: string } | { type: "other" };
@@ -112,8 +132,37 @@ export async function unsafeParent(loc: string, rel: string): Promise<string | u
   return undefined;
 }
 
+/** Every path given to git here is a name a step chose: it is never read as a pattern or as pathspec magic. */
+const GIT_ENV = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
+
 async function git(cwd: string, args: string[]): Promise<string> {
-  return (await execFileAsync("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })).stdout;
+  return (await execFileAsync("git", args, { cwd, maxBuffer: 64 * 1024 * 1024, env: GIT_ENV })).stdout;
+}
+
+/** Tracked paths carrying `assume-unchanged` (a lowercase tag) or `skip-worktree` (`S`, `s`), sorted. */
+async function hiddenPaths(location: string): Promise<string[]> {
+  const out = await git(location, ["ls-files", "-v", "-z"]);
+  return out
+    .split("\0")
+    .filter((l) => l.length > 2 && (l[0] === "S" || l[0] !== l[0]!.toUpperCase()))
+    .map((l) => l.slice(2))
+    .sort();
+}
+
+/**
+ * Make `dir` a real directory under `root`, which is trusted: any component
+ * between the two that is a symbolic link is removed first. A step that knows
+ * where its quarantine will be can plant a link there; nothing is kept through it.
+ */
+export async function realDirUnder(root: string, dir: string): Promise<void> {
+  const parts = dir.slice(root.length).split(sep).filter(Boolean);
+  let at = root;
+  for (const part of parts) {
+    at = join(at, part);
+    const st = await lstat(at).catch(() => null);
+    if (st && !st.isDirectory()) await rm(at, { force: true });
+  }
+  await mkdir(dir, { recursive: true });
 }
 
 const firstLine = (err: unknown): string => {
@@ -154,6 +203,7 @@ export async function snapshotWorkspace(location: string, taskDir: string): Prom
   const head = (await git(location, ["rev-parse", "HEAD"])).trim();
   const ref = await symbolicRef(location);
   const index = await indexTree(location);
+  const hidden = await hiddenPaths(location).catch(() => undefined);
   const status = await worktreeStatus(location);
   const saved: string[] = [];
   const entries: Record<string, PathEntry> = {};
@@ -170,7 +220,7 @@ export async function snapshotWorkspace(location: string, taskDir: string): Prom
     await copyFile(abs, dest);
     saved.push(rel);
   }
-  return { head, ...(ref ? { ref } : {}), onBranch: !!ref, ...("tree" in index ? { indexTree: index.tree } : { indexUnrecorded: index.why }), status, saved, entries };
+  return { head, ...(ref ? { ref } : {}), onBranch: !!ref, ...("tree" in index ? { indexTree: index.tree } : { indexUnrecorded: index.why }), status, saved, entries, ...(hidden ? { hidden } : {}) };
 }
 
 /**
@@ -178,15 +228,49 @@ export async function snapshotWorkspace(location: string, taskDir: string): Prom
  * under `qdir`. `taskDir` is the one given to `snapshotWorkspace`. Returns
  * what was found, and separately what could not be put back.
  */
-export async function sweepWorkspaceReport(o: { location: string; snapshot: WorkspaceSnapshot; taskDir: string; qdir: string }): Promise<SweepReport> {
+export async function sweepWorkspaceReport(o: {
+  location: string;
+  snapshot: WorkspaceSnapshot;
+  taskDir: string;
+  qdir: string;
+  /** A file each finding is appended to before it is undone. */
+  journal?: string;
+  /** A directory above `qdir` to check the quarantine path from, link by link. Default: `qdir`'s parent, so `qdir` and everything under it. */
+  qroot?: string;
+}): Promise<SweepReport> {
   const { location: loc, snapshot: snap, taskDir, qdir } = o;
   const notes: string[] = [];
   const unrestored: string[] = [];
+  const found = async (what: string): Promise<void> => {
+    if (!o.journal) return;
+    await mkdir(dirname(o.journal), { recursive: true });
+    await appendFile(o.journal, what + "\n");
+  };
+  /** The quarantine directory for `rel`, made of real directories only. */
+  const keepDir = async (rel: string): Promise<void> => {
+    await realDirUnder(o.qroot ?? dirname(qdir), dirname(join(qdir, rel)));
+  };
+
+  // Paths hidden from `git status` since the snapshot are shown again before anything is compared.
+  if (snap.hidden) {
+    const was = new Set(snap.hidden);
+    const newly = (await hiddenPaths(loc).catch(() => [] as string[])).filter((p) => !was.has(p));
+    if (newly.length) {
+      await found(`hidden from git status: ${newly.join(", ")}`);
+      for (let i = 0; i < newly.length; i += 200) {
+        // One bit a call: given both options at once, git clears only one of them.
+        await git(loc, ["update-index", "--no-assume-unchanged", "--", ...newly.slice(i, i + 200)]).catch(() => "");
+        await git(loc, ["update-index", "--no-skip-worktree", "--", ...newly.slice(i, i + 200)]).catch(() => "");
+      }
+      notes.push(`${newly.length} path(s) were hidden from git status (assume-unchanged or skip-worktree); shown again: ${newly.join(", ")}`);
+    }
+  }
 
   // The index as it was found, before anything below rewrites it. A staged
   // change shows here even when no file on disk differs from its snapshot.
   const indexFound = snap.indexTree ? await indexTree(loc) : undefined;
   const indexChanged = indexFound !== undefined && (!("tree" in indexFound) || indexFound.tree !== snap.indexTree);
+  if (indexChanged) await found("the index changed (what is staged)");
 
   // A branch switch first: HEAD is re-pointed, so the reset below moves the
   // original branch and never the one that was switched to.
@@ -195,12 +279,14 @@ export async function sweepWorkspaceReport(o: { location: string; snapshot: Work
       // Renamed or deleted: the branch is made again where it stood. Re-pointing HEAD at a ref that is not there would leave it unborn.
       const there = await git(loc, ["rev-parse", "--verify", "-q", `${snap.ref}^{commit}`]).then(() => true, () => false);
       if (!there) {
+        await found(`the branch ${snap.ref} was gone`);
         await git(loc, ["update-ref", snap.ref, snap.head]);
         notes.push(`the branch ${snap.ref} was gone (renamed or deleted); recreated at ${snap.head.slice(0, 12)}`);
       }
     }
     const ref = await symbolicRef(loc);
     if (ref !== snap.ref) {
+      await found(`HEAD switched from ${snap.ref ?? `detached ${snap.head.slice(0, 12)}`} to ${ref ?? "a detached commit"}`);
       if (snap.ref) await git(loc, ["symbolic-ref", "HEAD", snap.ref]);
       else await git(loc, ["update-ref", "--no-deref", "HEAD", snap.head]);
       notes.push(`switched HEAD from ${snap.ref ?? `detached ${snap.head.slice(0, 12)}`} to ${ref ?? "a detached commit"} (HEAD re-pointed; ${ref ?? "nothing else"} left as it is)`);
@@ -210,7 +296,8 @@ export async function sweepWorkspaceReport(o: { location: string; snapshot: Work
   // A HEAD that cannot be read is a failure to report, never the commit hoped for.
   const head = await git(loc, ["rev-parse", "--verify", "HEAD^{commit}"]).then((out) => out.trim(), () => undefined);
   if (head !== undefined && head !== snap.head) {
-    await mkdir(qdir, { recursive: true });
+    await found(`HEAD moved from ${snap.head.slice(0, 12)} to ${head.slice(0, 12)}`);
+    await realDirUnder(o.qroot ?? dirname(qdir), qdir);
     const patch = await git(loc, ["format-patch", "--stdout", `${snap.head}..${head}`]).catch(() => "");
     await writeFile(join(qdir, "commits.patch"), patch);
     await git(loc, ["reset", "-q", "--mixed", snap.head]);
@@ -232,6 +319,7 @@ export async function sweepWorkspaceReport(o: { location: string; snapshot: Work
       if ((then.mode >= 0 && then.mode !== cur.mode) || !(await sameContent(join(loc, rel), join(taskDir, "snapshot", rel)))) changed.push(rel);
     }
   }
+  if (changed.length) await found(`${changed.length} path(s) changed: ${[...changed].sort().join(", ")}`);
   // Parents before children (sorted): a directory swapped for a link is dealt with before the paths under it.
   for (const rel of changed.sort()) {
     const abs = join(loc, rel);
@@ -243,7 +331,7 @@ export async function sweepWorkspaceReport(o: { location: string; snapshot: Work
     // Kept as found, and never read through a link: a link is kept as a link.
     const cur = await entryAt(abs);
     if (cur && cur.type !== "other") {
-      await mkdir(dirname(join(qdir, rel)), { recursive: true });
+      await keepDir(rel);
       await rm(join(qdir, rel), { force: true });
       if (cur.type === "file") await copyFile(abs, join(qdir, rel)).catch(() => {});
       else await symlink(cur.target, join(qdir, rel)).catch(() => {});
@@ -296,7 +384,7 @@ export async function sweepWorkspaceReport(o: { location: string; snapshot: Work
 }
 
 /** `sweepWorkspaceReport` as one list: the notes, then each thing not put back, marked `NOT RESTORED`. */
-export async function sweepWorkspace(o: { location: string; snapshot: WorkspaceSnapshot; taskDir: string; qdir: string }): Promise<string[]> {
+export async function sweepWorkspace(o: Parameters<typeof sweepWorkspaceReport>[0]): Promise<string[]> {
   const { notes, unrestored } = await sweepWorkspaceReport(o);
   return [...notes, ...unrestored.map((u) => `NOT RESTORED: ${u}`)];
 }
