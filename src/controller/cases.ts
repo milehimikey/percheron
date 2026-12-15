@@ -1,5 +1,5 @@
 /**
- * A dispatch, written down so it can be looked at again and one day run again.
+ * A dispatch, written down so it can be looked at again and run again (see `replay.ts`).
  *
  * The ledger says a task was dispatched: who ran, in which round, with which
  * decisions. It does not say what the agent was actually given. A case is
@@ -21,6 +21,7 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
 import type { Adapter, TaskRequest, WorkspaceRef } from "../contracts/adapter.js";
+import type { LedgerEventRecord } from "../contracts/ledger.js";
 
 export const CASE_VERSION = "0.1";
 
@@ -74,7 +75,7 @@ const sha256 = (text: string | Buffer) => createHash("sha256").update(text).dige
  * the controller's own (the contract, the engagement's goal-spec); anything
  * else is read where the agent reads it, in the workspace.
  */
-async function read(adapter: Adapter, ws: WorkspaceRef, ref: string): Promise<string | null> {
+export async function readAt(adapter: Adapter, ws: WorkspaceRef, ref: string): Promise<string | null> {
   if (isAbsolute(ref)) {
     const own = await readFile(ref, "utf8").catch(() => null);
     if (own !== null) return own;
@@ -94,10 +95,10 @@ export async function buildCase(
   request: TaskRequest,
   about: { engagement: string; node: string; step: string; run: string; refs: Record<string, string | undefined> },
 ): Promise<DispatchCase> {
-  const contract = await read(adapter, ws, request.contractRef);
+  const contract = await readAt(adapter, ws, request.contractRef);
   const briefs: DispatchCase["context"]["briefs"] = [];
   for (const ref of request.context.briefRefs) {
-    const content = await read(adapter, ws, ref);
+    const content = await readAt(adapter, ws, ref);
     briefs.push({ ref, sha256: content === null ? null : sha256(content) });
   }
   const head = (await git(adapter, ws, ["rev-parse", "HEAD"]))?.trim() || null;
@@ -144,4 +145,43 @@ export async function buildCase(
 export function serializeCase(c: DispatchCase): { text: string; sha256: string } {
   const text = JSON.stringify(c, null, 2) + "\n";
   return { text, sha256: sha256(text) };
+}
+
+export interface FiledCase {
+  node: string;
+  step: string;
+  at: string;
+  role?: string;
+  model?: string;
+  round?: number;
+  generation?: number;
+  ref: string;
+  sha256: string;
+  /** The node escalated at some point after this dispatch: the dispatches a regression suite is made of. */
+  escalatedLater: boolean;
+}
+
+/** Every case the ledger names, oldest first. */
+export function filedCases(events: readonly LedgerEventRecord[]): FiledCase[] {
+  const out: FiledCase[] = [];
+  for (const { at, event } of events) {
+    if (event.kind === "escalated") {
+      for (const c of out) if (c.node === event.nodeKey) c.escalatedLater = true;
+      continue;
+    }
+    if (event.kind !== "dispatched" || !event.case) continue;
+    out.push({
+      node: event.nodeKey,
+      step: event.stepId,
+      at,
+      ...(event.role ? { role: event.role } : {}),
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.round !== undefined ? { round: event.round } : {}),
+      ...(event.generation !== undefined ? { generation: event.generation } : {}),
+      ref: event.case.ref,
+      sha256: event.case.sha256,
+      escalatedLater: false,
+    });
+  }
+  return out;
 }

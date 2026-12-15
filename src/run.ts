@@ -43,6 +43,8 @@ export interface Runtime {
   specDir: string;
   warnings: SpecIssue[];
   controller: Controller;
+  /** The adapters the roles bind to, by id. */
+  adapters: Record<string, Adapter>;
   ledgerPath: string;
   /** The ledger itself, file or remote. Read it through this, not through `ledgerPath`. */
   ledger: Ledger;
@@ -317,5 +319,5 @@ export async function buildRuntime(
     // Standing rules from other engagements come from the graph the ledger service keeps; with a file ledger there is none.
     ...(spec.ledger && spec.decisions?.fromGraph !== "off" ? { precedents: new GraphPrecedents(spec.ledger.remote, spec.name) } : {}),
   });
-  return { spec, specDir, warnings, controller, ledgerPath, ledger, repoRoot, stateDir, upstream: upstream.map((u) => ({ engagement: u.engagement, specFile: u.specFile })) };
+  return { spec, specDir, warnings, controller, adapters, ledgerPath, ledger, repoRoot, stateDir, upstream: upstream.map((u) => ({ engagement: u.engagement, specFile: u.specFile })) };
 }

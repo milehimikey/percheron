@@ -116,6 +116,58 @@ log says `could not file the case for <step>` and the task is dispatched without
 case holds whatever the facts hold, so treat the evidence directory as you treat the
 ledger.
 
+### Running a dispatch again
+
+`percheron cases <spec>` lists the dispatches on record, each with its case file.
+`--escalated` keeps those of nodes that escalated afterwards, `--node <key>` those of one
+node, and `--paths` prints the files alone, one per line.
+
+`percheron replay <spec> <case.json>... [--contract <file>] [--model <model>] [--keep]`
+runs a recorded dispatch again. Use it to try a changed role contract, or another model, on
+work that went wrong before, ahead of an engagement that would find out the expensive way:
+
+```
+percheron replay engagement.yaml $(percheron cases engagement.yaml --escalated --paths) \
+  --contract roles/implementer.md
+```
+
+For each case it:
+
+1. cuts a workspace on its own branch, `replay/<node>-<stamp>`, at the commit the case
+   stood at, and applies the uncommitted changes the case kept;
+2. hands an agent the same task: the role, the facts, the briefs, the decisions and the
+   limits of the case, with the contract as it read then (or the one `--contract` names)
+   and the model of the case (or `--model`);
+3. runs the check steps the pipeline runs on that step's work: it follows `on.done`
+   through checks and through steps that change nothing (a read-only agent, a judge), and
+   stops at the first gate or the next step that writes. An `irreversible` step is never
+   run.
+
+**Passed** means the agent exited `done` and every one of those checks passed. It does not
+mean the agent did what the original did; the original's exit is not compared. A read-only
+step, or one no check follows, has no verdict. The command exits 1 when any replay failed.
+
+A replay is not part of the engagement. It writes nothing to the ledger, claims no node
+and moves none; the node's own branch and workspace are not touched. It is a real agent
+run and costs what one costs, with the case's limits as its ceiling. Cases are replayed
+one after another.
+
+What a replay could not put back is listed under `not as it was` and in the report's
+`drift`: a brief whose content has changed since, untracked files (a case keeps their
+names only), a patch too large to have been kept. Read a verdict with drift as a verdict on
+something a little different.
+
+Each replay leaves `<stateDir>/replays/<node>-<step>-<stamp>/` with `report.json`, the
+contract as recorded, the patch, and the full output of a failing check. The agent's own
+artifacts land with the node's evidence, in a folder of their own. The workspace is removed
+when the replay passed and kept when it did not (`--keep` keeps it either way). The
+`replay/` branch stays in both cases, holding whatever the agent committed; delete it when
+you have looked.
+
+Replay works with the `local-subagent` adapter only. The sandbox and t3 adapters tie a
+task to its node's own workspace. Checks are run once each: `retryUnrelated` is not
+applied, so a flaky test can fail a replay.
+
 ## The knobs
 
 **Guards** live under `pipeline.guards` and bound one traversal of the pipeline.

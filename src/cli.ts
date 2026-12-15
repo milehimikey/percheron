@@ -18,6 +18,8 @@
  *   percheron stop     <engagement.yaml>
  *   percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]
  *   percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]
+ *   percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]
+ *   percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>] [--keep] [--json]
  *
  * validate: static spec validation — ok/issues with severity, exact field path
  *   and the fixing action. Exit 0 ok (warnings allowed), 1 errors, 2 usage.
@@ -37,6 +39,10 @@
 
 import { readFile } from "node:fs/promises";
 import { flakyTests } from "./controller/flakes.js";
+import { filedCases, type DispatchCase } from "./controller/cases.js";
+import { replayCase, replayLine, type ReplayReport } from "./controller/replay.js";
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-loader.js";
@@ -66,6 +72,8 @@ const USAGE = [
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
   "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
   "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
+  "  percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]   (the dispatches on record, each with the file that says what the agent was given; --escalated keeps those of nodes that escalated afterwards)",
+  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; a real agent run, off the ledger; local-subagent only)",
   "",
 ].join("\n");
 
@@ -275,6 +283,77 @@ async function status(file: string, args: string[]): Promise<number> {
     for (const f of flaky) process.stdout.write(`  ${f.test}  ${f.times}x, in ${f.nodes.join(", ")}${f.evidence ? `  ${f.evidence}` : ""}\n`);
   }
   return 0;
+}
+
+/** The dispatches the ledger has a case for. Reads the ledger and starts nothing. */
+async function cases(file: string, args: string[]): Promise<number> {
+  const rt = await buildRuntime(file, { log: () => {} });
+  const node = flag(args, "--node");
+  const { events } = await rt.ledger.load();
+  const found = filedCases(events).filter((c) => (!node || c.node === node) && (!args.includes("--escalated") || c.escalatedLater));
+  if (args.includes("--json")) {
+    process.stdout.write(`${JSON.stringify(found, null, 2)}\n`);
+  } else if (args.includes("--paths")) {
+    for (const c of found) process.stdout.write(`${c.ref}\n`);
+  } else if (found.length === 0) {
+    process.stdout.write(`${rt.spec.name}: no cases on record\n`);
+  } else {
+    process.stdout.write(formatRows(found.map((c) => ({ node: c.node, step: c.step, round: `g${c.generation ?? 0}r${c.round ?? 0}`, at: c.at.slice(0, 19), model: c.model ?? "", escalated: c.escalatedLater ? "later" : "", case: c.ref })), 200));
+  }
+  return 0;
+}
+
+/**
+ * Run recorded dispatches again, one after another. Exit 0 when none failed
+ * (a replay with nothing to check is not a failure), 1 when one did.
+ */
+async function replay(file: string, args: string[]): Promise<number> {
+  const files = positional(file, args, ["--contract", "--model"]);
+  if (files.length === 0) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  // Settled before the runtime is built: building it changes directory.
+  const caseFiles = files.map((f) => resolve(f));
+  const contract = flag(args, "--contract");
+  const contractFile = contract ? resolve(contract) : undefined;
+  const model = flag(args, "--model");
+  const rt = await buildRuntime(file, { log: () => {} });
+  const reports: ReplayReport[] = [];
+  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  for (const [i, caseFile] of caseFiles.entries()) {
+    const text = await readFile(caseFile, "utf8");
+    const c = JSON.parse(text) as DispatchCase;
+    if (!c.caseVersion || !c.node || !c.step || !c.workspace) throw new Error(`replay: ${caseFile} is not a case file`);
+    if (c.engagement !== rt.spec.name) process.stderr.write(`[percheron] replay: ${caseFile} is a case of ${c.engagement}; replaying it on ${rt.spec.name}'s pipeline\n`);
+    const binding = rt.spec.roles[c.role];
+    if (!binding) throw new Error(`replay: the spec binds no role "${c.role}", which this case ran as`);
+    const adapter = rt.adapters[binding.adapter];
+    if (!adapter || adapter.info().id !== "local-subagent") {
+      throw new Error(`replay: the role "${c.role}" runs on the ${binding.adapter} adapter, and replay is built for local-subagent only: the others tie a task to its node's own workspace`);
+    }
+    const id = `${stamp}${caseFiles.length > 1 ? `-${i + 1}` : ""}`;
+    const dir = join(rt.stateDir, "replays", `${c.node}-${c.step}-${id}`);
+    const report = await replayCase(
+      adapter,
+      rt.spec.pipeline.steps,
+      c,
+      { id, dir, ...(contractFile ? { contract: contractFile } : {}), ...(model ? { model } : {}), ...(args.includes("--keep") ? { keep: true } : {}), log: (l) => process.stderr.write(`[percheron] replay ${l}\n`) },
+      { file: caseFile, sha256: createHash("sha256").update(text).digest("hex") },
+    );
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+    reports.push(report);
+    if (!args.includes("--json")) {
+      process.stdout.write(`${replayLine(report)}\n`);
+      for (const d of report.drift) process.stdout.write(`  not as it was: ${d}\n`);
+      for (const ch of report.checks) process.stdout.write(`  ${ch.exitCode === 0 ? "ok    " : "FAILED"} ${ch.step}: ${ch.command} (${ch.seconds}s)\n`);
+      for (const n of report.notRun) process.stdout.write(`  not run ${n}\n`);
+      process.stdout.write(`  report ${join(dir, "report.json")}\n  branch ${report.workspace.branch}${report.workspace.location ? `, workspace kept at ${report.workspace.location}` : ", workspace removed"}\n`);
+    }
+  }
+  if (args.includes("--json")) process.stdout.write(`${JSON.stringify(reports, null, 2)}\n`);
+  return reports.some((r) => r.passed === false) ? 1 : 0;
 }
 
 /** The words of a command line that are not the spec, not a flag and not a flag's value. */
@@ -580,6 +659,10 @@ async function main(argv: string[]): Promise<number> {
       return graph(file, rest);
     case "selftest":
       return selftest(file, rest);
+    case "cases":
+      return cases(file, rest);
+    case "replay":
+      return replay(file, rest);
     default:
       process.stderr.write(USAGE);
       return 2;
