@@ -18,6 +18,10 @@ change.
 The event store is one file under `$PERCHERON_DATA/umadb` (default `/srv/percheron`).
 Engagement checkouts go under `$PERCHERON_DATA/work`.
 
+`percheron.sh` mounts the Docker socket into the controller from `/var/run/docker.sock`.
+Where the daemon listens somewhere else, as a rootless one does, name the socket in
+`PERCHERON_DOCKER_SOCK` (for example `/run/user/1000/docker.sock`).
+
 ## Commands
 
 1. `sh deploy/up.sh` builds the three images and starts UmaDB and the ledger

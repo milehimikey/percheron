@@ -14,6 +14,9 @@
 set -eu
 DATA=${PERCHERON_DATA:-/srv/percheron}
 ETC=${PERCHERON_ETC:-/etc/percheron}
+# Where the Docker daemon listens on this machine. A rootless daemon listens
+# under the user's runtime directory, e.g. /run/user/1000/docker.sock.
+SOCK=${PERCHERON_DOCKER_SOCK:-/var/run/docker.sock}
 case "$PWD/" in "$DATA/work/"*) ;; *) echo "run this from under $DATA/work" >&2; exit 2 ;; esac
 # Each controller is process 1 in a container of its own, so one cannot signal
 # another. A `run` container is labelled with the spec it runs, and `stop` is
@@ -58,6 +61,6 @@ tty=""; [ -t 0 ] && tty="-it"
 # shellcheck disable=SC2086
 exec docker run --rm $tty $label --network percheron \
   --env-file "$ETC/control.env" $pass \
-  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$SOCK:/var/run/docker.sock" \
   -v "$DATA/work:$DATA/work" -w "$PWD" \
   percheron-controller:local "$@"
