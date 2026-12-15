@@ -59,17 +59,14 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import {
   access,
-  copyFile,
   mkdir,
   open,
   readdir,
   readFile,
   realpath,
-  rename,
-  rm,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 
 import type {
   Adapter,
@@ -85,6 +82,7 @@ import type {
 import type { Artifact, ArtifactKind, ExitKind } from "../contracts/core.js";
 import { agentPrompt, headlessArgs, parseHeadlessResult, READ_ONLY_TOOLS } from "./headless.js";
 import { localSubagentGuarantees } from "./declared.js";
+import { checkoutStatus, sweepCheckout } from "./checkout-sweep.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -461,20 +459,7 @@ export class LocalSubagentAdapter implements Adapter {
 
   /** `XY path` lines of the main checkout, state dir excluded, sorted. */
   private async mainStatus(): Promise<string[]> {
-    const { stdout } = await execFileAsync(
-      "git",
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
-      { cwd: this.cfg.repoRoot, maxBuffer: 64 * 1024 * 1024 },
-    );
-    const stateRel = relative(this.cfg.repoRoot, this.cfg.stateDir);
-    const insideRepo = stateRel && !stateRel.startsWith("..");
-    const own = this.harnessRels();
-    return stdout
-      .split("\0")
-      .filter((l) => l.length > 3)
-      .filter((l) => !(insideRepo && (l.slice(3) === stateRel || l.slice(3).startsWith(stateRel + "/"))))
-      .filter((l) => !own.some((o) => l.slice(3) === o || l.slice(3) === `${o}.tmp`))
-      .sort();
+    return checkoutStatus(this.cfg.repoRoot, this.cfg.stateDir, this.harnessRels());
   }
 
   /** `harnessPaths` as git names them: relative to the main checkout, those outside it dropped. */
@@ -492,45 +477,15 @@ export class LocalSubagentAdapter implements Adapter {
     // A task that could not write cannot have written these: they are a person's, or a
     // writing task's, whose own sweep still finds them. Nothing is moved and nobody is blamed.
     if (!record.mainSnapshot || record.cannotWrite) return [];
-    const before = new Set(record.mainSnapshot.map((l) => l.slice(3)));
-    const escaped = (await this.mainStatus()).filter((l) => !before.has(l.slice(3)));
-    if (!escaped.length) return [];
-
-    const qdir = join(this.cfg.stateDir, "quarantine", record.id);
-    const rels: string[] = [];
-    for (const line of escaped) {
-      const code = line.slice(0, 2);
-      const rel = line.slice(3);
-      const abs = join(this.cfg.repoRoot, rel);
-      const dest = join(qdir, rel);
-      await mkdir(dirname(dest), { recursive: true });
-      if (code === "??") {
-        await rename(abs, dest).catch(async () => {
-          await copyFile(abs, dest);
-          await rm(abs, { force: true });
-        });
-      } else {
-        // Tracked path touched (modified / staged / deleted): keep the stray
-        // content as evidence, then put HEAD back.
-        if (await exists(abs)) await copyFile(abs, dest).catch(() => {});
-        await execFileAsync("git", ["restore", "--staged", "--worktree", "--source=HEAD", "--", rel], {
-          cwd: this.cfg.repoRoot,
-        }).catch(() => {});
-        // A staged-new file becomes untracked after restore; remove it too.
-        const still = (await this.mainStatus()).some((l) => l.slice(3) === rel);
-        if (still && (await exists(abs))) await rm(abs, { force: true });
-      }
-      rels.push(rel);
-    }
-
-    const concurrent = await this.otherLiveTasks(record.id);
-    const attribution = concurrent.length
-      ? ` (tasks ${concurrent.join(", ")} were live at the same time; the escape is attributed to the first task collected)`
-      : "";
-    return [
-      `workspace-escape: ${rels.length} path(s) written to the main checkout ${this.cfg.repoRoot} instead of the workspace ${record.workspace.location}; quarantined to ${qdir}, checkout restored: ${rels.join(", ")}${attribution}. ` +
-        `If you did not write them, a person did while this task ran: they are intact in the quarantine directory, and can be moved back once no task is running`,
-    ];
+    return sweepCheckout({
+      repoRoot: this.cfg.repoRoot,
+      stateDir: this.cfg.stateDir,
+      snapshot: record.mainSnapshot,
+      taskId: record.id,
+      workspace: record.workspace.location,
+      concurrent: () => this.otherLiveTasks(record.id),
+      own: this.harnessRels(),
+    });
   }
 
   private async otherLiveTasks(exceptId: string): Promise<string[]> {
