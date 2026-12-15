@@ -731,6 +731,10 @@ stop` takes, and exits 1. A controller that was killed leaves its file behind: o
 this host is cleared the next time anything looks, one from a container that is gone has
 to be deleted by hand, as `stop` says. Such a file blocks nothing.
 
+Under `deploy/percheron.sh` you do not meet this: its own `stop <spec>` runs from outside
+the containers. Each `run` container is labelled with the spec it runs, and `stop` sends
+`docker stop` to every one with that label, on that machine.
+
 With the ledger in a file there is one writer, and the single pid file
 `controller-<engagement>.pid` still refuses a second `run`.
 
