@@ -3,10 +3,22 @@
  * when `percheron run` starts driving and removed when it exits. `percheron
  * stop` reads it; `percheron status` reports it. A stale file (its pid dead)
  * is treated as absent so a crashed controller never blocks the next run.
+ *
+ * That file is the one-writer rule of a ledger kept in a file. With a remote
+ * ledger several controllers may share an engagement, on one machine or in a
+ * container each, and a pid says nothing across containers (each controller
+ * is process 1 in its own). So there the ledger says who is working, through
+ * the claims controllers hold, and nothing refuses a second controller. Each
+ * controller still leaves a file of its own, `controller-<engagement>@<host>-<pid>.pid`,
+ * holding its pid and host, only so that `percheron stop` can signal the ones
+ * on its own host and name the ones that are not.
  */
 
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
+import { dirname, join } from "node:path";
+
+import type { LedgerEventRecord } from "./contracts/ledger.js";
 
 export function pidAlive(pid: number): boolean {
   try {
@@ -61,4 +73,62 @@ export async function stopPid(pid: number, waitMs = 15000): Promise<"stopped" | 
     await new Promise((r) => setTimeout(r, 200));
   }
   return "still-running";
+}
+
+export interface ControllerFile {
+  path: string;
+  pid: number;
+  host: string;
+  /** Written on this host, so its pid can be checked and signalled here. */
+  here: boolean;
+}
+
+const safe = (text: string) => text.replace(/[^\w.-]/g, "_");
+
+/** Where a controller on a remote ledger leaves its own file. */
+export function controllerFilePath(stateDir: string, engagement: string, host = hostname(), pid = process.pid): string {
+  return join(stateDir, `controller-${engagement}@${safe(host)}-${pid}.pid`);
+}
+
+export async function writeControllerFile(path: string, host = hostname(), pid = process.pid): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, `${pid}\n${host}\n`, "utf8");
+}
+
+/**
+ * The controllers that left a file for this engagement. One written on this
+ * host whose process is gone is stale: it is removed and left out. One from
+ * another host (another container) cannot be checked from here and is listed
+ * as it is.
+ */
+export async function controllerFiles(stateDir: string, engagement: string, host = hostname()): Promise<ControllerFile[]> {
+  const names = await readdir(stateDir).catch(() => [] as string[]);
+  const out: ControllerFile[] = [];
+  for (const name of names.sort()) {
+    if (!name.startsWith(`controller-${engagement}@`) || !name.endsWith(".pid")) continue;
+    const path = join(stateDir, name);
+    const [first, second] = (await readFile(path, "utf8").catch(() => "")).split("\n");
+    const pid = Number(first?.trim());
+    const from = second?.trim();
+    if (!Number.isInteger(pid) || pid <= 0 || !from) continue;
+    const here = from === host;
+    if (here && !pidAlive(pid)) {
+      await removePidFile(path);
+      continue;
+    }
+    out.push({ path, pid, host: from, here });
+  }
+  return out;
+}
+
+/** Who holds which nodes now, read from the ledger: the claims that have not lapsed or been given back. */
+export function liveClaims(events: readonly LedgerEventRecord[], now = Date.now()): Array<{ controller: string; nodes: string[] }> {
+  const last = new Map<string, { by: string; until: string }>();
+  for (const { event } of events) if (event.kind === "claimed") last.set(event.nodeKey, { by: event.by, until: event.until });
+  const held = new Map<string, string[]>();
+  for (const [node, claim] of last) {
+    if (Date.parse(claim.until) <= now) continue;
+    held.set(claim.by, [...(held.get(claim.by) ?? []), node]);
+  }
+  return [...held.entries()].map(([controller, nodes]) => ({ controller, nodes: nodes.sort() })).sort((a, b) => a.controller.localeCompare(b.controller));
 }

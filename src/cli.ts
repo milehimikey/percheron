@@ -50,7 +50,7 @@ import { formatRoleGuarantees } from "./controller/guarantees.js";
 import { formatRows, graphAsk, graphQuestions } from "./graph.js";
 import { selftestPlan, selftestReport, type SelftestPlan } from "./selftest.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
-import { readPidFile, removePidFile, stopPid, writePidFile } from "./pidfile.js";
+import { controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, stopPid, writeControllerFile, writePidFile } from "./pidfile.js";
 import { buildRuntime, type Runtime } from "./run.js";
 import { parseReviewFile, reviewTemplate } from "./controller/review-file.js";
 
@@ -208,13 +208,21 @@ async function run(file: string, args: string[]): Promise<number> {
   }
   const pollMs = Number(flag(args, "--poll-ms") ?? 5000);
   const maxTicks = Number(flag(args, "--max-ticks") ?? 100000);
-  const pidPath = pidFile(rt.stateDir, rt.spec.name);
-  const other = await readPidFile(pidPath);
-  if (other !== null) {
-    process.stderr.write(`percheron: a controller for ${rt.spec.name} is already running (pid ${other}); \`percheron stop\` it first\n`);
-    return 1;
+  // A ledger in a file has one writer, and the pid file is what keeps it so.
+  // A remote ledger keeps controllers apart itself, by their claims: nothing
+  // is refused, and the file is only how `stop` finds this process.
+  const remote = !!rt.spec.ledger;
+  const pidPath = remote ? controllerFilePath(rt.stateDir, rt.spec.name) : pidFile(rt.stateDir, rt.spec.name);
+  if (remote) {
+    await writeControllerFile(pidPath);
+  } else {
+    const other = await readPidFile(pidPath);
+    if (other !== null) {
+      process.stderr.write(`percheron: a controller for ${rt.spec.name} is already running (pid ${other}); \`percheron stop\` it first\n`);
+      return 1;
+    }
+    await writePidFile(pidPath, process.pid);
   }
-  await writePidFile(pidPath, process.pid);
   // `percheron stop` / Ctrl-C: end our own check commands, leave the agents,
   // exit. The ledger is already up to date; resume picks everything back up.
   const stop = (signal: string) => {
@@ -238,6 +246,7 @@ function pidFile(stateDir: string, name: string): string {
 
 async function stop(file: string): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
+  if (rt.spec.ledger) return stopShared(rt);
   const pidPath = pidFile(rt.stateDir, rt.spec.name);
   const pid = await readPidFile(pidPath);
   if (pid === null) {
@@ -254,6 +263,57 @@ async function stop(file: string): Promise<number> {
   return 1;
 }
 
+/**
+ * Stop on a remote ledger: every controller of this engagement that runs on
+ * this host is signalled. One in another container cannot be reached from
+ * here; it is named with the host it gave, which for a container is the name
+ * `docker stop` takes.
+ */
+async function stopShared(rt: Runtime): Promise<number> {
+  const found = await controllerFiles(rt.stateDir, rt.spec.name);
+  const here = found.filter((c) => c.here && c.pid !== process.pid);
+  const elsewhere = found.filter((c) => !c.here);
+  let code = 0;
+  for (const c of here) {
+    if ((await stopPid(c.pid)) === "stopped") {
+      await removePidFile(c.path);
+      process.stdout.write(`${rt.spec.name}: controller ${c.pid} stopped; agents keep running, resume with \`percheron run\`\n`);
+    } else {
+      process.stderr.write(`${rt.spec.name}: controller ${c.pid} did not exit within 15s; it may be mid-write. Try again, then \`kill ${c.pid}\`\n`);
+      code = 1;
+    }
+  }
+  for (const c of elsewhere) {
+    process.stderr.write(`${rt.spec.name}: a controller left a file from host ${c.host}, which is not this one, so it cannot be stopped from here. If it is a container, \`docker stop ${c.host}\`; if it is gone, delete ${c.path}\n`);
+  }
+  if (here.length === 0 && elsewhere.length === 0) {
+    const holding = liveClaims((await rt.ledger.load()).events);
+    process.stdout.write(
+      holding.length
+        ? `${rt.spec.name}: no controller on this host; the ledger shows ${holding.length} holding nodes (${holding.map((h) => h.controller).join(", ")}), running somewhere else\n`
+        : `${rt.spec.name}: no controller running\n`,
+    );
+  }
+  return elsewhere.length && here.length === 0 ? 1 : code;
+}
+
+/**
+ * Whether a controller is at work, for the status line. With a ledger in a
+ * file that is the pid file. With a remote ledger it is the claims on the
+ * ledger, which hold across machines and containers; a controller that is
+ * running with nothing to do holds none, and is seen only on its own host.
+ */
+async function controllerNote(rt: Runtime, events: Parameters<typeof liveClaims>[0]): Promise<string> {
+  if (!rt.spec.ledger) {
+    const pid = await readPidFile(pidFile(rt.stateDir, rt.spec.name));
+    return `controller ${pid === null ? "not running" : `running (pid ${pid})`}`;
+  }
+  const holding = liveClaims(events);
+  if (holding.length) return `${holding.length} controller(s) holding nodes (${holding.map((h) => `${h.controller}: ${h.nodes.length}`).join(", ")})`;
+  const here = (await controllerFiles(rt.stateDir, rt.spec.name)).filter((c) => c.here);
+  return here.length ? `${here.length} controller(s) running on this host, holding no node` : "no controller holding a node";
+}
+
 async function status(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
@@ -263,12 +323,13 @@ async function status(file: string, args: string[]): Promise<number> {
   const flaky = flakyTests(loaded.events);
   const upstream = await rt.controller.upstreamStatus();
   if (args.includes("--json")) {
-    process.stdout.write(JSON.stringify({ summary, nodes, ...(upstream.length ? { upstream } : {}), ...(flaky.length ? { flaky } : {}) }, null, 2) + "\n");
+    const controllers = rt.spec.ledger ? liveClaims(loaded.events) : [];
+    process.stdout.write(JSON.stringify({ summary, nodes, ...(controllers.length ? { controllers } : {}), ...(upstream.length ? { upstream } : {}), ...(flaky.length ? { flaky } : {}) }, null, 2) + "\n");
     return 0;
   }
   const spend = nodes.reduce((a, n) => a + (n.spend.usd ?? 0), 0);
-  const pid = await readPidFile(pidFile(rt.stateDir, rt.spec.name));
-  process.stdout.write(`${rt.spec.name}: done ${summary.done.length} · parked ${summary.parked.length} · pending ${summary.pending.length} · escalated ${summary.escalated.length} · spend $${spend.toFixed(2)} · controller ${pid === null ? "not running" : `running (pid ${pid})`}\n`);
+  const controller = await controllerNote(rt, loaded.events);
+  process.stdout.write(`${rt.spec.name}: done ${summary.done.length} · parked ${summary.parked.length} · pending ${summary.pending.length} · escalated ${summary.escalated.length} · spend $${spend.toFixed(2)} · ${controller}\n`);
   for (const n of nodes.sort((a, b) => a.nodeKey.localeCompare(b.nodeKey))) {
     const where = n.terminal ? `${n.terminal.toUpperCase()}${n.terminal === "escalated" && n.escalatedAt ? `@${n.escalatedAt}` : ""}` : n.parked ? `parked@${n.parked.gateStepId}` : `${n.stepId ?? "-"}${n.activeTask || n.groupTasks ? " (running)" : ""}`;
     const edges = Object.entries(n.rounds ?? {}).map(([e, c]) => `${e}:${c}`).join(" ");
