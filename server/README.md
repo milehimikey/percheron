@@ -25,6 +25,10 @@ from UmaDB's own protocol definition, kept with its notice in `src/main/proto/um
 
 4. `docker compose down` stops UmaDB when you are done. Add `-v` to delete its data.
 
+If something on the machine already has a port, move it: `UMADB_PORT`, `NEO4J_HTTP_PORT`
+and `NEO4J_BOLT_PORT` name the ports `docker compose` publishes (defaults 50051, 7474
+and 7687). Point `PERCHERON_STORE_URI` and `PERCHERON_GRAPH_URI` at the ones you chose.
+
 The store is named by three settings:
 
 | Variable | What it is |

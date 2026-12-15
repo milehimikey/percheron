@@ -1,10 +1,12 @@
 # UmaDB, the event store, for development. One file in the `events` volume.
 # A fixed version: UmaDB is at 0.x and its file format may change between releases.
+# The ports on this machine can be moved, for when something already has one:
+#   UMADB_PORT=50052 NEO4J_HTTP_PORT=7475 NEO4J_BOLT_PORT=7688 docker compose up -d
 services:
   umadb:
     image: umadb/umadb:0.8.7
     ports:
-      - "127.0.0.1:50051:50051"   # gRPC, what the ledger service connects to
+      - "127.0.0.1:${UMADB_PORT:-50051}:50051"   # gRPC, what the ledger service connects to
     volumes:
       - events:/data
   # The graph the ledger service projects into, when `percheron.graph.uri` is set.
@@ -12,8 +14,8 @@ services:
   neo4j:
     image: neo4j:5-community
     ports:
-      - "127.0.0.1:7474:7474"   # browser
-      - "127.0.0.1:7687:7687"   # Bolt, what the ledger service connects to
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-7474}:7474"   # browser
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"   # Bolt, what the ledger service connects to
     environment:
       NEO4J_AUTH: none
       NEO4J_server_memory_heap_max__size: 512m
