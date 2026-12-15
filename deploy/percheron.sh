@@ -4,6 +4,7 @@
 # the work directory so that paths mean the same inside the container:
 #
 #   cd /srv/percheron/work/<repo> && sh /opt/percheron/deploy/percheron.sh run engagements/x.yaml
+#   cd /srv/percheron/work/<repo> && sh /opt/percheron/deploy/percheron.sh stop engagements/x.yaml
 #
 # Credentials for agents reach the controller in two ways. Variables named in
 # PERCHERON_PASS (space separated) are handed through from this shell. And
@@ -14,6 +15,27 @@ set -eu
 DATA=${PERCHERON_DATA:-/srv/percheron}
 ETC=${PERCHERON_ETC:-/etc/percheron}
 case "$PWD/" in "$DATA/work/"*) ;; *) echo "run this from under $DATA/work" >&2; exit 2 ;; esac
+# Each controller is process 1 in a container of its own, so one cannot signal
+# another. A `run` container is labelled with the spec it runs, and `stop` is
+# done here, from outside: every such container gets SIGTERM, which the
+# controller takes as `percheron stop` (it ends its own checks, gives its
+# claims back and exits; agents keep running).
+label=""
+case "${1:-}" in
+  run|stop)
+    [ -n "${2:-}" ] || { echo "usage: percheron.sh $1 <engagement.yaml>" >&2; exit 2; }
+    spec=$(realpath -- "$2")
+    ;;
+esac
+if [ "${1:-}" = "stop" ]; then
+  ids=$(docker ps -q --filter "label=percheron.spec=$spec")
+  [ -n "$ids" ] || { echo "no controller container is running $spec"; exit 0; }
+  # shellcheck disable=SC2086
+  docker stop -t 20 $ids >/dev/null
+  echo "stopped $(echo "$ids" | wc -l) controller container(s) running $spec; agents keep running, resume with \`run\`"
+  exit 0
+fi
+[ "${1:-}" = "run" ] && label="--label percheron.spec=$spec"
 pass=""
 for v in ${PERCHERON_PASS:-}; do pass="$pass -e $v"; done
 if [ -n "${PERCHERON_PARAMS:-}" ]; then
@@ -33,7 +55,8 @@ fi
 tty=""; [ -t 0 ] && tty="-it"
 # The docker socket lets the controller start sandboxes beside itself. It is
 # also root on this machine: only people who already are may run this.
-exec docker run --rm $tty --network percheron \
+# shellcheck disable=SC2086
+exec docker run --rm $tty $label --network percheron \
   --env-file "$ETC/control.env" $pass \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$DATA/work:$DATA/work" -w "$PWD" \

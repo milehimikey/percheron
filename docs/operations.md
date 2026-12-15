@@ -717,6 +717,27 @@ Three limits to know:
   longer than its claim while still mid-write can overlap with its successor.
 - `reopen`, `reject`, `accept` and `rule` are still run with the controllers stopped.
 
+**Who is running.** With a remote ledger nothing refuses a second `run`: the claims keep
+controllers apart, and a pid means nothing between containers, where every controller is
+process 1. `percheron status` reads the ledger and says which controllers hold nodes and
+how many each. A controller with nothing to do holds no claim, and is seen only from its
+own host.
+
+Each controller leaves `controller-<engagement>@<host>-<pid>.pid` in the state directory
+and removes it when it exits. `percheron stop` signals every controller of the engagement
+on its own host. One that runs in another container cannot be signalled from outside it;
+`stop` names the host that controller gave, which for a container is the name `docker
+stop` takes, and exits 1. A controller that was killed leaves its file behind: one from
+this host is cleared the next time anything looks, one from a container that is gone has
+to be deleted by hand, as `stop` says. Such a file blocks nothing.
+
+Under `deploy/percheron.sh` you do not meet this: its own `stop <spec>` runs from outside
+the containers. Each `run` container is labelled with the spec it runs, and `stop` sends
+`docker stop` to every one with that label, on that machine.
+
+With the ledger in a file there is one writer, and the single pid file
+`controller-<engagement>.pid` still refuses a second `run`.
+
 ## Gates cleared by the forge
 
 A `pr-merged` gate clears when GitHub has told the ledger service that the pull request
@@ -811,4 +832,4 @@ main checkout to diff against it. That is the harness doing its job.
 | `retry: ... has no step to go back to` | The node escalated before it started (a provider `gap`), or the spec no longer has that step | `percheron reopen` |
 | Validate fails on a test in another slice's package | A shared test container or port, not this node's code | Set `retryUnrelated: 1` on the check; the implementer otherwise gets the failure as feedback and can declare done without changes |
 | Feedback says `KtLint found code style violations` with a path | ktlint writes findings to a report file | Nothing to do: the `KTLINT file:line:col` lines above it are read from that file |
-| `a controller for <name> is already running (pid N)` | A second `run` on the same engagement, or a controller you thought was gone | `percheron stop`, or `percheron status` to see the pid |
+| `a controller for <name> is already running (pid N)` | A second `run` on the same engagement with its ledger in a file, or a controller you thought was gone | `percheron stop`, or `percheron status` to see the pid |
