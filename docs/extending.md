@@ -31,6 +31,11 @@ Two providers ship. `em` derives the graph from an event model. `workplan` deriv
 a plain YAML list of nodes and dependencies, for work no domain tool describes; it is also
 the shortest example of the contract to read (`src/providers/workplan.ts`).
 
+A node may carry a `group`: the larger piece of work it is part of, where the provider
+knows one. For em that is the storyline a slice is declared in. The controller does nothing
+with it but record it; `percheron report` adds its measures up by it, because a group is
+usually what a person hands over, and a node is only what gets dispatched.
+
 Rules: read methods have no side effects. Business state names are the provider's own
 vocabulary; the controller writes them and compares them for equality, nothing more.
 

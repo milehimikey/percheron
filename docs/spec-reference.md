@@ -59,6 +59,9 @@ Relative paths resolve against the directory the spec file is in.
 | `branchPrefix` | no | A branch name fragment such as `percheron/`. Nodes then build on `<prefix><key>` instead of em's `impl/<key>`. Letters, digits, `.`, `_`, `-`, `/` only. |
 | `base` | no | The branch every node is cut from and merged into. Default: em's own, which is always `main`. Name a feature branch here to keep the slices off `main` until the whole feature is merged. A repository whose default branch is not `main` (`master`, say) must name it here: em does not look, and a node cannot be cut from a branch that does not exist. |
 
+Each node's group is the storyline its slice is declared in, read from `em export`. A slice
+declared outside any storyline has none.
+
 ### work.config for the workplan provider
 
 Use this provider when no domain tool describes the work. The graph comes from a plain YAML
@@ -95,6 +98,7 @@ nodes:
 | `facts` | no | A mapping of names to strings, handed to the agent as facts. |
 | `branch`, `base` | no | Override the defaults for this node. |
 | `hold` | no | A reason the node must not start. |
+| `group` | no | The larger piece of work the node is part of. `percheron report` adds its measures up by it. It gates and orders nothing. |
 
 The provider records the business states named under `transitions` in
 `<plan file>.state.json`, beside the plan. Two state names mean something to the controller

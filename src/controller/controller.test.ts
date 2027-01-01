@@ -490,6 +490,7 @@ test("retryUnrelated: a failure naming only tests outside the node's diff is re-
   assert.deepEqual(adapter.evidence.map((e) => e.name), ["validate-g0r0-try1.log"], "the first attempt's output is still filed");
   const check = ledger.events.map((e) => e.event).find((e) => e.kind === "check");
   assert.ok(check && check.kind === "check" && check.pass && /re-running \(1\/1\)/.test(check.detail));
+  assert.ok(typeof check.ms === "number" && check.ms >= 0, "how long the commands ran is on the record");
   assert.deepEqual(ledger.events.map((e) => e.event).filter((e) => e.kind === "flaked"), [
     { kind: "flaked", nodeKey: "n1", stepId: "validate", command: "./gradlew test --quiet", tests: ["com.toolshed.placehold.PlaceHoldEndpointTest.initializationError"], evidence: "/ev/n1/validate-g0r0-try1.log" },
   ], "failed, nothing changed, passed: the flake is written down as a fact");
@@ -934,7 +935,7 @@ test("an exit the controller demotes keeps what the adapter reported", async () 
 });
 
 test("the work graph and the settings are written down when a run starts, and again only when they change", async () => {
-  const graph = { nodes: [{ key: "a", dependsOn: [], title: "A", meta: {} }, { key: "b", dependsOn: ["a"], meta: {} }], derivedFrom: { id: "fake", version: "0" } };
+  const graph = { nodes: [{ key: "a", dependsOn: [], title: "A", group: "Stock the shed", meta: {} }, { key: "b", dependsOn: ["a"], meta: {} }], derivedFrom: { id: "fake", version: "0" } };
   const two: Provider<unknown> = { ...provider, deriveGraph: async () => structuredClone(graph) };
   const ledger = new MemLedger();
   const start = async (s: EngagementSpec) => {
@@ -948,7 +949,7 @@ test("the work graph and the settings are written down when a run starts, and ag
   const derived = of("graph-derived");
   assert.equal(derived.length, 1);
   assert.ok(derived[0]!.kind === "graph-derived");
-  assert.deepEqual(derived[0].nodes, [{ key: "a", dependsOn: [], title: "A" }, { key: "b", dependsOn: ["a"] }]);
+  assert.deepEqual(derived[0].nodes, [{ key: "a", dependsOn: [], title: "A", group: "Stock the shed" }, { key: "b", dependsOn: ["a"] }], "a node's group is recorded, and only where it has one");
   const configured = of("configured");
   assert.equal(configured.length, 1);
   assert.ok(configured[0]!.kind === "configured");

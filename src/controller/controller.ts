@@ -2098,7 +2098,7 @@ export class Controller {
    * idempotent, so a controller that dies mid-check simply re-runs it on
    * resume; nothing about it needs the ledger.
    */
-  private readonly checks = new Map<string, { done: boolean; result?: CheckOutcome }>();
+  private readonly checks = new Map<string, { done: boolean; result?: CheckOutcome; ms?: number }>();
 
   private async advanceCheck(
     node: WorkNode,
@@ -2108,12 +2108,15 @@ export class Controller {
     const key = `${node.key}/${step.id}/r${state.round}`;
     let running = this.checks.get(key);
     if (!running) {
-      const slot: { done: boolean; result?: CheckOutcome } = { done: false };
+      const slot: { done: boolean; result?: CheckOutcome; ms?: number } = { done: false };
       this.checks.set(key, slot);
+      // Timed where the commands end, not on the tick that notices: a poll interval is not part of the check.
+      const started = Date.now();
       void this.runCheck(node, state, step).then(
-        (result) => { slot.result = result; slot.done = true; },
+        (result) => { slot.result = result; slot.ms = Date.now() - started; slot.done = true; },
         (err) => {
           slot.result = { pass: false, details: [`check runner error: ${(err as Error).message}`] };
+          slot.ms = Date.now() - started;
           slot.done = true;
         },
       );
@@ -2133,6 +2136,7 @@ export class Controller {
       stepId: step.id,
       pass,
       detail: details.join(" | "),
+      ...(running.ms !== undefined ? { ms: running.ms } : {}),
     });
     this.log(`${node.key}: check ${step.id} ${pass ? "PASS" : "FAIL"}`);
     // Run again at a gate after the base was brought in: a pass goes to the next check, then back to the gate.
@@ -2872,6 +2876,7 @@ export class Controller {
       ...(n.title ? { title: n.title } : {}),
       ...(n.tracking ? { tracking: n.tracking } : {}),
       ...(n.orderingHint !== undefined ? { orderingHint: n.orderingHint } : {}),
+      ...(n.group ? { group: n.group } : {}),
       // A document's content hash is part of the graph's hash: a changed spec is a changed plan, and is recorded as one.
       ...(n.specs?.length ? { specs: n.specs } : {}),
     }));

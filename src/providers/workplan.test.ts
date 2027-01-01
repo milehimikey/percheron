@@ -54,6 +54,16 @@ test("the graph, levels, branches and holds come from the file", async () => {
   assert.deepEqual((await p.nodeContext(config, g.nodes[0]!)).briefRefs, ["constitution.md", "stacks/network/README.md"]);
 });
 
+test("a node's group is carried onto the graph, and only where the plan names one", async () => {
+  const { plan, problems } = parseWorkplan({
+    workplanVersion: "0.1",
+    nodes: [{ key: "network", group: "Foundations" }, { key: "dns", dependsOn: ["network"] }],
+  });
+  assert.deepEqual(problems, []);
+  assert.deepEqual(plan!.nodes.map((n) => n.group), ["Foundations", undefined]);
+  assert.deepEqual(parseWorkplan({ workplanVersion: "0.1", nodes: [{ key: "network", group: 3 }] }).problems, ["nodes[0].group must be a string"]);
+});
+
 test("a transition is written beside the plan and comes back as the node's state", async () => {
   const { p, config, file } = await provider();
   await p.onTransition(config, "network", { to: "merged", refs: { branch: "shape/network" }, cause: "gate cleared" });

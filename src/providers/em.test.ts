@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { EmProvider, docPaths, resolveBranch, sliceSpecs, startingState } from "./em.js";
+import { EmProvider, docPaths, resolveBranch, sliceSpecs, startingState, storylines } from "./em.js";
 
 test("parseConfig: branchPrefix is optional and must be a branch-name fragment", () => {
   const p = new EmProvider();
@@ -65,6 +65,21 @@ test("docPaths: a slice's document is beside the storyline file that declares it
     ["no-storyline", "slices/no-storyline.md"],
   ]);
   assert.deepEqual([...docPaths({})], []);
+});
+
+test("storylines: each slice's storyline by key; a slice declared outside any has none", () => {
+  const by = storylines({
+    model: {
+      slices: [
+        { key: "tool-catalog", storyline: "Stock the shed" },
+        { key: "my-loans", storyline: "Borrow a tool" },
+        { key: "no-storyline" },
+        { key: "blank", storyline: "" },
+      ],
+    },
+  });
+  assert.deepEqual([...by], [["tool-catalog", "Stock the shed"], ["my-loans", "Borrow a tool"]]);
+  assert.deepEqual([...storylines({})], []);
 });
 
 test("sliceSpecs: reads the document where docPaths says it is, and records that path", async () => {

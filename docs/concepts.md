@@ -188,6 +188,12 @@ The third ruling exists so that a narrow exception does not have to be recorded 
 overrule. That keeps the overrule rate, counted per decision class, an honest measure of
 whether agents are deciding better over time.
 
+**Scorecard.** `percheron report` reads the ledger and says how the work went: how much got
+through first time, what was spent on work that was sent back, what each node waited on,
+and how often a person had to act, both where the pipeline asks for it and where it does
+not. The measures are added up per group, which for em is the storyline. Nothing routes on
+them. They are how one run is compared with the next.
+
 ## The evidence hierarchy
 
 The step kinds are ordered. Deterministic checks outrank typed judges, which outrank agents,

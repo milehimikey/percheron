@@ -44,6 +44,8 @@ interface PlanNode {
   base?: string;
   /** A reason the node must not start yet. Remove the line to release it. */
   hold?: string;
+  /** The larger piece of work the node is part of: what `percheron report` adds up by. */
+  group?: string;
 }
 
 interface Plan {
@@ -82,7 +84,7 @@ export function parseWorkplan(doc: unknown): { plan?: Plan; problems: string[] }
     raw.forEach((n, i) => {
       const at = `nodes[${i}]`;
       if (!isObj(n)) return void problems.push(`${at} must be a mapping`);
-      for (const k of Object.keys(n)) if (!["key", "title", "dependsOn", "briefs", "facts", "branch", "base", "hold"].includes(k)) problems.push(`${at}.${k}: unknown key`);
+      for (const k of Object.keys(n)) if (!["key", "title", "dependsOn", "briefs", "facts", "branch", "base", "hold", "group"].includes(k)) problems.push(`${at}.${k}: unknown key`);
       if (!isStr(n["key"]) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(n["key"])) return void problems.push(`${at}.key must be a slug`);
       const dependsOn = strList(n["dependsOn"]);
       const briefs = strList(n["briefs"]);
@@ -93,7 +95,7 @@ export function parseWorkplan(doc: unknown): { plan?: Plan; problems: string[] }
         if (!isObj(n["facts"])) problems.push(`${at}.facts must be a mapping of names to strings`);
         else for (const [k, v] of Object.entries(n["facts"])) typeof v === "string" ? (facts[k] = v) : problems.push(`${at}.facts.${k} must be a string`);
       }
-      for (const k of ["title", "branch", "base", "hold"] as const) if (n[k] !== undefined && !isStr(n[k])) problems.push(`${at}.${k} must be a string`);
+      for (const k of ["title", "branch", "base", "hold", "group"] as const) if (n[k] !== undefined && !isStr(n[k])) problems.push(`${at}.${k} must be a string`);
       nodes.push({
         key: n["key"],
         dependsOn: dependsOn ?? [],
@@ -103,6 +105,7 @@ export function parseWorkplan(doc: unknown): { plan?: Plan; problems: string[] }
         ...(isStr(n["branch"]) ? { branch: n["branch"] } : {}),
         ...(isStr(n["base"]) ? { base: n["base"] } : {}),
         ...(isStr(n["hold"]) ? { hold: n["hold"] } : {}),
+        ...(isStr(n["group"]) ? { group: n["group"] } : {}),
       });
     });
     const keys = new Set<string>();
@@ -153,7 +156,7 @@ export class WorkplanProvider implements Provider<WorkplanConfig> {
       if (n.hold) meta["held"] = n.hold;
       const s = state.nodes[n.key]?.state;
       if (s) meta["state"] = s;
-      return { key: n.key, dependsOn: n.dependsOn, ...(n.title ? { title: n.title } : {}), orderingHint: level.get(n.key) ?? 0, meta };
+      return { key: n.key, dependsOn: n.dependsOn, ...(n.title ? { title: n.title } : {}), orderingHint: level.get(n.key) ?? 0, ...(n.group ? { group: n.group } : {}), meta };
     });
     return { nodes, derivedFrom: { id: "workplan", version: WORKPLAN_VERSION } };
   }

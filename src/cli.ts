@@ -5,6 +5,7 @@
  *   percheron validate <engagement.yaml> [--json]
  *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
  *   percheron status   <engagement.yaml> [--json]
+ *   percheron report   <engagement.yaml> [--nodes] [--json]
  *   percheron reopen   <engagement.yaml> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]
  *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
@@ -28,6 +29,8 @@
  *   rerun with the same spec and the same ledger continues. `--plan` derives
  *   and prints the graph without dispatching; `--once` runs a single tick.
  * status: the ledger's per-node view plus the settle summary.
+ * report: the scorecard. What the work cost, how often it was sent back, what
+ *   it waited on and how often a person acted, per group and in total.
  * decisions: the review queue. Decisions agents recorded, the ones awaiting a
  *   ruling first, ordered by how hard they are to undo.
  * rule: confirm a decision, overrule it with another of its options, or confirm
@@ -39,6 +42,7 @@
 
 import { readFile } from "node:fs/promises";
 import { flakyTests } from "./controller/flakes.js";
+import { formatMs, scorecard, type Rollup } from "./controller/scorecard.js";
 import { filedCases, type DispatchCase } from "./controller/cases.js";
 import { replayCase, replayLine, type ReplayReport } from "./controller/replay.js";
 import { createHash } from "node:crypto";
@@ -59,6 +63,7 @@ const USAGE = [
   "  percheron validate <engagement.yaml> [--json]",
   "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   "  percheron status   <engagement.yaml> [--json]",
+  "  percheron report   <engagement.yaml> [--nodes] [--json]   (the scorecard, from the ledger: cost, rework, waits and a person's acts, per group and in total; --nodes adds a row per node)",
   "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; controller stopped)",
   "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; controller stopped)",
@@ -342,6 +347,85 @@ async function status(file: string, args: string[]): Promise<number> {
   if (flaky.length) {
     process.stdout.write(`flaky tests (failed, then passed when run again unchanged):\n`);
     for (const f of flaky) process.stdout.write(`  ${f.test}  ${f.times}x, in ${f.nodes.join(", ")}${f.evidence ? `  ${f.evidence}` : ""}\n`);
+  }
+  return 0;
+}
+
+/**
+ * The scorecard for this engagement. Reads the ledger and starts nothing. The
+ * groups come from the graph as the provider derives it now; when the provider
+ * cannot be asked, from the graph the ledger last recorded.
+ */
+async function report(file: string, args: string[]): Promise<number> {
+  const rt = await buildRuntime(file, { log: () => {} });
+  const { nodes: states, events } = await rt.ledger.load();
+  let graphNodes: Array<{ key: string; group?: string }>;
+  try {
+    graphNodes = (await rt.controller.plan()).nodes;
+  } catch (err) {
+    const recorded = events.map((e) => e.event).filter((e) => e.kind === "graph-derived").at(-1);
+    graphNodes = recorded?.nodes ?? [];
+    process.stderr.write(`percheron: report: the provider could not derive the graph (${(err as Error).message.split("\n")[0]}); using the graph the ledger last recorded\n`);
+  }
+  const selfClearingGates = new Set(rt.spec.pipeline.steps.flatMap((s) => (s.kind === "human" && s.acceptance.observer === "decisions-ruled" ? [s.id] : [])));
+  const card = scorecard({ events, states, nodes: graphNodes, selfClearingGates });
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(card, null, 2) + "\n");
+    return 0;
+  }
+  const usd = (v: number | null): string => (v === null ? "n/a" : `$${v.toFixed(2)}`);
+  const pct = (v: number | null): string => (v === null ? "n/a" : `${Math.round(v * 100)}%`);
+  const per = (v: number | null): string => (v === null ? "n/a" : v.toFixed(1));
+  const row = (r: Rollup) => ({
+    group: r.name,
+    nodes: r.nodes,
+    done: r.done,
+    "first pass": pct(r.firstPassRate),
+    "sent back": r.sentBack,
+    reruns: r.reruns,
+    spend: usd(r.usd),
+    "per done": usd(r.usdPerDone),
+    rework: usd(r.reworkUsd),
+    lead: formatMs(r.medianLeadMs),
+    "gate wait": formatMs(r.gateWaitMs),
+    "acts planned": r.plannedTouches,
+    unplanned: r.unplannedTouches,
+    "done per gate": per(r.nodesPerAssessment),
+    escalations: r.escalations,
+  });
+  const t = card.total;
+  const out = (text: string) => process.stdout.write(text);
+  out(`${rt.spec.name}: ${t.done} of ${t.nodes} node(s) done · ${t.escalated} escalated · spend ${usd(t.usd)}\n\n`);
+  out(`quality    first pass ${pct(t.firstPassRate)} of done · sent back ${t.sentBack} time(s) within a pass · ${t.reruns} rerun(s) from the start · ${t.runsNotDone} of ${t.runs} agent run(s) did not end done\n`);
+  out(`flow       lead time ${formatMs(t.medianLeadMs)} (median, first dispatch to done) · added up over every node: agents ${formatMs(t.agentMs)}, checks ${formatMs(t.checkMs)}, waiting at gates ${formatMs(t.gateWaitMs)}\n`);
+  out(`cost       ${usd(t.usdPerDone)} per node done · rework ${usd(t.reworkUsd)} (${pct(t.usd ? t.reworkUsd / t.usd : null)} of spend)\n`);
+  out(`autonomy   a person acted ${t.plannedTouches} time(s) as the pipeline asks and ${t.unplannedTouches} time(s) besides · ${per(t.nodesPerAssessment)} node(s) done per gate cleared\n`);
+  out(`decisions  ${card.decisions.ruled} ruled, ${card.decisions.overruled} overruled (${pct(card.decisions.overruleRate)}) · ${card.decisions.unruled} without a ruling\n`);
+  out(`machinery  ${t.escalations} escalation(s) · ${t.flakes} flaky check run(s)\n`);
+  if (card.groups.length) out(`\nby group\n${formatRows(card.groups.map(row), 40)}`);
+  if (card.roles.length) {
+    out(`\nby role\n${formatRows(card.roles.map((r) => ({ role: r.role, model: r.model ?? "", runs: r.runs, "not done": r.notDone, spend: usd(r.usd), "mean time": formatMs(r.meanMs) })), 40)}`);
+  }
+  if (args.includes("--nodes")) {
+    out(
+      `\nby node\n${formatRows(
+        card.nodes.map((n) => ({
+          node: n.node,
+          group: n.group ?? "",
+          state: n.state,
+          "first pass": n.firstPass === null ? "" : n.firstPass ? "yes" : "no",
+          "sent back": n.sentBack,
+          reruns: n.reruns,
+          "not done at": Object.entries(n.notDoneBy).map(([step, times]) => `${step}:${times}`).join(" "),
+          spend: usd(n.usd),
+          rework: usd(n.reworkUsd),
+          lead: n.leadMs === null ? "" : formatMs(n.leadMs),
+          "gate wait": formatMs(n.gateWaitMs),
+          acts: `${n.touches.gates + n.touches.rulings}+${n.touches.reopens + n.touches.rejects + n.touches.overrules}`,
+        })),
+        40,
+      )}`,
+    );
   }
   return 0;
 }
@@ -694,6 +778,8 @@ async function main(argv: string[]): Promise<number> {
       return run(file, rest);
     case "status":
       return status(file, rest);
+    case "report":
+      return report(file, rest);
     case "reopen":
       return reopen(file, rest);
     case "retry":

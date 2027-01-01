@@ -44,6 +44,7 @@ npm i -g percheron            # tested on Node 26; the em provider needs `em` on
 percheron validate engagement.yaml
 percheron run      engagement.yaml            # drives until settled; resumable
 percheron status   engagement.yaml
+percheron report   engagement.yaml            # the scorecard: rework, cost, waits, a person's acts, per storyline
 percheron reopen   engagement.yaml <node>... --reason "..." [--feedback "..."]   # un-escalate, one note for every node named
 percheron retry    engagement.yaml <node> --reason "..." [--at <step>]           # un-escalate onto the step it stopped at, or a named one
 percheron reject   engagement.yaml <node> --reason "..." [--feedback "..."]   # say no at a gate

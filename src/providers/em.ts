@@ -191,6 +191,19 @@ export function docPaths(exported: Record<string, unknown>): Map<string, string>
 }
 
 /**
+ * The storyline each slice is declared in, by slice key, read from
+ * `em export`. A slice the model declares outside any storyline is left out.
+ */
+export function storylines(exported: Record<string, unknown>): Map<string, string> {
+  const model = (exported["model"] ?? {}) as Record<string, unknown>;
+  const out = new Map<string, string>();
+  for (const s of (model["slices"] as Array<Record<string, unknown>> | undefined) ?? []) {
+    if (typeof s["key"] === "string" && typeof s["storyline"] === "string" && s["storyline"]) out.set(s["key"], s["storyline"]);
+  }
+  return out;
+}
+
+/**
  * The business state a node starts from. em infers `merged` for any slice
  * whose document records a shipped version, also when a later version of that
  * document has been ratified and is waiting to be built. Adopting that would
@@ -328,7 +341,9 @@ export class EmProvider implements Provider<EmConfig> {
   async deriveGraph(config: EmConfig): Promise<WorkGraph> {
     const plan = await this.plan(config);
     const slices = (plan["slices"] as unknown as PlanSlice[]) ?? [];
-    const docs = await this.docs(config);
+    const exported = await this.exported(config);
+    const docs = docPaths(exported);
+    const storyline = storylines(exported);
     const specs = new Map<string, SpecDoc[]>();
     for (const s of slices) specs.set(s.key, await sliceSpecs(config.model, s.key, docs.get(s.key)));
     const nodes: WorkNode[] = slices.map((s) => ({
@@ -337,6 +352,7 @@ export class EmProvider implements Provider<EmConfig> {
       ...(s.prTitle ? { title: s.prTitle } : {}),
       ...(s.tracking ? { tracking: s.tracking } : {}),
       orderingHint: s.level,
+      ...(storyline.get(s.key) ? { group: storyline.get(s.key)! } : {}),
       meta: Object.fromEntries(
         Object.entries({
           pattern: s.pattern,
@@ -430,12 +446,16 @@ export class EmProvider implements Provider<EmConfig> {
     await emRun(config, args); // idempotent: em no-ops an unchanged state
   }
 
-  /** Document paths from `em export`; empty (the `slices/<key>.md` default applies) when the export cannot be read. */
-  private async docs(config: EmConfig): Promise<Map<string, string>> {
+  /**
+   * `em export`, for what only it says: where each slice's document is and
+   * which storyline declares it. Empty when the export cannot be read: the
+   * `slices/<key>.md` default then applies and no node has a group.
+   */
+  private async exported(config: EmConfig): Promise<Record<string, unknown>> {
     try {
-      return docPaths(await emJson(config, ["export", config.model]));
+      return await emJson(config, ["export", config.model]);
     } catch {
-      return new Map();
+      return {};
     }
   }
 
