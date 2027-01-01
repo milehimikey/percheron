@@ -189,8 +189,10 @@ export type LedgerEvent =
    * and those choices still need a ruling. Only a decision the step names in
    * `withdrawn` is superseded, and never one a human has ruled on. `dropped`
    * names what was refused at the boundary and why (no basis, unknown class).
+   * `unpinned` names citations of a file and line that were not there to pin:
+   * the decision is kept, and what it says it stands on could not be found.
    */
-  | { kind: "decided"; nodeKey: string; stepId: string; decisions: DecisionRecord[]; dropped?: string[]; withdrawn?: string[] }
+  | { kind: "decided"; nodeKey: string; stepId: string; decisions: DecisionRecord[]; dropped?: string[]; withdrawn?: string[]; unpinned?: string[] }
   /**
    * What one reviewing step's findings file held, read by the controller when
    * the step exited. Each finding's structure is here and its sentence is not:

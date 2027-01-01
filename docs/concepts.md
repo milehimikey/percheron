@@ -147,6 +147,14 @@ how hard the choice is to undo. A decision with no basis is refused, the same wa
 uncited finding is. Later dispatches that could be affected are handed the decisions in
 force, and the ledger records exactly which versions each task was given.
 
+A decision is a claim that can fail, and the record says how. Each line of a file it cites
+is pinned when the decision is recorded: the controller keeps a hash of the line as it
+read then, and `percheron decisions --stale` lists every decision, ruled or not, whose
+cited line has since changed or gone. A decision may also say in a sentence what would
+show it to be wrong (`wrongIf`); that sentence is shown to the person who rules and handed
+on with the decision, so a later step that meets the condition can say so. Neither reruns
+anything. They tell a person which settled choices to look at again.
+
 A person rules on the record afterwards, in one of three ways:
 
 | Ruling | Meaning | Effect |

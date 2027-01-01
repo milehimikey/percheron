@@ -26,6 +26,20 @@ Exit `blocked`, with the question in your continuation note, when either is true
   applied to a live system).
 - You are guessing. You cannot cite anything that favours one option over another.
 
+## Say what would prove you wrong
+
+A decision is a claim that can fail, not a fact. For any decision that is `costly` to undo,
+add `wrongIf`: one sentence naming something a person or a later step could observe that
+would mean the other option was right. "Staff have to read a loan id aloud" is one. "If
+requirements change" is not: it can never be seen to have happened.
+
+Cite your basis as `path:line` wherever it is a line of a file. The harness notes how that
+line reads now, and a person is told if it later reads differently. A citation of a line
+that is not there is reported as such, so check the line number.
+
+A decision handed to you may carry a `wrongIf`. If your work meets that condition, follow
+the decision all the same and say what you met in your report. Do not re-decide it.
+
 ## Decisions already in force
 
 If your reading list includes a `decisions-in-force` file, or your facts include
@@ -83,6 +97,7 @@ decisions. An unreadable file fails the step.
     "basis": ["docs/model.md:12", "constitution.md:40"],
     "confidence": "medium",
     "reversibility": "costly",
+    "wrongIf": "Staff have to read a loan id aloud or type it by hand.",
     "scope": "node",
     "dependents": ["my-loans"]
   }
@@ -99,6 +114,7 @@ decisions. An unreadable file fails the step.
 | `basis` | At least one citation: `path:line`, a rule id, or a URL. A decision with no basis is refused. |
 | `confidence` | `low`, `medium` or `high`. How strongly the basis favours your choice, not how sure you feel. |
 | `reversibility` | `cheap`, `costly` or `irreversible`: what it takes to change this later. |
+| `wrongIf` | Optional. One sentence: what would show this choice to be wrong. Give one for every `costly` decision. See "Say what would prove you wrong". |
 | `scope` | `node` (default) or `engagement`, for a choice every node should follow. |
 | `dependents` | Optional. Keys of other nodes you believe will rest on this. |
 | `applies` | Optional. The id of a standing rule this decision only applies. See Precedents. |

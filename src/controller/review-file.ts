@@ -37,6 +37,7 @@ export function reviewTemplate(name: string, waiting: Queued[]): string {
       `    # Q: ${r.question}`,
       ...r.options.map((o) => `    # ${o.id === r.choice ? "*" : " "} ${o.id}: ${o.text}`),
       `    # basis: ${r.basis.map((b) => b.cite).join("; ")}`,
+      ...(r.wrongIf ? [`    # wrong if: ${r.wrongIf}`] : []),
       "    ruling:",
       "",
     );

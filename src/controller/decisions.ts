@@ -250,7 +250,8 @@ export function renderInForce(states: DecisionState[], self?: { nodeKey: string;
         "if you believe it is wrong, say so in your report and carry on with it. " +
         "An entry marked `yours` is one this step recorded on an earlier attempt: if you face that question again and no person has ruled on it, " +
         "record it under the same `key`; do not invent a new key for it. " +
-        "`madeAt` is the node whose work the decision was made in: words like \"here\" or \"this doc\" in it mean that node's work, not yours.",
+        "`madeAt` is the node whose work the decision was made in: words like \"here\" or \"this doc\" in it mean that node's work, not yours. " +
+        "`wrongIf` is what its maker said would show the choice to be wrong: if your work meets that, follow the decision all the same and say what you met in your report.",
       decisions: states.map((st) => {
         const last = st.rulings.at(-1);
         return {
@@ -262,6 +263,7 @@ export function renderInForce(states: DecisionState[], self?: { nodeKey: string;
           question: st.record.question,
           choice: st.record.choice,
           choiceText: st.record.options.find((o) => o.id === st.record.choice)?.text ?? "",
+          ...(st.record.wrongIf ? { wrongIf: st.record.wrongIf } : {}),
           status: st.status,
           ...(last ? { ruling: { outcome: last.outcome, ...(last.reason ? { reason: last.reason } : {}) } } : {}),
         };
@@ -551,6 +553,7 @@ export function normalizeDecisions(raw: unknown[], ctx: NormalizeContext): { rec
       basis,
       confidence: r["confidence"] as DecisionRecord["confidence"],
       reversibility: r["reversibility"] as DecisionRecord["reversibility"],
+      ...(isStr(r["wrongIf"]) ? { wrongIf: r["wrongIf"].trim().slice(0, 400) } : {}),
       claimedDependents: (Array.isArray(r["dependents"]) ? (r["dependents"] as unknown[]) : [])
         .filter(isStr)
         .map((d) => ({ kind: "node" as const, id: `${ctx.engagement}/${d}` })),

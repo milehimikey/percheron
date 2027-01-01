@@ -604,6 +604,46 @@ checkout-2026-11/place-hold/hold-expiry-unit  v1  [in-force]
   basis: slices/place-hold.md:31
 ```
 
+Where the agent gave one, a `wrong if:` line follows the basis: what would show the choice
+to be wrong. It is the agent's own sentence, kept so that the decision can be checked
+against what happens later.
+
+`--stale` lists the decisions whose basis no longer reads as it did, whether or not anyone
+has ruled on them. When a decision is recorded, the controller pins each `path:line` it
+cites with a hash of that line. The command compares the pins with the files as they are
+now and says which way each one went:
+
+```
+checkout-2026-11/place-hold/hold-expiry-unit  v1  [confirmed]
+  ...
+  basis: slices/place-hold.md:31
+  wrong if: A hold has to lapse at a fixed time of day.
+  basis slices/place-hold.md:31: the line no longer reads as it did when this was decided
+```
+
+| The line | Means | Listed by `--stale` |
+|---|---|---|
+| is where it was and reads the same | the basis holds | no |
+| reads the same on another line | text was added or removed above it | no, but the decision says so |
+| is not in the file any more | it was reworded or deleted | yes |
+| has no file | the file was moved or deleted | yes |
+
+This is a flag and not a verdict. A line can be reworded and still say the same thing, and
+nothing reruns because of it: a person reads the line and, if the choice no longer stands,
+overrules the decision in the usual way. A confirmed decision is listed too, because a
+ruling was given on the line as it read then.
+
+The files are read with `git show`, from the node's branch while that is ahead of the
+checkout the command runs in, and from the checkout once the branch has been merged or is
+gone. So the command needs the repository, and a branch that exists only on another
+machine is compared against the checkout. Only `path:line` citations are pinned: a rule
+id, a section name or a URL is not, and a decision that cites only those never goes stale.
+A decision recorded before pins existed has none. Leading and trailing spaces are ignored,
+so re-indenting a line is not a change. The ledger holds the hash and never the line.
+
+When an agent cites a line that is not there, the decision is kept and the `decided` event
+names the citation under `unpinned`.
+
 `--all` adds decisions that are already ruled or superseded, and decisions made by a node
 that is no longer in the plan. Those last ones stay on the ledger but nothing can rerun or
 withdraw them, so they are left out of the queue and the review file. `--json` prints the same data

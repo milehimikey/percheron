@@ -45,6 +45,13 @@ export interface Citation {
   cite: string;
   ref?: Ref;
   note?: string;
+  /**
+   * For a `path:line` citation: the line, and a hash of what it read when the
+   * decision was recorded. Written by the controller, never by the agent. It
+   * is how a basis that has since changed is seen (`src/controller/basis.ts`).
+   * The line's text is not kept.
+   */
+  pin?: { line: number; sha256: string };
 }
 
 export interface DecisionOption {
@@ -72,6 +79,13 @@ export interface DecisionRecord {
   basis: Citation[];
   confidence: Confidence;
   reversibility: Reversibility;
+  /**
+   * What would show the choice to be wrong, in one sentence: the decision as
+   * a claim that can fail, not a settled fact. Shown to the person who rules
+   * and handed to later work with the decision, so whoever meets the
+   * condition can say so.
+   */
+  wrongIf?: string;
   /** What the agent believes rests on this. Always a claim; the observed set comes from dispatch manifests. */
   claimedDependents: Ref[];
   madeBy: { role: string; model?: string; run: Ref };
