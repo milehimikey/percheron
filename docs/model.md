@@ -131,11 +131,13 @@ Written when the model was first run, January 2027.
    controller was running. The file ledger is read, changed and written back whole by
    each process, with nothing to keep two processes apart, so the controller's next write
    put the node back at the gate. "Run these with the controller stopped" was in the
-   documents and nothing enforced it. The commands that change a node from outside a run
-   now refuse while a controller is at work (`controllerAtWork` in `src/pidfile.ts`).
-   That closes the case that happened. It is a check and then a write, not a lock: a
-   `run` started in the moment between the two is not kept out. A lock on the ledger
-   file, or a remote ledger, is what closes that.
+   documents and nothing enforced it. A ledger in a file now has a lock
+   (`src/controller/ledger-lock.ts`): whoever writes takes it in one step and keeps it
+   until the process ends, so a command cannot write during a run and a run cannot start
+   during a command. With a remote ledger the commands look at who is at work
+   (`controllerAtWork` in `src/pidfile.ts`) and refuse; that is a look and then a write,
+   and the ledger's conditional writes are what keep writers apart there. The lock is
+   tested with real processes and is not part of either model.
 
 Three other recorded ledgers, of 13, 36 and 391 events, conform in full.
 

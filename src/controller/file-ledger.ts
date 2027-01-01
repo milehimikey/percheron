@@ -12,16 +12,22 @@
  * interleave, and the file is replaced by rename so a crash leaves the old
  * file or the new one, never half of each.
  *
- * What this does not do: lock the file between processes. Two processes that
- * both pass conditions are protected from acting on a stale read only as far
- * as their read-check-write runs do not overlap. The file ledger is the local
- * implementation; a store with an atomic conditional append is what a shared
+ * Between processes: one writes at a time. The first write takes the lock
+ * beside the file (`ledger-lock.ts`) and the process keeps it until it ends,
+ * or `release` is called; a write while another process holds it throws
+ * `LedgerHeldError` and changes nothing. `hold` takes the lock ahead of the
+ * first write, which is how a command refuses before it has read anything it
+ * will act on. Reading takes no lock.
+ *
+ * The file ledger is the local implementation: one machine, one writing
+ * process. A store with an atomic conditional append is what a shared
  * deployment uses.
  */
 
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
+import { acquireLock, LedgerHeldError, releaseLock, type LockResult } from "./ledger-lock.js";
 import type {
   AppendCondition,
   Ledger,
@@ -45,8 +51,36 @@ const EMPTY: LedgerDoc = { ledgerVersion: 1, nodes: {}, events: [] };
 
 export class FileLedger implements Ledger {
   private queue: Promise<unknown> = Promise.resolve();
+  /** This ledger object took the lock and has not given it back. */
+  private mine = false;
 
   constructor(private readonly path: string) {}
+
+  /** The lock file beside the ledger. */
+  get lockPath(): string {
+    return `${this.path}.lock`;
+  }
+
+  /**
+   * Take the writer's lock for this process, saying what it is for (`run`,
+   * `accept`). A refusal is a result, not an exception: it names the holder.
+   */
+  hold(what: string): Promise<LockResult> {
+    if (this.mine) return Promise.resolve({ ok: true });
+    return acquireLock(this.lockPath, what).then((res) => {
+      if (res.ok) this.mine = true;
+      return res;
+    });
+  }
+
+  /** Give the lock back before the process ends. Writes queued before this are finished first. */
+  release(): Promise<void> {
+    return this.serial(async () => {
+      if (!this.mine) return;
+      this.mine = false;
+      await releaseLock(this.lockPath);
+    });
+  }
 
   async load(): Promise<{
     nodes: NodePipelineState[];
@@ -79,6 +113,10 @@ export class FileLedger implements Ledger {
     mutate: (doc: LedgerDoc) => void,
   ): Promise<WriteResult> {
     return this.serial(async () => {
+      if (!this.mine) {
+        const res = await this.hold("a ledger write");
+        if (!res.ok) throw new LedgerHeldError(res.holder, res.path, res.stuck);
+      }
       const doc = await this.read();
       const seq = seqOf(doc);
       if (condition) {

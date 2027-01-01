@@ -472,10 +472,27 @@ engagement: it names the controller and changes nothing. `percheron stop <spec>`
 give the command, then `percheron run <spec>` again. The agents keep working while the
 controller is stopped. `run --once` is refused the same way when the ledger is a file.
 
-The reason is the ledger in a file. Each process reads it, changes it and writes it back
-whole, so a command given during a run can be written over by the controller's next
+The reason is the ledger in a file. The controller reads a node, works on it and writes
+it back, so a command given during a run can be written over by the controller's next
 write. That happened once before the commands refused: a sign-off was recorded and the
 node stayed parked.
+
+**The ledger's lock.** What refuses is a lock file beside the ledger,
+`ledger-<engagement>.json.lock`. Whoever writes takes it first: `run` for as long as it
+runs, a command for the moment it takes. Taking it is a single step, so two processes
+that try at once cannot both get it, and a `run` cannot start while a command is halfway
+through. The file says who holds it: the pid, the host and the command. Reading takes no
+lock, so `status`, `report` and the rest work during a run.
+
+- A holder that was killed leaves its lock behind. The next command sees that the process
+  is gone and takes the lock over; nothing needs doing.
+- A lock from another host cannot be checked from here and is taken as held. If that host
+  or container is gone, delete the file the message names.
+- `the ledger's lock was left half cleared`: a process died in the few file operations it
+  takes to clear a stale lock. Delete the `.lock.break` file the message names.
+- The lock is for one machine. It has been tested on a local disk only, not on a network
+  share, and two containers with the same hostname that share the directory read as one
+  host. Controllers on more than one machine use the remote ledger.
 
 `percheron reopen <spec> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]`
 takes a node back to the entry step in a new generation. Rounds and hops start at zero.
@@ -897,8 +914,9 @@ Under `deploy/percheron.sh` you do not meet this: its own `stop <spec>` runs fro
 the containers. Each `run` container is labelled with the spec it runs, and `stop` sends
 `docker stop` to every one with that label, on that machine.
 
-With the ledger in a file there is one writer, and the single pid file
-`controller-<engagement>.pid` still refuses a second `run`.
+With the ledger in a file there is one writer, and [the ledger's lock](#reopen-retry-reject-and-accept)
+refuses a second `run`. The pid file `controller-<engagement>.pid` is how `stop` and
+`status` find the controller.
 
 ## Gates cleared by the forge
 
@@ -994,4 +1012,6 @@ main checkout to diff against it. That is the harness doing its job.
 | `retry: ... has no step to go back to` | The node escalated before it started (a provider `gap`), or the spec no longer has that step | `percheron reopen` |
 | Validate fails on a test in another slice's package | A shared test container or port, not this node's code | Set `retryUnrelated: 1` on the check; the implementer otherwise gets the failure as feedback and can declare done without changes |
 | Feedback says `KtLint found code style violations` with a path | ktlint writes findings to a report file | Nothing to do: the `KTLINT file:line:col` lines above it are read from that file |
-| `a controller for <name> is already running (pid N)` | A second `run` on the same engagement with its ledger in a file, or a controller you thought was gone | `percheron stop`, or `percheron status` to see the pid |
+| `the ledger is held: a controller is running (pid N)`, or `a controller for <name> is already running (pid N)` | A second `run`, or a command that changes a node, on an engagement whose controller is at work; or a controller you thought was gone | `percheron stop`, or `percheron status` to see the pid |
+| `the ledger is held: \`<command>\` is at work on it (pid N)` | Another command is writing the ledger at this moment | Run it again when that one has finished |
+| `the ledger is held: ... on host <other>; if that host is gone, delete <file>` | The lock was taken on another host or in a container, and cannot be checked from here | If that controller is gone, delete the file named |
