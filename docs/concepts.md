@@ -127,6 +127,14 @@ business state in its ledger, in its own vocabulary, written only through the tr
 the spec declares: for em, `building`, `awaiting-merge`, `merged`, `held`, `planned`. A
 fresh controller resumes from the two ledgers and the evidence directory alone.
 
+**One writer.** A ledger kept in a file has one writing process at a time. The controller
+holds a lock beside the file for as long as it runs, and a command that changes a node,
+such as `accept` or `rule`, takes the same lock for the moment it needs. So those commands
+are given with the controller stopped, and are refused otherwise; reading is always
+allowed. A remote ledger is different: several controllers share it, each claims a node
+before it acts, and every claim is a write that is refused if the node changed since it
+was read. [The formal model](model.md) states both rules and what they were checked for.
+
 **Evidence.** Every agent step leaves files behind: the deliverable, an evidence map of what
 was checked, a continuation note for whoever resumes, or the findings of a review. Failing
 checks leave their full output. All of it lands under the adapter's state directory, per

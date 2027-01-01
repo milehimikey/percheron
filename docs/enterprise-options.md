@@ -19,6 +19,9 @@ against the AWS documentation or tried.
 | Deliveries from the forge | A repository webhook with a shared secret | A GitHub App installed by the organisation, which also issues short-lived repository tokens for sandboxes |
 | Secrets | Environment variables | A secrets manager, read at start |
 | Transport | Plain HTTP on localhost | TLS in front of the service, with only `/v1/webhooks/` reachable from outside |
+| Ledger with more than one writer | A file on one machine, kept to one writing process by a lock beside it | The remote ledger. The file's lock is for one machine and is not a substitute. |
+| Clocks | One machine, one clock | Time kept in step on every host that runs a controller, and watched |
+| The formal model's checker | `model/check.sh` downloads TLC from GitHub | `TLA_JAR` points at a copy from an internal mirror |
 | Event store | UmaDB: one node, one file, plain gRPC on a private Docker network, a shared key | TLS to the store (`https://` and `PERCHERON_STORE_CA`), the key from a secrets manager, scheduled backups of the file, and a view on running a 0.x single-node store as a system of record. The service reaches the store through one four-function interface (`EventLog`), so another DCB store is one new class. |
 
 ## Model credential: Amazon Bedrock
@@ -87,6 +90,38 @@ Not chosen as a starting point:
   service.
 - **Docker on one virtual machine.** This is what the personal setup uses. Containers share
   a kernel and the machine is a single point of failure.
+
+## Controllers on more than one machine
+
+Three things in percheron hold on one machine and need a decision before a second machine
+runs a controller. The first two are built; the last is a setting.
+
+**The ledger.** A ledger in a file has one writing process, kept so by a lock file beside
+it (see "The ledger's lock" in [Operations](operations.md)). That lock is for one machine.
+It has been tested on a local disk only, not on a network share. A lock from another host
+cannot be checked and is taken as held until a person deletes it. Two containers with the
+same hostname that share the directory read as one host. An organisation that runs more
+than one controller uses the remote ledger, whose conditional writes keep writers apart,
+and does not put the file ledger on shared storage.
+
+**Clocks.** Controllers that share an engagement stay off each other's nodes by claims
+that lapse after 60 seconds. [The formal model](model.md) shows two controllers never act
+on one node at once while the time one stalls, plus the difference between their clocks,
+is at most half a claim's life: 30 seconds. Past that it fails. On one machine the clock
+difference is nothing. Across machines it is part of the budget, so:
+
+- every host that runs a controller keeps time from the same source (on AWS, the Amazon
+  Time Sync Service; how a Fargate task's clock is kept has not been checked here);
+- clock offset is monitored, with an alarm well under the 30 seconds;
+- a controller host is sized so that one node's work in a tick does not stall for long,
+  since stall comes out of the same 30 seconds.
+
+**The model checker.** `model/check.sh` downloads TLC 1.7.4 from GitHub and checks its
+SHA-256. A build environment with no route to GitHub, or a rule against fetching tools at
+run time, sets `TLA_JAR` to a `tla2tools.jar` from an internal mirror; the script then
+downloads nothing. It does not check the hash of a jar given that way, so the mirror is
+where the pinned hash is enforced. The checker also needs a Java runtime, which the
+release workflow does not install today.
 
 ## When to switch
 
