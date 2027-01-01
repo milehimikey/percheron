@@ -194,6 +194,12 @@ and how often a person had to act, both where the pipeline asks for it and where
 not. The measures are added up per group, which for em is the storyline. Nothing routes on
 them. They are how one run is compared with the next.
 
+**Findings.** What a reviewing step finds is a line in a file, and also a record on the
+ledger: its severity, its class from the engagement's closed list, where it points and what
+it is held against. `percheron findings` counts them by class and lists the rules cited on
+more than one node. A kind of finding that keeps coming back is a check or a contract line
+nobody has written yet; this is where that shows.
+
 ## The evidence hierarchy
 
 The step kinds are ordered. Deterministic checks outrank typed judges, which outrank agents,

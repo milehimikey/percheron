@@ -60,6 +60,7 @@ import {
   type DecisionIndex,
   type DecisionState,
 } from "./decisions.js";
+import { parseFindings } from "./findings.js";
 import type {
   AcceptanceObserver,
   Ledger,
@@ -1572,6 +1573,12 @@ export class Controller {
     if (classes) context.facts["decisionClasses"] = classes.join(",");
   }
 
+  /** A step that reports findings is told which classes the engagement files them under. */
+  private findingBrief(step: AgentStepSpec, context: NodeContext): void {
+    const classes = this.spec.findings?.classes;
+    if (classes && step.produces.includes("findings")) context.facts["findingClasses"] = classes.join(",");
+  }
+
   /**
    * Read the `decision` artifact a step wrote. Returns the records to store
    * and what was refused, or a failure when the artifact is not a list at all:
@@ -1860,6 +1867,7 @@ export class Controller {
           `Merge ${base} into your branch first, then redo the work on top of it.`;
       }
       this.decisionBrief(step, context);
+      this.findingBrief(step, context);
       const inputs = await this.decisionInputs(node, state, step.id, adapter, context);
       const request: TaskRequest = {
         idempotencyKey: this.taskKey(node, state, step.id),
@@ -2003,6 +2011,7 @@ export class Controller {
       await this.priorFindings(state, m, context);
       if (m.readOnly) await this.reviewBase(adapter, ws, state, context);
       this.decisionBrief(m, context);
+      this.findingBrief(m, context);
       const inputs = await this.decisionInputs(node, state, m.id, adapter, context);
       const request: TaskRequest = {
         idempotencyKey: this.taskKey(node, state, m.id),
@@ -2525,6 +2534,19 @@ export class Controller {
     if (!findings) return undefined;
     const { readFile } = await import("node:fs/promises");
     const body = (await readFile(findings.ref, "utf8").catch(() => "")).trim();
+    // What the file held goes on the record as structure, whatever the step's exit: counting needs the clean passes too.
+    const parsed = parseFindings(body, this.spec.findings?.classes);
+    await this.deps.ledger.append({
+      kind: "found",
+      nodeKey: state.nodeKey,
+      stepId: step.id,
+      findings: parsed.findings,
+      ...(parsed.resolved ? { resolved: parsed.resolved } : {}),
+      ...(parsed.noteConflicts ? { noteConflicts: parsed.noteConflicts } : {}),
+      ...(parsed.dropped.length ? { dropped: parsed.dropped } : {}),
+      source: { ref: findings.ref, ...(findings.sha256 ? { sha256: findings.sha256 } : {}) },
+    });
+    if (parsed.dropped.length) this.log(`${state.nodeKey}: ${step.id} findings: ${parsed.dropped.length} dropped (${parsed.dropped[0]}${parsed.dropped.length > 1 ? "; ..." : ""})`);
     if (!body || /^NO FINDINGS\b/i.test(body)) {
       delete state.refs[`findings:${step.id}`];
       return undefined;

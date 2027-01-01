@@ -12,8 +12,8 @@
  * over; the gate is where a person assesses. `nodesPerAssessment` is the first
  * over the second: how much finished work each act of assessment let through.
  *
- * What is not here, because the ledger does not hold it yet: review findings
- * by kind, and defects found after a node merged.
+ * What is not here: review findings by kind, which `findings.ts` adds up,
+ * and defects found after a node merged, which the ledger does not hold.
  */
 
 import type { LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";

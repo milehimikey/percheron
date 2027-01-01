@@ -37,6 +37,15 @@ policy:                             # S3: only implemented values validate
     perNode: { usd: 15, dispatchFloorUsd: 0.5 }       # checked AT DISPATCH
     perTask: { usd: 6, maxTurns: 80, wallClock: 20m } # enforced by the adapter
 
+findings:                           # the kinds of finding reviewers file; `percheron findings` counts by them
+  classes:
+    - spec-fidelity                 # a field, invariant or scenario built wrongly, or something invented
+    - missing-part                  # something the slice doc says the slice provides, not built
+    - isolation                     # the diff reaches outside the slice
+    - project-rule                  # layout, naming, idiom, a baseline the constitution names
+    - test-honesty                  # a test that does not exercise what it cites, or asserts nothing
+    - replay-safety                 # redelivery, ordering, a guard a sibling has and this lacks
+
 scheduling:                         # G2: no level barriers
   dispatchWhen: upstreamsMerged && ready
   maxConcurrent: 4

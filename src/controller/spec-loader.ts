@@ -179,7 +179,7 @@ function lookup(config: unknown, dotted: string): unknown {
  */
 export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): SpecValidation {
   const ctx = new Ctx(opts.baseDir);
-  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "symbols", "upstream", "ledger", "notify", "roles", "adapters", "observers", "pipeline"];
+  const TOP = ["specVersion", "engagement", "work", "tools", "policy", "scheduling", "decisions", "findings", "symbols", "upstream", "ledger", "notify", "roles", "adapters", "observers", "pipeline"];
   if (!ctx.only("", doc, TOP, ["specVersion", "engagement", "work", "roles", "pipeline"])) {
     return { ok: false, issues: ctx.issues };
   }
@@ -318,6 +318,15 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     } else {
       symbols = { languages: langs as string[], ...(max !== undefined ? { max: max as number } : {}) };
     }
+  }
+
+  // --- findings ---
+  let findings: EngagementSpec["findings"];
+  const fnd = doc["findings"];
+  if (fnd !== undefined && ctx.only("findings", fnd, ["classes"])) {
+    const cls = fnd["classes"];
+    if (Array.isArray(cls) && cls.length > 0 && cls.every((c) => isStr(c) && /^[a-z0-9][a-z0-9._-]*$/.test(c))) findings = { classes: cls as string[] };
+    else ctx.error("findings.classes", "must be a non-empty list of slugs", "List the kinds of finding reviewers may file, e.g. `classes: [spec-fidelity, missing-part, test-honesty]`.");
   }
 
   // --- decisions ---
@@ -655,6 +664,7 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
     ...(scheduling && Object.keys(scheduling).length ? { scheduling } : {}),
     ...(budgets ? { budgets } : {}),
     ...(decisions && Object.keys(decisions).length ? { decisions } : {}),
+    ...(findings ? { findings } : {}),
     ...(symbols ? { symbols } : {}),
     ...(upstream?.length ? { upstream } : {}),
     ...(ledger ? { ledger } : {}),

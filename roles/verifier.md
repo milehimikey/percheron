@@ -41,6 +41,10 @@ says what was ruled passes, however you would have decided.
 ## Artifact
 Write `findings.md`:
 - one line per problem: `- [blocker] <what the doc says> but <what stands> (cite: <doc path>:<line>; <decision id>)`
+- if your facts include `findingClasses`, name one of those classes in a second pair of
+  brackets: `- [blocker] [class] <what the doc says> but ...`. The harness reads this
+  file: a problem with no class, a class not on the list, or no `(cite: ...)` is dropped
+  and is not counted.
 - or `NO FINDINGS`, followed by one line per decision: its id and the doc line that carries it.
 
 Write `report.md`: two or three sentences on what you checked and what you found.

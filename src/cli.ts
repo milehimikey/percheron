@@ -6,6 +6,7 @@
  *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
  *   percheron status   <engagement.yaml> [--json]
  *   percheron report   <engagement.yaml> [--nodes] [--json]
+ *   percheron findings <engagement.yaml> [--json]
  *   percheron reopen   <engagement.yaml> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]
  *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
@@ -31,6 +32,8 @@
  * status: the ledger's per-node view plus the settle summary.
  * report: the scorecard. What the work cost, how often it was sent back, what
  *   it waited on and how often a person acted, per group and in total.
+ * findings: what reviewing steps found, by class, and the spec lines and rules
+ *   cited on more than one node: what a check or a contract line would answer once.
  * decisions: the review queue. Decisions agents recorded, the ones awaiting a
  *   ruling first, ordered by how hard they are to undo.
  * rule: confirm a decision, overrule it with another of its options, or confirm
@@ -43,6 +46,7 @@
 import { readFile } from "node:fs/promises";
 import { flakyTests } from "./controller/flakes.js";
 import { formatMs, scorecard, type Rollup } from "./controller/scorecard.js";
+import { findingsReport } from "./controller/findings.js";
 import { filedCases, type DispatchCase } from "./controller/cases.js";
 import { replayCase, replayLine, type ReplayReport } from "./controller/replay.js";
 import { createHash } from "node:crypto";
@@ -64,6 +68,7 @@ const USAGE = [
   "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron report   <engagement.yaml> [--nodes] [--json]   (the scorecard, from the ledger: cost, rework, waits and a person's acts, per group and in total; --nodes adds a row per node)",
+  "  percheron findings <engagement.yaml> [--json]   (what reviewing steps found, by class; the rules cited on more than one node; what people wrote when they sent work back)",
   "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; controller stopped)",
   "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; controller stopped)",
@@ -397,6 +402,11 @@ async function report(file: string, args: string[]): Promise<number> {
   const out = (text: string) => process.stdout.write(text);
   out(`${rt.spec.name}: ${t.done} of ${t.nodes} node(s) done · ${t.escalated} escalated · spend ${usd(t.usd)}\n\n`);
   out(`quality    first pass ${pct(t.firstPassRate)} of done · sent back ${t.sentBack} time(s) within a pass · ${t.reruns} rerun(s) from the start · ${t.runsNotDone} of ${t.runs} agent run(s) did not end done\n`);
+  const found = findingsReport(events);
+  if (found.passes) {
+    const f = found.total;
+    out(`findings   ${f.blocker} blocker · ${f.major} major · ${f.minor} minor · ${f.modelGap} model-gap, over ${found.passes} review pass(es), ${found.clean} of them clean (\`percheron findings\` has them by class)\n`);
+  }
   out(`flow       lead time ${formatMs(t.medianLeadMs)} (median, first dispatch to done) · added up over every node: agents ${formatMs(t.agentMs)}, checks ${formatMs(t.checkMs)}, waiting at gates ${formatMs(t.gateWaitMs)}\n`);
   out(`cost       ${usd(t.usdPerDone)} per node done · rework ${usd(t.reworkUsd)} (${pct(t.usd ? t.reworkUsd / t.usd : null)} of spend)\n`);
   out(`autonomy   a person acted ${t.plannedTouches} time(s) as the pipeline asks and ${t.unplannedTouches} time(s) besides · ${per(t.nodesPerAssessment)} node(s) done per gate cleared\n`);
@@ -426,6 +436,58 @@ async function report(file: string, args: string[]): Promise<number> {
         40,
       )}`,
     );
+  }
+  return 0;
+}
+
+/**
+ * What the engagement's reviewing steps found. Reads the ledger and starts
+ * nothing: no provider, no adapter. The sentences are not here; each finding's
+ * file and line are on its `found` event.
+ */
+async function findings(file: string, args: string[]): Promise<number> {
+  const rt = await buildRuntime(file, { log: () => {} });
+  const { events } = await rt.ledger.load();
+  const r = findingsReport(events);
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(r, null, 2) + "\n");
+    return 0;
+  }
+  const out = (text: string) => process.stdout.write(text);
+  const t = r.total;
+  if (!r.passes) out(`${rt.spec.name}: no findings on record (a ledger written before findings were recorded has none)\n`);
+  else out(`${rt.spec.name}: ${t.findings} finding(s) over ${r.passes} review pass(es), ${r.clean} of them clean · ${t.blocker} blocker · ${t.major} major · ${t.minor} minor · ${t.modelGap} model-gap · ${t.resolved} answered as resolved · ${t.dropped} dropped\n`);
+  if (r.classes.length) {
+    out(`\nby class (passes failed: review passes in which the class had a blocker or a major)\n`);
+    out(
+      formatRows(
+        r.classes.map((c) => ({
+          class: c.class,
+          findings: c.findings,
+          "passes failed": c.failedPasses,
+          blocker: c.blocker,
+          major: c.major,
+          minor: c.minor,
+          "model-gap": c.modelGap,
+          nodes: c.nodes.length,
+          "raised again": c.raisedAgain,
+          "found by": Object.entries(c.bySteps).map(([step, n]) => `${step}:${n}`).join(" "),
+        })),
+        60,
+      ),
+    );
+  }
+  if (r.recurring.length) {
+    out(`\ncited on more than one node (a check or a contract line would answer each of these once)\n`);
+    out(formatRows(r.recurring.map((c) => ({ against: c.against, class: c.class, nodes: c.nodes.length, times: c.times, where: c.nodes.join(", ") })), 70));
+  }
+  if (r.dropped.length) {
+    out(`\ndropped (not counted above)\n`);
+    out(formatRows(r.dropped.map((d) => ({ node: d.node, step: d.step, why: d.why })), 110));
+  }
+  if (r.notes.length) {
+    out(`\nwhat people wrote when they sent work back (each is a correction no reviewing step made)\n`);
+    out(formatRows(r.notes.map((n) => ({ at: n.at.slice(0, 16).replace("T", " "), node: n.node, how: n.kind, note: n.note })), 110));
   }
   return 0;
 }
@@ -780,6 +842,8 @@ async function main(argv: string[]): Promise<number> {
       return status(file, rest);
     case "report":
       return report(file, rest);
+    case "findings":
+      return findings(file, rest);
     case "reopen":
       return reopen(file, rest);
     case "retry":
