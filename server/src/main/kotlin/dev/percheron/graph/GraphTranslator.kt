@@ -219,7 +219,7 @@ class GraphTranslator {
             "graph-derived" -> ev["nodes"]?.forEach { n ->
                 val key = n.text("key") ?: return@forEach
                 work(engagement, key, out)
-                node(Labels.WORK, "$engagement/$key", mapOf("title" to n.text("title"), "tracking" to n.text("tracking"), "orderingHint" to n.long("orderingHint")), out)
+                node(Labels.WORK, "$engagement/$key", mapOf("title" to n.text("title"), "tracking" to n.text("tracking"), "orderingHint" to n.long("orderingHint"), "group" to n.text("group")), out)
                 n["dependsOn"]?.forEach { d ->
                     work(engagement, d.asText(), out)
                     edge(Labels.WORK, "$engagement/$key", "depends_on", Labels.WORK, "$engagement/${d.asText()}", e, out)

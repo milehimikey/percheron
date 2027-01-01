@@ -109,6 +109,13 @@ export interface WorkNode {
    * gates nothing — dispatchability is dependsOn + readiness, never this.
    */
   orderingHint?: number;
+  /**
+   * The larger piece of work this node is part of, where the provider knows
+   * one (em: the storyline the slice is declared in). What a person hands
+   * over and assesses is usually this, not the node, so `percheron report`
+   * adds its measures up by it. Gates nothing and orders nothing.
+   */
+  group?: string;
   /** Provider-specific facts, opaque to the controller, passed to context. */
   meta: Record<string, string>;
   /**

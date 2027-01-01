@@ -146,7 +146,8 @@ export type LedgerEvent =
        */
       task?: TaskRef; run?: Ref; spend?: BudgetSpend; summary?: string; commit?: Ref; reported?: ExitKind; violations?: string[];
     }
-  | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string }
+  /** `ms` is how long the step's commands ran, re-runs included. Absent on a ledger written before it was recorded. */
+  | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string; ms?: number }
   /**
    * A check command failed on tests outside the node's diff, was run again
    * with nothing changed, and passed: those tests failed for no reason in the
@@ -223,7 +224,7 @@ export type LedgerEvent =
       kind: "graph-derived";
       derivedFrom: SchemaRef;
       hash: string;
-      nodes: Array<{ key: string; dependsOn: string[]; title?: string; tracking?: string; orderingHint?: number; specs?: SpecDoc[] }>;
+      nodes: Array<{ key: string; dependsOn: string[]; title?: string; tracking?: string; orderingHint?: number; group?: string; specs?: SpecDoc[] }>;
     }
   /**
    * What the engagement was run with: the pipeline's steps and each role's

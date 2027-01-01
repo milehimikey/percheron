@@ -289,6 +289,57 @@ This looks only at steps that write to the workspace, and only at a workspace th
 git checkout the adapter can reach. Where it cannot see, it does nothing, and `maxRounds`
 is the limit as before. `guards.noProgress: off` in the spec turns it off.
 
+## The scorecard
+
+`percheron report <spec>` says how the work went, from the ledger alone. It starts nothing
+and needs no adapter credentials. It is a set of measures, never one number: a single score
+hides which part moved. For an engagement of seven nodes it prints something like this:
+
+```
+shed-feature: 7 of 7 node(s) done · 0 escalated · spend $21.40
+
+quality    first pass 43% of done · sent back 6 time(s) within a pass · 1 rerun(s) from the start · 7 of 52 agent run(s) did not end done
+flow       lead time 58m (median, first dispatch to done) · added up over every node: agents 49m, checks 2h 41m, waiting at gates 1h 52m
+cost       $3.06 per node done · rework $8.12 (38% of spend)
+autonomy   a person acted 7 time(s) as the pipeline asks and 1 time(s) besides · 1.0 node(s) done per gate cleared
+decisions  0 ruled, 0 overruled (n/a) · 0 without a ruling
+machinery  0 escalation(s) · 1 flaky check run(s)
+```
+
+Below that come the same measures per group and the cost per role. `--nodes` adds a row per
+node, and `--json` gives everything, with times in milliseconds.
+
+| Measure | How it is counted |
+|---|---|
+| first pass | Of the nodes this engagement took to done, the share that got there with no loop-back, no rerun and no refusal at a gate. |
+| sent back | Loop-backs taken: the highest round a node was dispatched in, added up over its reruns. |
+| reruns | Times a node went back to the start of the pipeline: a reopen, an overrule, a changed input from an earlier stage. |
+| not done | Agent runs that exited `failed` or `blocked`. With `--nodes`, the steps that did not pass, failed checks included. |
+| lead time | First dispatch to done, per node. The line gives the median. |
+| agents, checks, gates | Time agents ran (the members of a parallel group both count), time check commands ran, and time parked at gates since cleared or refused. |
+| rework | Spend on every run dispatched after a node's first pass: in a later round, or after a rerun. |
+| a person acted | As the pipeline asks: gates cleared and decisions confirmed. Besides: reopens, retries, refusals and overrules. A gate the controller clears itself (`decisions-ruled`) is nobody's act, and neither is a reopen the controller made. |
+| done per gate | Nodes taken to done for each gate a person cleared. With one merge per node this is 1.0. |
+| overruled | The overrule rate over every decision class; `percheron precedents` has it per class. |
+
+A **group** is the larger piece of work a node is part of, as the provider knows it. For em
+it is the storyline a slice is declared in; in a work plan it is the node's `group`. It is
+usually what a person hands over, where the node is only what gets dispatched, so the
+per-group rows are the ones to compare between runs. Nodes with no group are listed
+together as `(no group)`.
+
+Two of these numbers are the ones to watch as the pipeline improves. *A person acted ...
+besides* is how often the work needed someone it was not meant to need. *Done per gate* is
+how much finished work each act of assessment lets through: it stays at 1.0 for as long as
+every node has its own merge.
+
+What the card cannot say: a node finished before the engagement ran anything on it is
+`adopted` and has no measures. Checks have a duration only on ledgers written since it was
+recorded; before that the card says `n/a`, never zero. A wait at a gate that is still open
+is not counted. Review findings are not on the ledger, so the card knows that a critic
+sent work back and not what for. And nothing here knows of a defect found after a node
+merged.
+
 ## Asking the graph
 
 With the ledger in the ledger service and a graph database beside it (see
