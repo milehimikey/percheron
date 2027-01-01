@@ -168,6 +168,69 @@ can: its contract tells it to exit `blocked` and name the check, and the spec ro
 the controller names the stack for that run: `PERCHERON_ALLOW_DESTROY=vm percheron run ...`.
 The removal still goes to a pull request.
 
+## A check for test honesty
+
+Whether a test really exercises what it cites is the reviewer's and the critic's judgment.
+`examples/mutation/probe.sh` asks the same question of the code itself: it changes the
+production code the node wrote, a little at a time, and sees whether a test fails. It uses
+[PIT](https://pitest.org), applied through a Gradle init script, so the project's own build
+files are not touched.
+
+```yaml
+- id: probe
+  kind: check
+  run:
+    - ["sh", "percheron/mutation/probe.sh", "{node.base}"]
+  escalateOn: [78]
+  on: { done: review, failed: implement }
+```
+
+Put it after the step that runs the tests, because PIT needs a green suite. It mutates the
+packages the node changed since its base, runs the tests in those packages, counts only
+the mutants in the files the node changed, and prints what it found:
+
+```
+SURVIVED src/main/kotlin/com/shed/notice/NoticeState.kt:28 in exists: replaced boolean return with true for ...
+UNCOVERED src/main/kotlin/com/shed/notice/NoticeGateway.kt: no test that was run reaches line(s) 49, 50, 62
+MEASURE mutants 38
+MEASURE killed 29
+MEASURE survived 5
+MEASURE uncovered 3
+MEASURE timed-out 1
+MEASURE strength 85.3
+```
+
+`strength` is the share of mutants a test ran that a test caught. The controller records
+the `MEASURE` lines, and `percheron report` shows them per node.
+
+**It is advisory unless you say otherwise.** It exits 0 whatever survived. Set
+`PIT_MIN_STRENGTH` to a percentage and it exits 1 below that, with the survivors as the
+feedback the implementer is sent back with. Read some survivors before you set it. On the
+one real slice it has been run against, five mutants survived: two were tests that did not
+check what they ran (an invariant's false case, the text of a message), one changed nothing
+a test could see, and two changed only what was logged or wired. A gate would have sent
+the work back for all five, and no rewrite kills the third.
+
+| Variable | What it does |
+|---|---|
+| `PIT_EXCLUDED_TESTS` | Test classes to leave out, as comma-separated globs such as `com.shed.*EndpointTest`. Leave out tests that start a container or a whole application. |
+| `PIT_MIN_STRENGTH` | Fail the step below this percentage. Unset: never fail. |
+| `PIT_JVM_ARGS` | Arguments for the JVMs the tests run in, when the project's test task sets system properties. |
+| `PIT_SRC` | Production source roots. Default `src/main/kotlin src/main/java`. |
+| `PIT_THREADS` | Default 2. |
+
+Why leave the container tests out: PIT runs the covering tests once per mutant. A test that
+starts an application made one slice take over four minutes where its plain tests took half
+a minute, and every mutant only it covered came back as timed out, which says nothing
+either way. Code that only such tests reach is then listed as `UNCOVERED`. That is
+accurate about the tests that were run, and it is why `uncovered` is kept apart from
+`survived`.
+
+Exit 78 means the probe could not run: no Gradle, no report, a test that fails before any
+mutation. With `escalateOn: [78]` that escalates and no agent is sent back for it. The
+script needs `python3`, and the first run downloads PIT, so a sandbox needs the network or
+a warmed Gradle cache. The versions it uses are pinned at the top of `pit.init.gradle`.
+
 ## Writing your own contract
 
 A contract is a Markdown file. The agent reads it before anything else, so write it as

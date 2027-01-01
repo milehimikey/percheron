@@ -64,6 +64,19 @@ export interface NodeScore {
   touches: Touches;
   escalations: number;
   flakes: number;
+  /** What the node's checks last reported, as `<step>.<name>`. A later pass replaces an earlier one. */
+  measures: Record<string, number>;
+}
+
+/** One measure over the nodes that have it: the latest value from each. */
+export interface MeasureSummary {
+  measure: string;
+  nodes: number;
+  mean: number;
+  min: number;
+  max: number;
+  /** The node with the lowest value. */
+  lowest: string;
 }
 
 export interface Rollup {
@@ -112,6 +125,8 @@ export interface Scorecard {
   groups: Rollup[];
   nodes: NodeScore[];
   roles: RoleCost[];
+  /** What check steps measured, by name. Empty when no check reports a measure. */
+  measures: MeasureSummary[];
   decisions: { ruled: number; overruled: number; overruleRate: number | null; unruled: number };
 }
 
@@ -147,6 +162,7 @@ function blank(node: string, group: string | undefined): NodeScore {
     touches: { gates: 0, rulings: 0, reopens: 0, rejects: 0, overrules: 0 },
     escalations: 0,
     flakes: 0,
+    measures: {},
   };
 }
 
@@ -227,6 +243,7 @@ export function scorecard(input: ScorecardInput): Scorecard {
           s.checkMs = (s.checkMs ?? 0) + event.ms;
           timedChecks.add(s.node);
         }
+        for (const [name, value] of Object.entries(event.measures ?? {})) s.measures[`${event.stepId}.${name}`] = value;
         lastVerdict.set(s.node, at);
         break;
       }
@@ -317,8 +334,27 @@ export function scorecard(input: ScorecardInput): Scorecard {
     roles: [...roles.values()]
       .map(({ ms: total, timed, ...r }) => ({ ...r, meanMs: timed ? Math.round(total / timed) : null }))
       .sort((a, b) => b.usd - a.usd || a.role.localeCompare(b.role)),
+    measures: summarise(nodes),
     decisions: { ruled, overruled, overruleRate: ruled ? overruled / ruled : null, unruled: rates.reduce((a, r) => a + r.unruled, 0) },
   };
+}
+
+function summarise(nodes: readonly NodeScore[]): MeasureSummary[] {
+  const by = new Map<string, Array<{ node: string; value: number }>>();
+  for (const s of nodes) for (const [measure, value] of Object.entries(s.measures)) by.set(measure, [...(by.get(measure) ?? []), { node: s.node, value }]);
+  return [...by]
+    .map(([measure, values]) => {
+      const lowest = values.reduce((a, b) => (b.value < a.value ? b : a));
+      return {
+        measure,
+        nodes: values.length,
+        mean: values.reduce((a, v) => a + v.value, 0) / values.length,
+        min: lowest.value,
+        max: Math.max(...values.map((v) => v.value)),
+        lowest: lowest.node,
+      };
+    })
+    .sort((a, b) => a.measure.localeCompare(b.measure));
 }
 
 function median(values: number[]): number | null {

@@ -379,6 +379,28 @@ export function junitFailureLines(xml: string): string[] {
   return out;
 }
 
+/** How many measures one check step may record. A command that prints more is reporting, not measuring. */
+const MAX_MEASURES = 24;
+
+/**
+ * The numbers a check command reported about the work: each line of its
+ * standard output that reads `MEASURE <name> <number>`, the name a slug.
+ * A check's verdict is its exit code and nothing else; a measure is a number
+ * kept beside the verdict, for counting (`percheron report`). Nothing routes
+ * on one. A line that is nearly a measure (no number, a name that is not a
+ * slug) is not one, and is left as output.
+ */
+export function measuresIn(stdout: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const line of stdout.split("\n")) {
+    const m = /^MEASURE\s+([a-z][a-z0-9._-]*)\s+(-?\d+(?:\.\d+)?)\s*$/.exec(line);
+    if (!m) continue;
+    if (!(m[1]! in out) && Object.keys(out).length >= MAX_MEASURES) continue;
+    out[m[1]!] = Number(m[2]);
+  }
+  return out;
+}
+
 interface CheckOutcome {
   pass: boolean;
   details: string[];
@@ -389,6 +411,8 @@ interface CheckOutcome {
   escalate?: string;
   /** Commands that failed on tests outside the node's diff and passed when run again unchanged. */
   flakes?: Array<{ command: string; tests: string[]; evidence?: string }>;
+  /** What the commands reported with `MEASURE` lines, the last value of each name. */
+  measures?: Record<string, number>;
 }
 
 export interface SettleSummary {
@@ -2134,7 +2158,7 @@ export class Controller {
     }
     if (!running.done || !running.result) return; // still running
     this.checks.delete(key);
-    const { pass, details, lastFailure, baseRevision, escalate, flakes } = running.result;
+    const { pass, details, lastFailure, baseRevision, escalate, flakes, measures } = running.result;
     if (lastFailure) state.refs["lastCheckFailure"] = lastFailure;
     if (baseRevision) state.refs["baseRevision"] = baseRevision;
     // Recorded whatever the check's verdict: a command that flaked and passed stays a fact when a later command fails.
@@ -2146,6 +2170,7 @@ export class Controller {
       pass,
       detail: details.join(" | "),
       ...(running.ms !== undefined ? { ms: running.ms } : {}),
+      ...(measures ? { measures } : {}),
     });
     this.log(`${node.key}: check ${step.id} ${pass ? "PASS" : "FAIL"}`);
     // Run again at a gate after the base was brought in: a pass goes to the next check, then back to the gate.
@@ -2184,7 +2209,8 @@ export class Controller {
     });
     const details: string[] = [];
     const flakes: NonNullable<CheckOutcome["flakes"]> = [];
-    const seen = () => (flakes.length ? { flakes } : {});
+    const measures: Record<string, number> = {};
+    const seen = () => ({ ...(flakes.length ? { flakes } : {}), ...(Object.keys(measures).length ? { measures } : {}) });
     // Resolved only when a command asks for it: a check that does not compare against the base costs nothing extra.
     const usesBase = step.run.some((argv) => argv.some((a) => a.includes("{base}")));
     const pinned = usesBase ? (await this.pinBase(adapter, ws, state)).pinned : undefined;
@@ -2201,6 +2227,10 @@ export class Controller {
         const started = Date.now();
         const res = await adapter.exec(ws, cmd);
         details.push(`${cmd.join(" ")} -> ${res.exitCode} (${Math.round((Date.now() - started) / 1000)}s)`);
+        // Kept whatever the exit: a check that fails on a threshold still says what it measured.
+        for (const [name, value] of Object.entries(measuresIn(res.stdout))) {
+          if (name in measures || Object.keys(measures).length < MAX_MEASURES) measures[name] = value;
+        }
         if (res.exitCode === 0) {
           // Failed, nothing changed, passed: that is what a flaky test is. A re-run that fails again proves nothing.
           if (suspect) flakes.push({ command: cmd.join(" "), tests: suspect.tests, ...(suspect.evidence ? { evidence: suspect.evidence } : {}) });
