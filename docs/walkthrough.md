@@ -349,7 +349,7 @@ $ percheron reject engagements/percheron-scale-2026-10.yaml fulfill-hold \
 The gate's `failed` route runs, usually `escalate`, and the node is now in the same place
 as any other escalated node. `reopen` sends it back with your note.
 
-Both commands require the controller to be stopped. The ledger has one writer.
+Both commands require the controller to be stopped, and refuse otherwise. The ledger has one writer.
 
 ## Step 9: stop and resume
 

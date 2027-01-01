@@ -65,6 +65,8 @@ import { selftestPlan, selftestReport, type SelftestPlan } from "./selftest.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
 import { controllerAtWork, controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, stopPid, writeControllerFile, writePidFile } from "./pidfile.js";
 import { buildRuntime, type Runtime } from "./run.js";
+import { FileLedger } from "./controller/file-ledger.js";
+import { heldMessage, releaseAllLocks } from "./controller/ledger-lock.js";
 import { parseReviewFile, reviewTemplate } from "./controller/review-file.js";
 
 const USAGE = [
@@ -226,7 +228,7 @@ async function run(file: string, args: string[]): Promise<number> {
   }
   const pollMs = Number(flag(args, "--poll-ms") ?? 5000);
   const maxTicks = Number(flag(args, "--max-ticks") ?? 100000);
-  // A ledger in a file has one writer, and the pid file is what keeps it so.
+  // A ledger in a file has one writer, and its lock is what keeps it so.
   // A remote ledger keeps controllers apart itself, by their claims: nothing
   // is refused, and the file is only how `stop` finds this process.
   const remote = !!rt.spec.ledger;
@@ -234,6 +236,14 @@ async function run(file: string, args: string[]): Promise<number> {
   if (remote) {
     await writeControllerFile(pidPath);
   } else {
+    // The lock is what keeps a second writer out; the pid file is how `stop` and `status` find this process.
+    if (rt.ledger instanceof FileLedger) {
+      const res = await rt.ledger.hold("run");
+      if (!res.ok) {
+        process.stderr.write(`percheron: ${rt.spec.name}: ${heldMessage(res.holder, res.path, res.stuck)}${res.holder?.what === "run" && !res.stuck ? "; `percheron stop` it first" : ""}\n`);
+        return 1;
+      }
+    }
     const other = await readPidFile(pidPath);
     if (other !== null) {
       process.stderr.write(`percheron: a controller for ${rt.spec.name} is already running (pid ${other}); \`percheron stop\` it first\n`);
@@ -264,11 +274,24 @@ function pidFile(stateDir: string, name: string): string {
 
 /**
  * The commands that change a node from outside a run are refused while a
- * controller is at work on the engagement. True when `what` was refused; the
- * reason has been printed.
+ * controller, or another such command, is at work on the engagement. True
+ * when `what` was refused; the reason has been printed.
+ *
+ * With a ledger in a file this takes the ledger's lock, and the process keeps
+ * it until it ends: taking it is one step, so a `run` cannot start between
+ * the question and the write. With a remote ledger it is a look at who is at
+ * work, and the ledger's own conditional writes are what keep writers apart.
  */
 async function refusedWhileRunning(rt: Runtime, what: string, specFile?: string): Promise<boolean> {
   const remote = !!rt.spec.ledger;
+  if (rt.ledger instanceof FileLedger) {
+    const res = await rt.ledger.hold(what);
+    if (!res.ok) {
+      const stop = res.holder?.what === "run" && !res.stuck ? ` \`percheron stop${specFile ? ` ${specFile}` : ""}\` it first, then run this again.` : res.stuck ? "" : " Run this again when it has finished.";
+      process.stderr.write(`percheron: ${what} refused: ${rt.spec.name}: ${heldMessage(res.holder, res.path, res.stuck)}.${stop}\n`);
+      return true;
+    }
+  }
   const busy = await controllerAtWork(rt.stateDir, rt.spec.name, remote ? { remote, events: (await rt.ledger.load()).events } : { remote });
   if (busy === null) return false;
   process.stderr.write(
@@ -1014,7 +1037,10 @@ for (const stream of [process.stdout, process.stderr]) {
   });
 }
 
-main(process.argv.slice(2)).then(
+main(process.argv.slice(2))
+  // The ledger's lock goes back when the command is done, not when the last timer or socket lets the process end.
+  .finally(releaseAllLocks)
+  .then(
   // Set the code and let the process end by itself: `process.exit` here cut a
   // large `--json` report off at the pipe buffer (64 KB).
   (code) => {
