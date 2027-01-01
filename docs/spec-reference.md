@@ -591,6 +591,14 @@ names the command and its first lines of output. Fix the cause and run `perchero
 which runs the step again and starts no agent task. The scripts in
 `examples/infra-terraform/` use exit code 78 for this.
 
+A command can also report numbers about the work. Each line of its standard output that
+reads `MEASURE <name> <number>`, with a slug for the name, is recorded on the step's ledger
+event, whether the command passed or failed. The step's verdict is still its exit codes
+and nothing else: a measure routes nothing. `percheron report` lists what each step
+measured, as `<step id>.<name>`, with the latest value from each node. A step records at
+most 24 names. This is how a check is run as advisory: it exits 0, says what it found, and
+the number is kept. `examples/mutation/probe.sh` is one.
+
 A failing test is outside the diff when neither its package directory nor its class name
 appears in any file the node changed against its base. A failure that names no test, or a
 lint failure, is always the node's own and is never re-run.

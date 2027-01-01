@@ -147,8 +147,12 @@ export type LedgerEvent =
        */
       task?: TaskRef; run?: Ref; spend?: BudgetSpend; summary?: string; commit?: Ref; reported?: ExitKind; violations?: string[];
     }
-  /** `ms` is how long the step's commands ran, re-runs included. Absent on a ledger written before it was recorded. */
-  | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string; ms?: number }
+  /**
+   * `ms` is how long the step's commands ran, re-runs included. Absent on a ledger written before it was recorded.
+   * `measures` is what the commands reported about the work in `MEASURE <name> <number>` lines: numbers kept
+   * beside the verdict, which is still the exit code alone.
+   */
+  | { kind: "check"; nodeKey: string; stepId: string; pass: boolean; detail: string; ms?: number; measures?: Record<string, number> }
   /**
    * A check command failed on tests outside the node's diff, was run again
    * with nothing changed, and passed: those tests failed for no reason in the

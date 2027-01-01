@@ -220,3 +220,18 @@ test("formatMs", () => {
   assert.equal(formatMs(17 * 60_000), "17m");
   assert.equal(formatMs(156 * 60_000), "2h 36m");
 });
+
+test("scorecard: what checks measured is kept per node at its latest value and summed up by name", () => {
+  const check = (minute: number, nodeKey: string, measures: Record<string, number>) => at(minute, { kind: "check", nodeKey, stepId: "probe", pass: true, detail: "", measures });
+  const c = scorecard({
+    events: [check(1, "a", { strength: 50, survived: 4 }), check(5, "a", { strength: 90, survived: 1 }), check(2, "b", { strength: 70, survived: 3 })],
+    states: [state("a"), state("b"), state("c")],
+    nodes: [{ key: "a" }, { key: "b" }, { key: "c" }],
+  });
+  assert.deepEqual(c.nodes.map((n) => n.measures), [{ "probe.strength": 90, "probe.survived": 1 }, { "probe.strength": 70, "probe.survived": 3 }, {}]);
+  assert.deepEqual(c.measures, [
+    { measure: "probe.strength", nodes: 2, mean: 80, min: 70, max: 90, lowest: "b" },
+    { measure: "probe.survived", nodes: 2, mean: 2, min: 1, max: 3, lowest: "a" },
+  ]);
+  assert.deepEqual(card.measures, [], "an engagement whose checks measure nothing has no table");
+});

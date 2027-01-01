@@ -17,7 +17,7 @@ import type { Adapter, AdapterGuarantees, TaskRef, TaskRequest, TaskResult, Task
 import type { AcceptanceObserver, AcceptanceSpec, Ledger, LedgerEvent, LedgerEventRecord, NodePipelineState } from "../contracts/ledger.js";
 import type { Provider } from "../contracts/provider.js";
 import type { WorkNode } from "../contracts/core.js";
-import { Controller } from "./controller.js";
+import { Controller, measuresIn } from "./controller.js";
 import type { EngagementSpec, StepSpec } from "./spec.js";
 
 class MemLedger implements Ledger {
@@ -400,4 +400,27 @@ test("#55: with holdWhen, the wave stops starting nodes once enough have escalat
   assert.deepEqual(after.escalated, ["c"], "c meets the question on its own, which is below the threshold");
   assert.deepEqual(after.done, ["a", "b", "d", "e"]);
   assert.ok(lines.some((l) => l.startsWith("new nodes are started again")));
+});
+
+test("measuresIn: a MEASURE line is a slug and a number; anything near it is output", () => {
+  assert.deepEqual(
+    measuresIn(["mutating com.shed.loan.*", "MEASURE mutants 38", "MEASURE strength 85.3", "MEASURE net.change -2", "MEASURE strength", "MEASURE Bad 1", " MEASURE indented 1", "MEASURE words one two", "MEASURE strength 90"].join("\n")),
+    { mutants: 38, strength: 90, "net.change": -2 },
+    "the last value of a name stands",
+  );
+  assert.deepEqual(measuresIn(""), {});
+  assert.equal(Object.keys(measuresIn(Array.from({ length: 40 }, (_, i) => `MEASURE m${i} ${i}`).join("\n"))).length, 24, "a command that prints more is reporting, not measuring");
+});
+
+test("a check's MEASURE lines are recorded beside its verdict, pass or fail, and route nothing", async () => {
+  const PROBE: StepSpec = { id: "probe", kind: "check", run: [["sh", "probe.sh"], ["sh", "gate.sh"]], on: { done: "node-done", failed: "escalate" } };
+  const adapter = new Fake(() => report());
+  adapter.onExec = (command) => (command[1] === "probe.sh" ? { exitCode: 0, stdout: "SURVIVED a.kt:3\nMEASURE survived 1\nMEASURE strength 50\n" } : { exitCode: 1, stdout: "MEASURE gate 0\nFAILED the gate\n" });
+  const ledger = new MemLedger();
+  const c = new Controller(specOf([PROBE]), { provider: providerOf([{ key: "n1", dependsOn: [], meta: {} }]), adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await ticks(c, 4);
+  const [check] = ledger.of("check");
+  assert.equal(check!.pass, false, "the exit code is the verdict");
+  assert.deepEqual(check!.measures, { survived: 1, strength: 50, gate: 0 }, "a low number sent nothing back; the failing command did");
+  assert.deepEqual((await c.summary()).escalated, ["n1"]);
 });

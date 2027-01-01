@@ -416,6 +416,10 @@ async function report(file: string, args: string[]): Promise<number> {
   if (card.roles.length) {
     out(`\nby role\n${formatRows(card.roles.map((r) => ({ role: r.role, model: r.model ?? "", runs: r.runs, "not done": r.notDone, spend: usd(r.usd), "mean time": formatMs(r.meanMs) })), 40)}`);
   }
+  if (card.measures.length) {
+    const num = (v: number): string => (Number.isInteger(v) ? String(v) : v.toFixed(2));
+    out(`\nmeasured by checks (the latest value from each node)\n${formatRows(card.measures.map((m) => ({ measure: m.measure, nodes: m.nodes, mean: num(m.mean), min: num(m.min), max: num(m.max), lowest: m.lowest })), 50)}`);
+  }
   if (args.includes("--nodes")) {
     out(
       `\nby node\n${formatRows(

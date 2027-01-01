@@ -1,0 +1,41 @@
+// Applies PIT (pitest.org) to a Gradle build from outside it, so the project's own build
+// files are not changed. Used by probe.sh; everything it is told comes from the environment.
+//
+//   PIT_CLASSES          comma-separated globs of classes to mutate       (set by probe.sh)
+//   PIT_TESTS            comma-separated globs of tests to run            (set by probe.sh)
+//   PIT_EXCLUDED_TESTS   comma-separated globs of test classes to leave out
+//   PIT_AVOID_CALLS      packages whose calls are not mutated
+//   PIT_JVM_ARGS         arguments for the JVMs the tests run in, space-separated
+//   PIT_THREADS          default 2
+//   PIT_VERSION, PIT_JUNIT5_PLUGIN, PIT_GRADLE_PLUGIN   versions, pinned below
+initscript {
+    repositories {
+        gradlePluginPortal()
+        mavenCentral()
+    }
+    dependencies {
+        classpath "info.solidsoft.gradle.pitest:gradle-pitest-plugin:${System.getenv('PIT_GRADLE_PLUGIN') ?: '1.15.0'}"
+    }
+}
+
+def listOf = { String name, String fallback = '' -> (System.getenv(name) ?: fallback).split(',').collect { it.trim() }.findAll { it } }
+
+rootProject {
+    pluginManager.withPlugin('java') {
+        apply plugin: info.solidsoft.gradle.pitest.PitestPlugin
+        pitest {
+            pitestVersion = System.getenv('PIT_VERSION') ?: '1.18.2'
+            junit5PluginVersion = System.getenv('PIT_JUNIT5_PLUGIN') ?: '1.2.2'
+            targetClasses = listOf('PIT_CLASSES') as Set
+            targetTests = listOf('PIT_TESTS') as Set
+            excludedTestClasses = listOf('PIT_EXCLUDED_TESTS') as Set
+            // Calls the compiler or a logger put there: removing one changes nothing a test could see.
+            avoidCallsTo = listOf('PIT_AVOID_CALLS', 'kotlin.jvm.internal,io.github.oshai.kotlinlogging,org.slf4j,java.util.logging') as Set
+            jvmArgs = (System.getenv('PIT_JVM_ARGS') ?: '').split(' ').findAll { it }
+            threads = (System.getenv('PIT_THREADS') ?: '2') as int
+            outputFormats = ['XML']
+            timestampedReports = false
+            failWhenNoMutations = false
+        }
+    }
+}

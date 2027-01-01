@@ -333,6 +333,11 @@ besides* is how often the work needed someone it was not meant to need. *Done pe
 how much finished work each act of assessment lets through: it stays at 1.0 for as long as
 every node has its own merge.
 
+When a check step reports measures (see `kind: check` in the spec reference), the card ends
+with a table of them: per measure, how many nodes have it, the mean, the lowest and highest
+value, and the node with the lowest. A node counts at its latest value, so a measure that
+improved after the work was sent back shows as improved.
+
 What the card cannot say: a node finished before the engagement ran anything on it is
 `adopted` and has no measures. Checks have a duration only on ledgers written since it was
 recorded; before that the card says `n/a`, never zero. A wait at a gate that is still open
