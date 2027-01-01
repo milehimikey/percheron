@@ -126,7 +126,7 @@ finished nodes should stay finished.
 | Key | Required | Rule |
 |---|---|---|
 | `dispatchWhen` | no | Only `upstreamsMerged && ready` is implemented. |
-| `maxConcurrent` | no | Positive integer. Default 4. Live, unparked nodes at once. |
+| `maxConcurrent` | no | Positive integer. Default 4. A node starts only while fewer than this many are live and unparked. A node leaving a gate does not wait for a place. |
 | `levels` | no | Only `orderingHintOnly`. Levels never gate dispatch. |
 | `holdWhen` | no | When to stop starting new nodes because several have stopped on what is likely one question. `escalatedAtStep: N`: N nodes stand escalated at the same step. `unruledInClass: N`: N nodes have an unruled decision of the same class. N is 2 or more. Nodes under way finish, and a node a person reopened still starts. Absent: never held. |
 

@@ -729,16 +729,32 @@ export class Controller {
    * Give back every node this controller holds, so the next controller does
    * not wait out the claims of one that stopped on purpose. A controller that
    * dies writes nothing, and its claims lapse on their own.
+   *
+   * A release is written only over this controller's own claim, and on
+   * condition that nothing was written about the node since that was read.
+   * Written without the condition, a release that arrives late (the claim
+   * lapsed while this loop was on its way round, and another controller took
+   * the node) lands on top of the other's live claim and hides it: a third
+   * controller then reads a claim that has ended and takes a node that is
+   * held. `model/Claims.tla` has the run of events (`CondRelease`).
    */
   private async releaseClaims(): Promise<void> {
     const now = Date.now();
-    for (const [nodeKey, until] of this.held) {
-      if (until <= now) continue;
-      await this.deps.ledger
-        .append({ kind: "claimed", nodeKey, by: this.claimId, until: new Date(now).toISOString() })
-        .catch((err: unknown) => this.log(`${nodeKey}: could not release its claim: ${(err as Error).message}`));
-    }
+    const mine = [...this.held].filter(([, until]) => until > now).map(([nodeKey]) => nodeKey);
     this.held.clear();
+    if (!mine.length) return;
+    try {
+      const { events, position } = await this.deps.ledger.load();
+      const last = new Map<string, string>();
+      for (const { event } of events) if (event.kind === "claimed") last.set(event.nodeKey, event.by);
+      for (const nodeKey of mine) {
+        if (last.get(nodeKey) !== this.claimId) continue; // already another's: nothing of ours to give back
+        const res = await this.deps.ledger.append({ kind: "claimed", nodeKey, by: this.claimId, until: new Date(now).toISOString() }, { nodeKey, after: position });
+        if (!res.ok) this.log(`${nodeKey}: not released: something was written about it first, and its claim is left to lapse`);
+      }
+    } catch (err) {
+      this.log(`could not release claims: ${(err as Error).message}`);
+    }
   }
 
   /**
