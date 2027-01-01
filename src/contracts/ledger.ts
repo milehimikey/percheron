@@ -13,6 +13,7 @@ import type { Artifact, BudgetSpend, ExitKind, GuardExceeded, SchemaRef, SpecDoc
 import type { TaskRef } from "./adapter.js";
 import type { DecisionRecord, InputManifest, Precedent, Ruling, SourcePin } from "./decision.js";
 import type { Ref } from "./core.js";
+import type { FindingRecord } from "./finding.js";
 
 /** Why the controller stopped waiting on a task it could not stop. */
 export type AbandonReason = "timeout" | "not-cancellable";
@@ -186,6 +187,15 @@ export type LedgerEvent =
    * names what was refused at the boundary and why (no basis, unknown class).
    */
   | { kind: "decided"; nodeKey: string; stepId: string; decisions: DecisionRecord[]; dropped?: string[]; withdrawn?: string[] }
+  /**
+   * What one reviewing step's findings file held, read by the controller when
+   * the step exited. Each finding's structure is here and its sentence is not:
+   * that stays in the file, and `line` says where. An empty `findings` is a
+   * pass that found nothing. `dropped` names what was refused and why (no
+   * citation, no class, a class the engagement does not declare). Recorded
+   * for counting; nothing routes on it.
+   */
+  | { kind: "found"; nodeKey: string; stepId: string; findings: FindingRecord[]; resolved?: number; noteConflicts?: number; dropped?: string[]; source?: { ref: string; sha256?: string } }
   /** A human (or a ratified standing rule) confirmed or overruled a decision. */
   | { kind: "ruled"; ruling: Ruling }
   /** Repeated rulings generalised into a rule, awaiting a human. */

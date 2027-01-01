@@ -22,6 +22,7 @@ Relative paths resolve against the directory the spec file is in.
 | `policy` | no | See below |
 | `scheduling` | no | See below |
 | `decisions` | no | See below |
+| `findings` | no | See below |
 | `symbols` | no | See below |
 | `upstream` | no | See below |
 | `ledger` | no | See below |
@@ -140,6 +141,35 @@ finished nodes should stay finished.
 
 Keep the list short and stable. Rates and precedent are counted per class, so a class that
 changes meaning makes its history useless.
+
+## findings
+
+| Key | Required | Rule |
+|---|---|---|
+| `classes` | yes | A non-empty list of slugs: the kinds of finding a reviewing step may file, for example `[spec-fidelity, missing-part, test-honesty]`. |
+
+With this block, every step that produces `findings` is handed the list as the fact
+`findingClasses`, and each finding names one class in brackets after its severity:
+
+```
+- [major] [test-honesty] src/LoanTest.kt:40 against slices/my-loans.md:22: the test asserts only that nothing throws
+```
+
+The controller reads the file when the step exits and records each finding on the ledger:
+severity, class, where it points, what it is held against, and the line of the file it is
+on. The sentence is not recorded; it can quote the code under review, so it stays in the
+file. A finding with no class, a class not on the list, or no citation is dropped, and the
+ledger says which and why. Dropping changes no verdict: the step's exit still routes the
+node.
+
+Without this block findings are recorded all the same. A class is then optional and any
+class is kept, and only a finding that cites nothing is dropped.
+
+A class says what kind of defect a finding is, never how bad. Choose classes that each
+point at one remedy, so that a class that keeps failing passes names the check or the
+contract line that is missing. As with decision classes, keep the list short and stable:
+`percheron findings` counts by class, and a class that changes meaning makes its history
+useless.
 
 ## symbols
 

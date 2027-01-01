@@ -150,6 +150,30 @@ test("#48: a single read-only step that exits failed hands its findings to the n
   assert.match(second.context.facts["priorFindings"] ?? "", /the intent names no actor/);
   assert.equal(adapter.requests.filter((r) => stepOf(r) === "read")[0]!.context.facts["priorFindings"], undefined, "a first pass has nothing to answer for");
   assert.equal(ledger.nodes.get("n1")!.refs["findings:read"], undefined, "a pass that found nothing leaves nothing open");
+
+  // What each pass found is on the ledger as structure: the clean pass too, and never the sentence.
+  const found = ledger.of("found");
+  assert.deepEqual(found.map((e) => [e.nodeKey, e.stepId, e.findings]), [
+    ["n1", "read", [{ severity: "major", at: "doc.md:12", against: "§Intent", line: 1 }]],
+    ["n1", "read", []],
+  ]);
+  assert.ok(!JSON.stringify(found).includes("names no actor"));
+  assert.equal(second.context.facts["findingClasses"], undefined, "an engagement with no finding classes names none");
+});
+
+test("with findings.classes a reviewing step is told the classes, and a finding outside them is dropped on the record without changing the verdict", async () => {
+  const body = "- [major] [test-honesty] a.kt:1 against doc.md:9: asserts nothing\n- [major] [style] a.kt:2 against doc.md:3: a name\n- [minor] a.kt:3 against doc.md:4: no class";
+  const artifacts = await findings("read", body);
+  const adapter = new Fake((request) => (stepOf(request) === "read" ? { exit: "failed", artifacts, spend: {} } : report()));
+  const ledger = new MemLedger();
+  const escalating: StepSpec = { ...READ, on: { done: "node-done", failed: "escalate", blocked: "escalate" } };
+  const c = new Controller(specOf([escalating], { findings: { classes: ["test-honesty", "spec-fidelity"] } }), { provider: providerOf([{ key: "n1", dependsOn: [], meta: {} }]), adapters: { fake: adapter }, observers: {}, ledger, log: () => {} });
+  await ticks(c, 4);
+  assert.equal(adapter.requests[0]!.context.facts["findingClasses"], "test-honesty,spec-fidelity");
+  const [found] = ledger.of("found");
+  assert.deepEqual(found!.findings, [{ severity: "major", class: "test-honesty", at: "a.kt:1", against: "doc.md:9", line: 1 }]);
+  assert.equal(found!.dropped?.length, 2);
+  assert.deepEqual((await c.summary()).escalated, ["n1"], "the step's exit still routes the node");
 });
 
 test("a group keeps a failing member's findings when the other member exits on a later tick, and each member is handed only its own", async () => {

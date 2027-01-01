@@ -36,6 +36,15 @@ branch.
 - **Every finding must cite a slice-doc line/section or a project rules rule. An uncited
   finding is dropped: do not report it.**
 - Severity: see the shared rubric below.
+- If your facts include `findingClasses`, it lists the engagement's kinds of finding. Every
+  finding names exactly one of them in a second pair of brackets, after the severity.
+  Choose by what kind of defect it is, never by how bad it is. The harness reads your file:
+  a finding with no class, or a class not on the list, is dropped and is not counted. So is
+  one that cites nothing. If no class fits, use the nearest and say so in the finding; do
+  not invent one.
+- Write what a finding is held against as a citation and not as a sentence: a path and
+  line, a section name, a rule id. When you raise an earlier finding again, give it the
+  same class and the same citation, so it is seen to be the same finding.
 - `NO FINDINGS` is a valid, expected outcome: do not invent findings to seem thorough.
 - Never run the project's verification suite (the harness already validated green). Never background anything;
   never end your message waiting.
@@ -81,8 +90,10 @@ branch.
 ## Artifact (required)
 Write `findings.md` to your artifacts directory:
 - One line per finding, naming both ends of it, the code and the rule it is held against:
-  `- [severity] <file:line> against <doc line or §, or project rule>: finding`. A finding
-  about something that is missing names the place it should have been.
+  `- [severity] <file:line> against <doc line or §, or project rule>: finding`, and with
+  `findingClasses`: `- [severity] [class] <file:line> against <doc line or §, or project
+  rule>: finding`. A finding about something that is missing names the place it should
+  have been.
 - Or the single line `NO FINDINGS`, followed by a short list of what you checked.
 - With `priorFindings`: the lines that answer them come first (see Rules).
 

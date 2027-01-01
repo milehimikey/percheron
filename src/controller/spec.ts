@@ -216,6 +216,12 @@ export interface EngagementSpec {
     };
   };
   /**
+   * The closed set of kinds a reviewing step may file a finding under. With
+   * it, a finding with no class, or another class, is dropped at the boundary
+   * and named in the ledger. Absent: a class is optional and any is kept.
+   */
+  findings?: { classes: string[] };
+  /**
    * The decision loop. `classes` is the closed set of question kinds an agent
    * may record a decision under; a decision of any other class is dropped at
    * the boundary. Absent: any class is accepted.

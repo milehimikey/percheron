@@ -336,9 +336,56 @@ every node has its own merge.
 What the card cannot say: a node finished before the engagement ran anything on it is
 `adopted` and has no measures. Checks have a duration only on ledgers written since it was
 recorded; before that the card says `n/a`, never zero. A wait at a gate that is still open
-is not counted. Review findings are not on the ledger, so the card knows that a critic
-sent work back and not what for. And nothing here knows of a defect found after a node
-merged.
+is not counted. The card gives findings as one line of totals; what kind they were is
+`percheron findings`, below. And nothing here knows of a defect found after a node merged.
+
+## What reviewers found
+
+`percheron findings <spec>` adds up what the reviewing steps found, from the ledger. It
+starts nothing.
+
+```
+shed-feature: 9 finding(s) over 24 review pass(es), 17 of them clean · 2 blocker · 4 major · 2 minor · 1 model-gap · 5 answered as resolved · 1 dropped
+
+by class (passes failed: review passes in which the class had a blocker or a major)
+class          findings  passes failed  blocker  major  minor  model-gap  nodes  raised again  found by
+replay-safety  3         3              2        1      0      0          2      1             critique:3
+test-honesty   2         2              0        2      0      0          2      0             critique:1 review:1
+project-rule   3         1              0        1      2      0          3      0             critique:2 review:1
+spec-fidelity  1         0              0        0      0      1          1      0             review:1
+
+cited on more than one node (a check or a contract line would answer each of these once)
+against             class          nodes  times  where
+constitution.md:88  replay-safety  2      2      my-holds, my-loans
+```
+
+The numbers above are made up to show the layout.
+
+Read it from the top. A class is listed by what it cost: the review passes it failed, then
+how many findings it had. A class that fails passes on several nodes is work the pipeline
+keeps paying a reviewer to find. The second table is the sharper form of the same thing: a
+rule or a spec line cited on more than one node. Each row there is a candidate for a check
+step, or for one more line in a role contract, so that the next node does not get that far.
+
+- **raised again** counts a finding the same step had already made on the same node,
+  against the same citation, on its pass before. It is the work being sent back and coming
+  back unfixed.
+- **dropped** lists what the controller refused and why. Many drops for one step mean its
+  contract or its model is not keeping to the format, or that the class list has no place
+  for something reviewers keep seeing.
+- **what people wrote when they sent work back** lists the reason given at each reopen and
+  each refusal at a gate. These are corrections no reviewing step made. One that recurs is
+  the same signal as a recurring finding, from further downstream.
+
+The sentences are not in this report, because they are not on the ledger. Each `found`
+event names the findings file and, per finding, the line it is on.
+
+Which class a finding belongs to is the reviewer's judgment, and two reviewers can file one
+defect under two classes. The citation is the steadier key, which is why the second table
+groups by it. A citation is matched as written, ignoring case and spacing: `§Invariants`
+and `slices/my-loans.md:14` are two citations even when they name one line.
+
+A ledger written before findings were recorded has none, and the command says so.
 
 ## Asking the graph
 

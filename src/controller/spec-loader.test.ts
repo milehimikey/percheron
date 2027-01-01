@@ -294,6 +294,16 @@ test("helpers: durations and argv splitting", () => {
   assert.deepEqual(splitArgv("   "), []);
 });
 
+test("findings.classes: a list of slugs loads; anything else is refused at its path", () => {
+  const ok = validateSpecDocument({ ...base(), findings: { classes: ["spec-fidelity", "test-honesty"] } }, { baseDir: repoRoot });
+  assert.deepEqual(errors(ok), []);
+  assert.deepEqual(ok.spec?.findings, { classes: ["spec-fidelity", "test-honesty"] });
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), findings: { classes: [] } }, { baseDir: repoRoot })), ["findings.classes"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), findings: { classes: ["Has Spaces"] } }, { baseDir: repoRoot })), ["findings.classes"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), findings: {} }, { baseDir: repoRoot })), ["findings.classes"]);
+  assert.deepEqual(paths(validateSpecDocument({ ...base(), findings: { classes: ["spec-fidelity"], severities: [] } }, { baseDir: repoRoot })), ["findings.severities"]);
+});
+
 test("decisions.classes: a list of slugs loads; anything else is refused at its path", () => {
   const ok = validateSpecDocument({ ...base(), decisions: { classes: ["naming", "field-shape"] } }, { baseDir: repoRoot });
   assert.deepEqual(errors(ok), []);

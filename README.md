@@ -45,6 +45,7 @@ percheron validate engagement.yaml
 percheron run      engagement.yaml            # drives until settled; resumable
 percheron status   engagement.yaml
 percheron report   engagement.yaml            # the scorecard: rework, cost, waits, a person's acts, per storyline
+percheron findings engagement.yaml            # what reviewers found, by class, and the rules cited on more than one node
 percheron reopen   engagement.yaml <node>... --reason "..." [--feedback "..."]   # un-escalate, one note for every node named
 percheron retry    engagement.yaml <node> --reason "..." [--at <step>]           # un-escalate onto the step it stopped at, or a named one
 percheron reject   engagement.yaml <node> --reason "..." [--feedback "..."]   # say no at a gate

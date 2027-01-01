@@ -79,6 +79,15 @@ Write `findings.md` (same format: `- [severity] <file:line> against <doc line or
 finding`, or `NO FINDINGS` + what you checked; the lines that answer `priorFindings` come
 first).
 
+If your facts include `findingClasses`, it lists the engagement's kinds of finding, and the
+format is `- [severity] [class] <file:line> against <doc line or rule>: finding`. Every
+finding names exactly one class, chosen by what kind of defect it is and never by how bad
+it is. The harness reads your file: a finding with no class, a class not on the list, or
+no citation is dropped and is not counted. If no class fits, use the nearest and say so in
+the finding; do not invent one. Write what a finding is held against as a citation, not a
+sentence, and when you raise an earlier finding again give it the same class and the same
+citation.
+
 Final message is exactly one JSON object:
 - `{"exit":"done","summary":"..."}`: no blocker/major findings (minor and model-gap only is done).
 - `{"exit":"failed","summary":"..."}`: at least one blocker or major finding.

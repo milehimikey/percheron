@@ -63,6 +63,12 @@ right: an input the spec never names rejected as bad, a value the spec leaves op
 code. It never fails the node. It exists so the human at the gate sees that the spec owes a
 delta when the code merges, instead of an audit finding it later.
 
+When the spec declares `findings.classes`, a finding also names one of those classes, in
+brackets after the severity. The controller reads the file at exit and puts each finding's
+structure on the ledger, which is what `percheron findings` counts. A finding with no
+class, an undeclared class or no citation is dropped there and named as dropped. That rule
+used to be a sentence in this contract; it is now something the controller does.
+
 Each finding names both ends: the code line and the spec line or rule it is held against.
 Two more kinds of line can open the file. A `note-conflict` says that a person's reopen
 note and the node's own spec disagree, quoting both; the note still wins for the node, but
