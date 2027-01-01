@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, writeControllerFile, writePidFile } from "./pidfile.js";
+import { controllerAtWork, controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, writeControllerFile, writePidFile } from "./pidfile.js";
 import type { LedgerEventRecord } from "./contracts/ledger.js";
 
 test("pid file: written, read back while alive, stale when the pid is dead, absent after remove", async () => {
@@ -63,4 +63,30 @@ test("liveClaims: the last claim on each node, while it has not lapsed or been g
   ];
   assert.deepEqual(liveClaims(events, now), [{ controller: "controller-1", nodes: ["a"] }, { controller: "controller-4", nodes: ["c"] }]);
   assert.deepEqual(liveClaims([], now), []);
+});
+
+test("controller at work: a file ledger answers from the pid file, and a stale or own pid is nobody", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "percheron-pid-"));
+  assert.equal(await controllerAtWork(dir, "eng"), null, "no file");
+  await writePidFile(join(dir, "controller-eng.pid"), process.pid);
+  assert.match((await controllerAtWork(dir, "eng", { remote: false, self: 1 })) ?? "", new RegExp(`pid ${process.pid}`));
+  assert.equal(await controllerAtWork(dir, "eng"), null, "this process is not another controller");
+  assert.equal(await controllerAtWork(dir, "other", { remote: false, self: 1 }), null, "another engagement's controller does not count");
+  await writeFile(join(dir, "controller-eng.pid"), "999999999\n");
+  assert.equal(await controllerAtWork(dir, "eng", { remote: false, self: 1 }), null, "a dead pid");
+});
+
+test("controller at work: a remote ledger answers from this host's files and from claims that have not lapsed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "percheron-pid-"));
+  const now = Date.parse("2026-12-01T10:00:00Z");
+  const claim = (until: string): LedgerEventRecord =>
+    ({ at: "2026-12-01T09:59:30Z", event: { kind: "claimed", nodeKey: "n1", by: "ctl-a", until } }) as unknown as LedgerEventRecord;
+  assert.equal(await controllerAtWork(dir, "eng", { remote: true, events: [], now }), null);
+  assert.match((await controllerAtWork(dir, "eng", { remote: true, events: [claim("2026-12-01T10:00:30Z")], now })) ?? "", /ctl-a: 1/);
+  assert.equal(await controllerAtWork(dir, "eng", { remote: true, events: [claim("2026-12-01T09:59:59Z")], now }), null, "a lapsed claim");
+  // Another container's file alone does not refuse: it cannot be checked from here.
+  await writeControllerFile(controllerFilePath(dir, "eng", "c0ffee", 1), "c0ffee", 1);
+  assert.equal(await controllerAtWork(dir, "eng", { remote: true, events: [], host: "host-a", now }), null);
+  await writeControllerFile(controllerFilePath(dir, "eng", "host-a", process.pid), "host-a", process.pid);
+  assert.match((await controllerAtWork(dir, "eng", { remote: true, events: [], host: "host-a", self: 1, now })) ?? "", /running on this host/);
 });

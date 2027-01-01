@@ -196,10 +196,12 @@ Both restart when a human reopens the node. Spend does not.
   which the process is killed. Hitting one is reported as a `failed` exit with a named
   violation, which the retry receives as feedback.
 
-**Concurrency** is `scheduling.maxConcurrent`: the number of nodes that may be live and
-unparked at once. A node counts from the tick it enters the pipeline, one tick before its
-first task exists. Parked nodes do not count. Within a node, a parallel group dispatches
-all its members at once.
+**Concurrency** is `scheduling.maxConcurrent`: a node starts, or comes back from `retry`,
+only while fewer than that many nodes are live and unparked. A node counts from the tick
+it enters the pipeline, one tick before its first task exists. Parked nodes do not count.
+A node that leaves a gate does not wait for a place, so when several gates clear together
+more than `maxConcurrent` nodes can be live for a while. Within a node, a parallel group
+dispatches all its members at once.
 
 **Re-runs** are `retryUnrelated` on a check step. A test suite shared by many slices fails
 for reasons that are nobody's: a test container that did not come up in time, a port in use.
@@ -465,7 +467,15 @@ cause in the provider's world, or accept that this run will not build it.
 
 ## Reopen, retry, reject and accept
 
-All four are run with the controller stopped.
+All four are run with the controller stopped, and each refuses while one is at work on the
+engagement: it names the controller and changes nothing. `percheron stop <spec>` first,
+give the command, then `percheron run <spec>` again. The agents keep working while the
+controller is stopped. `run --once` is refused the same way when the ledger is a file.
+
+The reason is the ledger in a file. Each process reads it, changes it and writes it back
+whole, so a command given during a run can be written over by the controller's next
+write. That happened once before the commands refused: a sign-off was recorded and the
+node stayed parked.
 
 `percheron reopen <spec> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]`
 takes a node back to the entry step in a new generation. Rounds and hops start at zero.
@@ -586,7 +596,9 @@ controller. The sandbox adapter pushes the merged branch, so an open pull reques
 ## Decisions and rulings
 
 Decisions appear when a pipeline step lists `decision` under `produces`. Rule on them with
-the controller stopped.
+the controller stopped: `rule`, `rule-batch`, `precedent-add` and `precedent-retire` refuse
+while one is at work, in this engagement or in an earlier one the ruling lands in. Nothing
+is recorded when any of them refuses. `--dry-run` is always allowed.
 
 `percheron decisions <spec>` prints the review queue: decisions no one has ruled on,
 ordered by how hard each is to undo, then by how many nodes were handed it, then by how
@@ -856,9 +868,16 @@ Three limits to know:
 - Each controller needs the node's workspace. Two controllers on different machines do
   not share a filesystem, so a node started on one machine and taken over on another
   needs an adapter whose workspaces live somewhere both can reach.
-- The holder of a claim writes without further conditions. A controller that stalls for
-  longer than its claim while still mid-write can overlap with its successor.
-- `reopen`, `reject`, `accept` and `rule` are still run with the controllers stopped.
+- The holder of a claim writes without further conditions. Two controllers stay apart
+  while the time one takes over a single node in a tick, plus the difference between
+  their clocks, is at most half a claim's life: 30 seconds with the default. Past that a
+  stalled controller can overlap with its successor. Controllers on different machines
+  therefore need their clocks kept together. [The formal model](model.md) checks this.
+- `reopen`, `retry`, `reject`, `accept` and the ruling commands are still run with the
+  controllers stopped, and they refuse otherwise. With a remote ledger they see a
+  controller on this host by its file and one anywhere by a claim that has not lapsed. A
+  controller elsewhere that holds no node at that moment is not seen, and one that was
+  killed holds its nodes for up to a minute more.
 
 **Who is running.** With a remote ledger nothing refuses a second `run`: the claims keep
 controllers apart, and a pid means nothing between containers, where every controller is

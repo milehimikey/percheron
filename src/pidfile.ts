@@ -132,3 +132,34 @@ export function liveClaims(events: readonly LedgerEventRecord[], now = Date.now(
   }
   return [...held.entries()].map(([controller, nodes]) => ({ controller, nodes: nodes.sort() })).sort((a, b) => a.controller.localeCompare(b.controller));
 }
+
+/**
+ * Whether a controller is at work on this engagement, said in words, or null
+ * when none is. The commands that change a node from outside a run (`accept`,
+ * `reject`, `reopen`, `retry`, `rule`, the standing rules) ask this first and
+ * refuse: a ledger in a file is read, changed and written back whole by each
+ * process, so a command given during a run can be written over by the
+ * controller's next write.
+ *
+ * With a ledger in a file the pid file answers. With a remote ledger it is a
+ * controller's file on this host, or a claim on the ledger that has not
+ * lapsed, which holds across machines. A file from another host cannot be
+ * checked from here and does not refuse on its own: a container that is gone
+ * would otherwise refuse for good.
+ */
+export async function controllerAtWork(
+  stateDir: string,
+  engagement: string,
+  opts: { remote: boolean; events?: readonly LedgerEventRecord[]; host?: string; self?: number; now?: number } = { remote: false },
+): Promise<string | null> {
+  const self = opts.self ?? process.pid;
+  if (!opts.remote) {
+    const pid = await readPidFile(join(stateDir, `controller-${engagement}.pid`));
+    return pid === null || pid === self ? null : `a controller running (pid ${pid})`;
+  }
+  const here = (await controllerFiles(stateDir, engagement, opts.host)).filter((c) => c.here && c.pid !== self);
+  if (here.length) return `${here.length} controller(s) running on this host (pid ${here.map((c) => c.pid).join(", ")})`;
+  const holding = liveClaims(opts.events ?? [], opts.now);
+  if (holding.length) return `${holding.length} controller(s) holding nodes (${holding.map((h) => `${h.controller}: ${h.nodes.length}`).join(", ")})`;
+  return null;
+}

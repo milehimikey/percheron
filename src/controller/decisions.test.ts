@@ -711,6 +711,22 @@ test("claims: a controller that stops on purpose gives its nodes back at once", 
   assert.equal(adapter.for("a").length, 1, "the work the first controller started was continued, not started again");
 });
 
+test("claims: a controller that stops gives back only what is still its own, and never writes over another's claim", async () => {
+  const adapter = new DecidingAdapter(await mkdtemp(join(tmpdir(), "percheron-claims-")));
+  const ledger = new SharedLedger();
+  const first = new Controller(spec(), { provider, adapters: { fake: adapter }, observers: {}, ledger, log: () => {}, claims: { id: "first", ttlMs: 60_000 } });
+  await first.plan();
+  await first.tick(); // claims a and c
+  // As if first had stalled past its claim on a, and second had taken the node: first still believes it holds it.
+  const until = new Date(Date.now() + 60_000).toISOString();
+  await ledger.append({ kind: "claimed", nodeKey: "a", by: "second", until });
+  await first.shutdown();
+  const lastClaim = (node: string) => ledger.of("claimed").filter((e) => e.nodeKey === node).at(-1)!;
+  assert.deepEqual([lastClaim("a").by, lastClaim("a").until], ["second", until], "a release over second's claim would have let a third controller take a node that is held");
+  assert.equal(lastClaim("c").by, "first");
+  assert.ok(Date.parse(lastClaim("c").until) <= Date.now(), "the node that was still first's is given back");
+});
+
 /** a settles; its rerun (after an overrule) is held running; a second overrule reopens a again while that task is live. */
 async function reopenWhileRunning(guarantees?: Partial<AdapterGuarantees>) {
   const logs: string[] = [];

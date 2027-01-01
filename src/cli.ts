@@ -7,6 +7,7 @@
  *   percheron status   <engagement.yaml> [--json]
  *   percheron report   <engagement.yaml> [--nodes] [--json]
  *   percheron findings <engagement.yaml> [--json]
+ *   percheron trace <engagement.yaml> [--json] [--out <dir>]
  *   percheron reopen   <engagement.yaml> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]
  *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
@@ -47,6 +48,7 @@ import { readFile } from "node:fs/promises";
 import { flakyTests } from "./controller/flakes.js";
 import { formatMs, scorecard, type Rollup } from "./controller/scorecard.js";
 import { findingsReport } from "./controller/findings.js";
+import { traceConfig, traceModule, traceOf } from "./controller/trace.js";
 import { checkBasis, isStale, type BasisCheck } from "./controller/basis.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -61,7 +63,7 @@ import { formatRoleGuarantees } from "./controller/guarantees.js";
 import { formatRows, graphAsk, graphQuestions } from "./graph.js";
 import { selftestPlan, selftestReport, type SelftestPlan } from "./selftest.js";
 import type { NodePipelineState } from "./contracts/ledger.js";
-import { controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, stopPid, writeControllerFile, writePidFile } from "./pidfile.js";
+import { controllerAtWork, controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, stopPid, writeControllerFile, writePidFile } from "./pidfile.js";
 import { buildRuntime, type Runtime } from "./run.js";
 import { parseReviewFile, reviewTemplate } from "./controller/review-file.js";
 
@@ -72,16 +74,17 @@ const USAGE = [
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron report   <engagement.yaml> [--nodes] [--json]   (the scorecard, from the ledger: cost, rework, waits and a person's acts, per group and in total; --nodes adds a row per node)",
   "  percheron findings <engagement.yaml> [--json]   (what reviewing steps found, by class; the rules cited on more than one node; what people wrote when they sent work back)",
-  "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; controller stopped)",
-  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; controller stopped)",
-  "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; controller stopped)",
-  "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
+  "  percheron trace <engagement.yaml> [--json] [--out <dir>]   (the ledger as the formal model in model/ reads it; --out writes the files model/check.sh gives to the model checker)",
+  "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; refused while a controller runs)",
+  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; refused while a controller runs)",
+  "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; refused while a controller runs)",
+  "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; refused while a controller runs)",
   "  percheron decisions <engagement.yaml> [--all] [--stale] [--json] [--template]   (the review queue; --all includes ruled and superseded; --stale lists decisions, ruled or not, whose cited basis no longer reads as it did; --template prints a review file to fill in)",
-  "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; controller stopped)",
-  "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (controller stopped)",
+  "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; refused while a controller runs)",
+  "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (refused while a controller runs)",
   "  percheron precedents <engagement.yaml> [--json]          (rules in force, and how rulings have gone per decision class)",
-  "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--every-class] [--from <decision-id>] [--by <name>]   (a standing rule; --every-class lets a decision of any class be filed under it; controller stopped)",
-  "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (controller stopped)",
+  "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--every-class] [--from <decision-id>] [--by <name>]   (a standing rule; --every-class lets a decision of any class be filed under it; refused while a controller runs)",
+  "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (refused while a controller runs)",
   "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
   "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
   "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
@@ -214,6 +217,8 @@ async function run(file: string, args: string[]): Promise<number> {
     return 0;
   }
   if (args.includes("--once")) {
+    // One tick is a writer like any other: with a ledger in a file it does not run beside a controller.
+    if (!rt.spec.ledger && (await refusedWhileRunning(rt, "run --once", file))) return 1;
     const progressed = await rt.controller.tick();
     const s = await rt.controller.summary();
     process.stdout.write(JSON.stringify({ progressed, ...s }, null, 2) + "\n");
@@ -255,6 +260,23 @@ async function run(file: string, args: string[]): Promise<number> {
 
 function pidFile(stateDir: string, name: string): string {
   return join(stateDir, `controller-${name}.pid`);
+}
+
+/**
+ * The commands that change a node from outside a run are refused while a
+ * controller is at work on the engagement. True when `what` was refused; the
+ * reason has been printed.
+ */
+async function refusedWhileRunning(rt: Runtime, what: string, specFile?: string): Promise<boolean> {
+  const remote = !!rt.spec.ledger;
+  const busy = await controllerAtWork(rt.stateDir, rt.spec.name, remote ? { remote, events: (await rt.ledger.load()).events } : { remote });
+  if (busy === null) return false;
+  process.stderr.write(
+    `percheron: ${what} refused: ${rt.spec.name} has ${busy}. \`percheron stop${specFile ? ` ${specFile}` : ""}\` it first, then run this again` +
+      (remote ? "; a controller that was killed holds its nodes for up to a minute more" : "") +
+      "\n",
+  );
+  return true;
 }
 
 async function stop(file: string): Promise<number> {
@@ -452,6 +474,48 @@ async function report(file: string, args: string[]): Promise<number> {
  * nothing: no provider, no adapter. The sentences are not here; each finding's
  * file and line are on its `found` event.
  */
+/**
+ * The ledger as `model/Node.tla` reads it. Checking it against the model is
+ * the model checker's work (`model/check.sh trace <spec>`); this only writes
+ * what it is given.
+ */
+async function trace(file: string, args: string[]): Promise<number> {
+  const rt = await buildRuntime(file, { log: () => {} });
+  const t = traceOf(rt.spec, (await rt.ledger.load()).events);
+  const outAt = args.indexOf("--out");
+  if (outAt >= 0) {
+    const dir = args[outAt + 1];
+    if (!dir || dir.startsWith("--")) {
+      process.stderr.write("percheron: trace: --out needs a directory\n");
+      return 2;
+    }
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "TraceRun.tla"), traceModule(t));
+    await writeFile(join(dir, "TraceRun.cfg"), traceConfig(TRACE_PROPERTIES));
+    await writeFile(join(dir, "TraceRun.events.json"), JSON.stringify({ events: t.events.map(({ deps: _deps, ...e }) => e), unfollowed: t.respec?.unfollowed ?? [], respecAt: t.respec?.seq ?? null }));
+  }
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify(t, null, 2) + "\n");
+    return 0;
+  }
+  const count = (k: string) => t.events.filter((e) => e.k === k).length;
+  process.stdout.write(
+    `${t.engagement}: ${t.events.length} event(s) about ${t.nodes.length} node(s) on their way through ${t.steps.join(" -> ")}\n` +
+      `  ${["dispatched", "exited", "check", "gate-parked", "gate-cleared", "gate-rejected", "escalated", "reopened", "put-back"].map((k) => `${k} ${count(k)}`).join(" · ")}\n` +
+      (t.respec
+        ? `  the pipeline was changed at ledger event ${t.respec.seq} (${t.respec.at}): the trace begins there, and ${t.respec.unfollowed.length} node(s) that had already started are not followed until they are sent back to the beginning\n`
+        : "") +
+      (t.foreign.length
+        ? `  ${t.foreign.length} event(s) name a step this pipeline does not have (${[...new Set(t.foreign.map((f) => f.step))].join(", ")}): the spec was changed after they were written, and the model will stop at the first, event ${t.foreign[0]!.seq}\n`
+        : "") +
+      (outAt >= 0 ? `  written to ${args[outAt + 1]}\n` : "  to check it against the model: model/check.sh trace <engagement.yaml>\n"),
+  );
+  return 0;
+}
+
+/** The properties of Node.tla a recorded ledger is held to. */
+const TRACE_PROPERTIES = ["TypeOK", "BoundedRounds", "BoundedHops", "BoundedWork", "ComesToRest", "IrreversibleBehindGate"];
+
 async function findings(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
   const { events } = await rt.ledger.load();
@@ -583,6 +647,7 @@ async function reopen(file: string, args: string[]): Promise<number> {
     return 2;
   }
   const rt = await buildRuntime(file);
+  if (await refusedWhileRunning(rt, "reopen", file)) return 1;
   const feedback = args.includes("--clear-feedback") ? null : flag(args, "--feedback");
   const by = flag(args, "--by");
   const done = await rt.controller.reopenMany(nodes, reason, {
@@ -603,6 +668,7 @@ async function retry(file: string, args: string[]): Promise<number> {
     return 2;
   }
   const rt = await buildRuntime(file);
+  if (await refusedWhileRunning(rt, "retry", file)) return 1;
   const from = flag(args, "--at");
   const at = await rt.controller.retry(node, reason, flag(args, "--by"), from ? { at: from } : {});
   process.stdout.write(`${rt.spec.name}: ${node} is back at ${at}; \`percheron run\` continues from there\n`);
@@ -617,6 +683,7 @@ async function reject(file: string, args: string[]): Promise<number> {
     return 2;
   }
   const rt = await buildRuntime(file);
+  if (await refusedWhileRunning(rt, "reject", file)) return 1;
   const feedback = flag(args, "--feedback");
   await rt.controller.rejectGate(node, reason, feedback === undefined ? {} : { feedback });
   // Say where the node went: `reject` reads as "send back", and the usual route is `escalate`.
@@ -639,6 +706,7 @@ async function accept(file: string, args: string[]): Promise<number> {
     return 2;
   }
   const rt = await buildRuntime(file);
+  if (await refusedWhileRunning(rt, "accept", file)) return 1;
   const waiting = await rt.controller.awaitingSignOff();
   const keys = args.includes("--all") ? waiting.map((w) => w.nodeKey) : named;
   if (keys.length === 0) {
@@ -728,20 +796,26 @@ type RuleResult = Awaited<ReturnType<Runtime["controller"]["ruleMany"]>>;
  * a later stage does not have to know which stage made it. Every ruling is
  * checked in every engagement before any is written.
  */
-async function ruleAcross(rt: Runtime, inputs: RuleInputs, dryRun: boolean): Promise<Array<{ engagement: string; specFile?: string; res: RuleResult }>> {
+async function ruleAcross(rt: Runtime, inputs: RuleInputs, dryRun: boolean): Promise<Array<{ engagement: string; specFile?: string; res: RuleResult }> | null> {
   const groups = new Map<string, RuleInputs>();
   for (const input of inputs) {
     const owner = rt.upstream.find((u) => input.decision.startsWith(`${u.engagement}/`))?.engagement ?? rt.spec.name;
     groups.set(owner, [...(groups.get(owner) ?? []), input]);
   }
-  const targets: Array<{ engagement: string; specFile?: string; controller: Runtime["controller"]; dir: string; inputs: RuleInputs }> = [];
+  const targets: Array<{ engagement: string; specFile?: string; controller: Runtime["controller"]; dir: string; inputs: RuleInputs; rt: Runtime }> = [];
   for (const [engagement, group] of groups) {
     const up = rt.upstream.find((u) => u.engagement === engagement);
-    if (!up) targets.push({ engagement, controller: rt.controller, dir: rt.specDir, inputs: group });
+    if (!up) targets.push({ engagement, controller: rt.controller, dir: rt.specDir, inputs: group, rt });
     else {
       const urt = await buildRuntime(up.specFile);
-      targets.push({ engagement, specFile: up.specFile, controller: urt.controller, dir: urt.specDir, inputs: group });
+      targets.push({ engagement, specFile: up.specFile, controller: urt.controller, dir: urt.specDir, inputs: group, rt: urt });
     }
+  }
+  // Every engagement a ruling lands in is asked before any is written, so a refusal records nothing.
+  if (!dryRun) {
+    let refused = false;
+    for (const t of targets) refused = (await refusedWhileRunning(t.rt, "rule", t.specFile)) || refused;
+    if (refused) return null;
   }
   const out: Array<{ engagement: string; specFile?: string; res: RuleResult }> = [];
   for (const pass of dryRun ? [true] : [true, false]) {
@@ -773,6 +847,7 @@ async function ruleBatch(file: string, args: string[]): Promise<number> {
   const dryRun = args.includes("--dry-run");
   const rt = await buildRuntime(file);
   const results = await ruleAcross(rt, inputs, dryRun);
+  if (results === null) return 1;
   const all = results.flatMap((r) => r.res.rulings);
   const count = (o: string) => all.filter((r) => r.outcome === o).length;
   process.stdout.write(
@@ -807,7 +882,7 @@ async function rule(file: string, args: string[]): Promise<number> {
   const by = flag(args, "--by");
   const dryRun = args.includes("--dry-run");
   const rt = await buildRuntime(file);
-  const [across] = await ruleAcross(
+  const results = await ruleAcross(
     rt,
     [{
       decision: id,
@@ -820,7 +895,8 @@ async function rule(file: string, args: string[]): Promise<number> {
     }],
     dryRun,
   );
-  const { engagement, specFile, res } = across!;
+  if (results === null) return 1;
+  const { engagement, specFile, res } = results[0]!;
   process.stdout.write(`${dryRun ? "would record" : "recorded"} ${res.rulings[0]!.outcome} on ${id}\n`);
   if (res.rulings[0]!.outcome === "overrule") reportReopened(engagement, specFile, res, dryRun);
   return 0;
@@ -854,6 +930,7 @@ async function precedentAdd(file: string, args: string[]): Promise<number> {
   const from = args.flatMap((a, i) => (a === "--from" && args[i + 1] ? [args[i + 1] as string] : []));
   const by = flag(args, "--by");
   const rt = await buildRuntime(file);
+  if (await refusedWhileRunning(rt, "precedent-add", file)) return 1;
   const rule = await rt.controller.addStandingRule({ class: cls, statement: text, ...(from.length ? { from } : {}), ...(by ? { by } : {}), ...(args.includes("--every-class") ? { everyClass: true } : {}) });
   process.stdout.write(`standing rule ${rule.ref.id} is in force\n`);
   return 0;
@@ -867,6 +944,7 @@ async function precedentRetire(file: string, args: string[]): Promise<number> {
     return 2;
   }
   const rt = await buildRuntime(file);
+  if (await refusedWhileRunning(rt, "precedent-retire", file)) return 1;
   await rt.controller.retireRule(id, reason, flag(args, "--by"));
   process.stdout.write(`standing rule ${id} retired\n`);
   return 0;
@@ -888,6 +966,8 @@ async function main(argv: string[]): Promise<number> {
       return status(file, rest);
     case "report":
       return report(file, rest);
+    case "trace":
+      return trace(file, rest);
     case "findings":
       return findings(file, rest);
     case "reopen":
