@@ -11,7 +11,7 @@
  *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
  *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
- *   percheron decisions <engagement.yaml> [--all] [--json] [--template]
+ *   percheron decisions <engagement.yaml> [--all] [--stale] [--json] [--template]
  *   percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]
  *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --overrule-with "<text>" | --except) [--reason "<why>"] [--class-wide] [--by <name>] [--dry-run]
  *   percheron precedents <engagement.yaml> [--json]
@@ -47,6 +47,9 @@ import { readFile } from "node:fs/promises";
 import { flakyTests } from "./controller/flakes.js";
 import { formatMs, scorecard, type Rollup } from "./controller/scorecard.js";
 import { findingsReport } from "./controller/findings.js";
+import { checkBasis, isStale, type BasisCheck } from "./controller/basis.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { filedCases, type DispatchCase } from "./controller/cases.js";
 import { replayCase, replayLine, type ReplayReport } from "./controller/replay.js";
 import { createHash } from "node:crypto";
@@ -73,7 +76,7 @@ const USAGE = [
   "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; controller stopped)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; controller stopped)",
   "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; controller stopped)",
-  "  percheron decisions <engagement.yaml> [--all] [--json] [--template]   (the review queue; --all includes ruled and superseded; --template prints a review file to fill in)",
+  "  percheron decisions <engagement.yaml> [--all] [--stale] [--json] [--template]   (the review queue; --all includes ruled and superseded; --stale lists decisions, ruled or not, whose cited basis no longer reads as it did; --template prints a review file to fill in)",
   "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; controller stopped)",
   "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (controller stopped)",
   "  percheron precedents <engagement.yaml> [--json]          (rules in force, and how rulings have gone per decision class)",
@@ -647,12 +650,46 @@ async function accept(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
+const git = promisify(execFile);
+
+/**
+ * A reader of files as a node's work has them now: on the node's branch while
+ * that is ahead of this checkout, and in this checkout once the branch has
+ * been merged or is gone. Nothing is checked out; `git show` reads the text.
+ */
+function readerFor(branch: string | undefined): (path: string) => Promise<string | null> {
+  let ref: Promise<string> | undefined;
+  const settle = async (): Promise<string> => {
+    for (const name of branch ? [branch, `origin/${branch}`] : []) {
+      const known = await git("git", ["rev-parse", "--quiet", "--verify", `${name}^{commit}`]).then(() => true, () => false);
+      if (!known) continue;
+      const merged = await git("git", ["merge-base", "--is-ancestor", name, "HEAD"]).then(() => true, () => false);
+      return merged ? "HEAD" : name;
+    }
+    return "HEAD";
+  };
+  return async (path) => {
+    ref ??= settle();
+    return git("git", ["show", `${await ref}:${path}`], { maxBuffer: 32 * 1024 * 1024 }).then((r) => r.stdout, () => null);
+  };
+}
+
 async function decisions(file: string, args: string[]): Promise<number> {
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
-  const all = await rt.controller.decisions();
+  const listed = await rt.controller.decisions();
+  // How each decision's cited lines stand now. A superseded decision is nobody's to revisit.
+  const branches = new Map((await rt.ledger.load()).nodes.map((n) => [n.nodeKey, n.refs["branch"]]));
+  const readers = new Map<string, ReturnType<typeof readerFor>>();
+  const all: Array<(typeof listed)[number] & { basisNow: BasisCheck[]; stale: boolean }> = [];
+  for (const d of listed) {
+    if (!readers.has(d.originNode)) readers.set(d.originNode, readerFor(branches.get(d.originNode)));
+    const basisNow = d.status === "superseded" ? [] : await checkBasis(d.record, readers.get(d.originNode)!);
+    all.push({ ...d, basisNow, stale: isStale(basisNow) });
+  }
   const waitingNow = all.filter((d) => d.status === "in-force" && !d.orphaned);
-  const shown = args.includes("--all") ? all : waitingNow;
+  const staleNow = all.filter((d) => d.stale);
+  const shown = args.includes("--stale") ? staleNow : args.includes("--all") ? all : waitingNow;
   if (args.includes("--json")) {
     process.stdout.write(JSON.stringify(shown, null, 2) + "\n");
     return 0;
@@ -662,7 +699,7 @@ async function decisions(file: string, args: string[]): Promise<number> {
     return 0;
   }
   const orphaned = all.filter((d) => d.orphaned).length;
-  process.stdout.write(`${rt.spec.name}: ${waitingNow.length} decision(s) awaiting a ruling, ${all.length} on the ledger${orphaned ? `, ${orphaned} from nodes no longer in the plan` : ""}\n`);
+  process.stdout.write(`${rt.spec.name}: ${waitingNow.length} decision(s) awaiting a ruling, ${all.length} on the ledger${orphaned ? `, ${orphaned} from nodes no longer in the plan` : ""}${staleNow.length ? ` · ${staleNow.length} whose cited basis has changed since it was made (--stale)` : ""}\n`);
   for (const d of shown) {
     const r = d.record;
     process.stdout.write(
@@ -671,6 +708,11 @@ async function decisions(file: string, args: string[]): Promise<number> {
         `  Q: ${r.question}\n` +
         r.options.map((o) => `  ${o.id === r.choice ? "*" : " "} ${o.id}: ${o.text}`).join("\n") +
         `\n  basis: ${r.basis.map((b) => b.cite).join("; ")}\n` +
+        (r.wrongIf ? `  wrong if: ${r.wrongIf}\n` : "") +
+        d.basisNow
+          .filter((b) => b.standing !== "holds")
+          .map((b) => `  basis ${b.cite}: ${b.standing === "moved" ? "the line is now elsewhere in the file, unchanged" : b.standing === "gone" ? "the file is no longer there" : "the line no longer reads as it did when this was decided"}\n`)
+          .join("") +
         d.rulings.map((u) => `  ruled ${u.outcome} by ${u.ruledBy.id}${u.reason ? `: ${u.reason}` : ""}\n`).join(""),
     );
   }

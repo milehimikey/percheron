@@ -61,6 +61,7 @@ import {
   type DecisionState,
 } from "./decisions.js";
 import { parseFindings } from "./findings.js";
+import { pinBasis } from "./basis.js";
 import type {
   AcceptanceObserver,
   Ledger,
@@ -1614,7 +1615,7 @@ export class Controller {
     state: NodePipelineState,
     step: AgentStepSpec,
     artifacts: Artifact[],
-  ): Promise<{ records: DecisionRecord[]; dropped: string[]; withdrawn: string[] } | { failure: string } | null> {
+  ): Promise<{ records: DecisionRecord[]; dropped: string[]; withdrawn: string[]; unpinned?: string[] } | { failure: string } | null> {
     const artifact = artifacts.find((a) => a.kind === "decision");
     if (!artifact) return null;
     const { readFile } = await import("node:fs/promises");
@@ -1626,7 +1627,7 @@ export class Controller {
     const rules = this.precedentsInForce((await this.deps.ledger.load()).events)
       .filter((p) => p.authority === "standing")
       .map((p) => ({ id: p.ref.id, class: p.class, ...(p.everyClass ? { everyClass: true } : {}) }));
-    return normalizeDecisions(raw, {
+    const normal = normalizeDecisions(raw, {
       rules,
       engagement: this.spec.name,
       nodeKey: node.key,
@@ -1636,10 +1637,26 @@ export class Controller {
       ...(this.spec.decisions?.classes ? { classes: this.spec.decisions.classes } : {}),
       now: new Date().toISOString(),
     });
+    // Pin what each decision cites, as the step left it. A pin that cannot be taken is only a pin not taken.
+    try {
+      const adapter = this.workAdapter();
+      const ws = await adapter.provisionWorkspace(node.key, {
+        ...(state.refs["branch"] ? { branch: state.refs["branch"] } : {}),
+        ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
+      });
+      const read = async (path: string): Promise<string | null> => {
+        const res = await adapter.exec(ws, ["cat", "--", path]);
+        return res.exitCode === 0 ? res.stdout : null;
+      };
+      const { records, missing } = await pinBasis(normal.records, read);
+      return { ...normal, records, ...(missing.length ? { unpinned: missing } : {}) };
+    } catch {
+      return normal;
+    }
   }
 
   /** Store one step's batch. Versions are settled against what the ledger already holds. */
-  private async recordDecisions(node: WorkNode, step: AgentStepSpec, harvest: { records: DecisionRecord[]; dropped: string[]; withdrawn: string[] }): Promise<void> {
+  private async recordDecisions(node: WorkNode, step: AgentStepSpec, harvest: { records: DecisionRecord[]; dropped: string[]; withdrawn: string[]; unpinned?: string[] }): Promise<void> {
     const { events } = await this.deps.ledger.load();
     const index = foldDecisions(events);
     // A withdrawal counts only for an unruled decision this same step made.
@@ -1657,6 +1674,7 @@ export class Controller {
       decisions: stored,
       ...(dropped.length ? { dropped } : {}),
       ...(withdrawn.length ? { withdrawn } : {}),
+      ...(harvest.unpinned?.length ? { unpinned: harvest.unpinned } : {}),
     });
     // A decision that only applies a standing rule is filed under that rule, out of the review queue.
     const filed = stored.filter((d) => d.applies);

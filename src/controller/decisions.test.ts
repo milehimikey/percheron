@@ -80,7 +80,13 @@ class DecidingAdapter implements Adapter {
     this.cancelled.push(ref.id);
     this.held.delete(ref.id);
   }
-  async exec(_ws: WorkspaceRef, _command: string[]) {
+  /** path → text, for a workspace that has files: what `cat` of a cited file gives. */
+  files = new Map<string, string>();
+  async exec(_ws: WorkspaceRef, command: string[]) {
+    if (command[0] === "cat" && this.files.size) {
+      const text = this.files.get(command.at(-1)!);
+      return { exitCode: text === undefined ? 1 : 0, stdout: text ?? "", stderr: "", durationMs: 0 };
+    }
     return { exitCode: 0, stdout: "", stderr: "", durationMs: 0 };
   }
   for(nodeKey: string) {
@@ -853,4 +859,27 @@ test("a standing rule written for every class takes a decision of another class;
   assert.equal(ledger.of("decided").find((e) => e.nodeKey === "a")!.dropped!.length, 1);
   const handed = (await controller.precedents()).precedents.find((p) => p.ref.id === wide.ref.id)!;
   assert.equal(handed.everyClass, true);
+});
+
+test("a decision's cited lines are pinned as the step left them, what would prove it wrong is kept, and a later agent is handed that", async () => {
+  const { adapter, ledger, settle } = await setup();
+  adapter.files.set("docs/model.md", ["# Model", ...Array.from({ length: 10 }, () => ""), "  Loan ids appear in emails to members.  "].join("\n"));
+  const decision = JSON.parse(idFormat("uuid"))[0];
+  adapter.decisionText.set("a", JSON.stringify([{ ...decision, basis: ["docs/model.md:12", "docs/model.md:99", "docs/gone.md:3", "constitution §4"], wrongIf: "  Staff have to read loan ids aloud.  " }]));
+  await settle();
+
+  const [decided] = ledger.of("decided").filter((e) => e.nodeKey === "a");
+  const record = decided!.decisions[0]!;
+  assert.equal(record.wrongIf, "Staff have to read loan ids aloud.");
+  assert.deepEqual(record.basis.map((b) => [b.cite, b.pin?.line]), [["docs/model.md:12", 12], ["docs/model.md:99", undefined], ["docs/gone.md:3", undefined], ["constitution §4", undefined]]);
+  assert.match(record.basis[0]!.pin!.sha256, /^[0-9a-f]{16}$/);
+  assert.ok(!JSON.stringify(decided).includes("appear in emails"), "the cited line's text is not on the ledger");
+  assert.deepEqual(decided!.unpinned, [
+    "id-format: basis cites docs/model.md:99, and the file has no text on that line",
+    "id-format: basis cites docs/gone.md:3, and there is no such file",
+  ]);
+  assert.equal(decided!.dropped, undefined, "a citation that could not be pinned refuses nothing");
+
+  const handed = adapter.for("b")[0]!.context.facts["decisionsInForce"] ?? "";
+  assert.match(handed, /"wrongIf":\s*"Staff have to read loan ids aloud\."/);
 });
