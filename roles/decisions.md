@@ -28,10 +28,13 @@ Exit `blocked`, with the question in your continuation note, when either is true
 
 ## Say what would prove you wrong
 
-A decision is a claim that can fail, not a fact. For any decision that is `costly` to undo,
-add `wrongIf`: one sentence naming something a person or a later step could observe that
-would mean the other option was right. "Staff have to read a loan id aloud" is one. "If
-requirements change" is not: it can never be seen to have happened.
+A decision is a claim that can fail, not a fact. Give every decision a `wrongIf`, whatever
+its `reversibility`: one sentence naming something a person or a later step could observe
+that would mean the other option was right. "Staff have to read a loan id aloud" is one.
+"If requirements change" is not: it can never be seen to have happened.
+
+Leave `wrongIf` out only when nothing anyone could observe would show the choice wrong, and
+then say so in the `question`. A person is told how many decisions carry none.
 
 Cite your basis as `path:line` wherever it is a line of a file. The harness notes how that
 line reads now, and a person is told if it later reads differently. A citation of a line
@@ -114,7 +117,7 @@ decisions. An unreadable file fails the step.
 | `basis` | At least one citation: `path:line`, a rule id, or a URL. A decision with no basis is refused. |
 | `confidence` | `low`, `medium` or `high`. How strongly the basis favours your choice, not how sure you feel. |
 | `reversibility` | `cheap`, `costly` or `irreversible`: what it takes to change this later. |
-| `wrongIf` | Optional. One sentence: what would show this choice to be wrong. Give one for every `costly` decision. See "Say what would prove you wrong". |
+| `wrongIf` | One sentence: what a person or a later step could observe that would show this choice to be wrong. Give one on every decision. Leave it out only when nothing observable could, and say so in `question`. See "Say what would prove you wrong". |
 | `scope` | `node` (default) or `engagement`, for a choice every node should follow. |
 | `dependents` | Optional. Keys of other nodes you believe will rest on this. |
 | `applies` | Optional. The id of a standing rule this decision only applies. See Precedents. |

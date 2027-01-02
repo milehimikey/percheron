@@ -158,10 +158,14 @@ force, and the ledger records exactly which versions each task was given.
 A decision is a claim that can fail, and the record says how. Each line of a file it cites
 is pinned when the decision is recorded: the controller keeps a hash of the line as it
 read then, and `percheron decisions --stale` lists every decision, ruled or not, whose
-cited line has since changed or gone. A decision may also say in a sentence what would
-show it to be wrong (`wrongIf`); that sentence is shown to the person who rules and handed
-on with the decision, so a later step that meets the condition can say so. Neither reruns
-anything. They tell a person which settled choices to look at again.
+cited line has since changed or gone. A decision also says in a sentence what would show
+it to be wrong (`wrongIf`): the contract asks for one on every decision, unless nothing
+observable could show the choice wrong, and then the decision's question says so. The
+sentence is shown to the person who rules and handed on with the decision, so a later step
+that meets the condition can say so. It is recorded and shown, never enforced: a decision
+without one is kept all the same, nothing routes on it, and `percheron report` counts the
+decisions that carry none. Neither the pin nor the sentence reruns anything. They tell a
+person which settled choices to look at again.
 
 A person rules on the record afterwards, in one of three ways:
 

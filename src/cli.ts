@@ -460,7 +460,7 @@ async function report(file: string, args: string[]): Promise<number> {
   out(`flow       lead time ${formatMs(t.medianLeadMs)} (median, first dispatch to done) · added up over every node: agents ${formatMs(t.agentMs)}, checks ${formatMs(t.checkMs)}, waiting at gates ${formatMs(t.gateWaitMs)}\n`);
   out(`cost       ${usd(t.usdPerDone)} per node done · rework ${usd(t.reworkUsd)} (${pct(t.usd ? t.reworkUsd / t.usd : null)} of spend)\n`);
   out(`autonomy   a person acted ${t.plannedTouches} time(s) as the pipeline asks and ${t.unplannedTouches} time(s) besides · ${per(t.nodesPerAssessment)} node(s) done per gate cleared\n`);
-  out(`decisions  ${card.decisions.ruled} ruled, ${card.decisions.overruled} overruled (${pct(card.decisions.overruleRate)}) · ${card.decisions.unruled} without a ruling\n`);
+  out(`decisions  ${card.decisions.ruled} ruled, ${card.decisions.overruled} overruled (${pct(card.decisions.overruleRate)}) · ${card.decisions.unruled} without a ruling · ${card.decisions.noWrongIf} that do not say what would prove them wrong\n`);
   out(`machinery  ${t.escalations} escalation(s) · ${t.flakes} flaky check run(s)\n`);
   if (card.groups.length) out(`\nby group\n${formatRows(card.groups.map(row), 40)}`);
   if (card.roles.length) {
