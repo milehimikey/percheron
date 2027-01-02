@@ -308,7 +308,7 @@ quality    first pass 43% of done · sent back 6 time(s) within a pass · 1 reru
 flow       lead time 58m (median, first dispatch to done) · added up over every node: agents 49m, checks 2h 41m, waiting at gates 1h 52m
 cost       $3.06 per node done · rework $8.12 (38% of spend)
 autonomy   a person acted 7 time(s) as the pipeline asks and 1 time(s) besides · 1.0 node(s) done per gate cleared
-decisions  0 ruled, 0 overruled (n/a) · 0 without a ruling
+decisions  0 ruled, 0 overruled (n/a) · 0 without a ruling · 0 that do not say what would prove them wrong
 machinery  0 escalation(s) · 1 flaky check run(s)
 ```
 
@@ -327,6 +327,7 @@ node, and `--json` gives everything, with times in milliseconds.
 | a person acted | As the pipeline asks: gates cleared and decisions confirmed. Besides: reopens, retries, refusals and overrules. A gate the controller clears itself (`decisions-ruled`) is nobody's act, and neither is a reopen the controller made, nor a gate the forge refused (`failedOn`). |
 | done per gate | Nodes taken to done for each gate a person cleared. With one merge per node this is 1.0. |
 | overruled | The overrule rate over every decision class; `percheron precedents` has it per class. |
+| do not say what would prove them wrong | Decisions standing with no `wrongIf`. A count for a person to read: nothing is refused or held on it. |
 
 A **group** is the larger piece of work a node is part of, as the provider knows it. For em
 it is the storyline a slice is declared in; in a work plan it is the node's `group`. It is
@@ -639,9 +640,10 @@ checkout-2026-11/place-hold/hold-expiry-unit  v1  [in-force]
   basis: slices/place-hold.md:31
 ```
 
-Where the agent gave one, a `wrong if:` line follows the basis: what would show the choice
-to be wrong. It is the agent's own sentence, kept so that the decision can be checked
-against what happens later.
+A `wrong if:` line follows the basis: what would show the choice to be wrong. It is the
+agent's own sentence, kept so that the decision can be checked against what happens later.
+The contract asks for one on every decision. A decision without one is kept and has no
+such line; `percheron report` says how many there are.
 
 `--stale` lists the decisions whose basis no longer reads as it did, whether or not anyone
 has ruled on them. When a decision is recorded, the controller pins each `path:line` it
