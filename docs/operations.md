@@ -227,7 +227,9 @@ reason is shown in `run --plan`.
 every step kind the spec uses, on the spec's own adapters, roles, models and ledger, with
 as many nodes at once as `scheduling.maxConcurrent` allows. Run it on a new machine, a new
 sandbox image or a new set of credentials before real work is dispatched. A fault found
-here costs a few cents; the same fault found by real work costs a round per node.
+here costs well under a dollar a node (60 cents for one node through an implementer, a
+reviewer and an opus critic, in January 2027); the same fault found by real work costs a
+round per node.
 
 What it keeps from the spec and what it replaces:
 
