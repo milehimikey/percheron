@@ -43,6 +43,22 @@ class LedgerStoreTest {
     }
 
     @Test
+    fun `an event comes back as it was written, whatever its kind and fields`() {
+        // The store reads `kind`, `nodeKey` and a ruling's decision id, and nothing else: what percheron adds to an event needs no change here.
+        val written =
+            listOf(
+                """{"kind":"check","nodeKey":"a","stepId":"probe","pass":true,"detail":"ok","ms":41000,"measures":{"mutants":38,"strength":85.3,"tiny":1.0E-7,"big":12345678901234,"neg":-2.5}}""",
+                """{"kind":"found","nodeKey":"a","stepId":"review","findings":[{"severity":"major","class":"security","at":"src/A.kt:12","against":"slice.md:40","line":3},{"severity":"model-gap","against":"rule 4","line":9}],"resolved":1,"noteConflicts":0,"dropped":["line 5: no class"],"source":{"ref":"review/findings.md","sha256":"abab"}}""",
+                """{"kind":"found","nodeKey":"a","stepId":"critique","findings":[]}""",
+                """{"kind":"decided","nodeKey":"a","stepId":"implement","decisions":[{"ref":{"kind":"decision","id":"eng/a/order","version":"1"},"wrongIf":"the spec says “otherwise”","basis":[{"cite":"docs/x.md:3","pin":{"line":3,"sha256":"cdcd"}}]}],"dropped":[],"withdrawn":["old"],"unpinned":["order: docs/gone.md:99"]}""",
+                """{"kind":"a-kind-not-yet-invented","nodeKey":"a","anything":{"nested":[1,null,true]}}""",
+            )
+        written.forEach { written(ledger.append("eng", tree(it), null)) }
+
+        assertEquals(written.map(::tree), ledger.load("eng").events.map { it["event"] })
+    }
+
+    @Test
     fun `a conditional write loses to an earlier write on its node and is told where the ledger stands`() {
         val read = ledger.load("eng").position
         written(ledger.append("eng", tree("""{"kind":"claimed","nodeKey":"a","by":"c1"}"""), Condition("a", read)))
