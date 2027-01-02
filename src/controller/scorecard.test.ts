@@ -161,7 +161,8 @@ test("scorecard: cost per role, dearest first", () => {
 });
 
 test("scorecard: rulings count for the node that made the decision; a gate the controller clears is nobody's act", () => {
-  const decision = (key: string) => ({
+  const decision = (key: string, wrongIf?: string) => ({
+    ...(wrongIf ? { wrongIf } : {}),
     ref: { kind: "decision" as const, id: `eng/shape/${key}`, version: "1" },
     key,
     class: "naming",
@@ -186,7 +187,7 @@ test("scorecard: rulings count for the node that made the decision; a gate the c
   });
   const c = scorecard({
     events: [
-      at(0, { kind: "decided", nodeKey: "shape", stepId: "shape", decisions: [decision("one"), decision("two"), decision("three")] } as unknown as LedgerEvent),
+      at(0, { kind: "decided", nodeKey: "shape", stepId: "shape", decisions: [decision("one", "Staff have to read an id aloud."), decision("two"), decision("three")] } as unknown as LedgerEvent),
       at(1, { kind: "ruled", ruling: ruling("one", "confirm") } as unknown as LedgerEvent),
       at(2, { kind: "ruled", ruling: ruling("two", "overrule") } as unknown as LedgerEvent),
       at(3, { kind: "ruled", ruling: ruling("three", "confirm", "standing-rule") } as unknown as LedgerEvent),
@@ -202,6 +203,7 @@ test("scorecard: rulings count for the node that made the decision; a gate the c
   assert.deepEqual(c.groups, [], "no node has a group, so there is nothing to add up by");
   assert.equal(c.decisions.ruled, 2);
   assert.equal(c.decisions.overruleRate, 0.5);
+  assert.equal(c.decisions.noWrongIf, 2, "a decision that does not say what would prove it wrong is counted, and kept");
 });
 
 test("scorecard: a ledger whose checks carry no duration says so, and does not say zero", () => {
