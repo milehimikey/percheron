@@ -182,6 +182,7 @@ percheron replay engagement.yaml case-a.json case-b.json --model sonnet,opus --r
 | `--model <model>[,<model>...]` | Each model is a binding on the adapter the case's role is bound to. May be given more than once. One model alone is the plain replay above. |
 | `--binding <adapter>[/<model>]` | A binding that names its adapter: an id under the spec's `adapters`, whose block there is the adapter's settings. The model is everything after the first slash, in that adapter's own words, so it may hold slashes and colons. Without a model the adapter uses its default. May be given more than once, and alongside `--model`. |
 | `--repeat <n>` | Run every case under every binding `n` times. Default 1. One run says little about a model: agents vary from run to run. |
+| `--max-usd <n>` | A ceiling in dollars over the whole comparison. See below. |
 | `--seed <n>` | The number the order of runs is drawn from. Default: a new one each time, printed and kept in the comparison. Give one to get the same order again. |
 
 Each case under each binding, each time, is one replay as described above, in its own
@@ -191,7 +192,27 @@ is shuffled anew for every case, so no binding is always the one that runs first
 while the machine is busiest, and the order used is printed and kept.
 
 It costs cases × bindings × repeats agent runs, each capped by its case's own limits.
-There is no ceiling over the whole comparison: multiply before you start.
+Before the first run the log says the worst case: every run at its case's task limit in
+dollars.
+
+`--max-usd <n>` puts a ceiling over all of it:
+
+- If the first run's own task limit is over the ceiling, nothing is started and the
+  command says so.
+- Before each later run, what is counted so far plus that run's task limit is compared
+  with the ceiling. The first run that could pass it is not started, and neither is any
+  run after it. Each is a `not run` row that says the ceiling stopped it, and the command
+  exits 1.
+- What is counted is the spend each run reported. A run that reported none is counted at
+  its task limit, the most it was allowed, and the output names the binding as one the
+  ceiling could not be kept for. A zero is never assumed.
+- A case with no dollar limit of its own cannot be run under a ceiling: nothing bounds
+  one run of it. Give the engagement `policy.budgets.perTask.usd` before recording cases
+  you mean to compare.
+
+The ceiling is as good as each adapter's hold on a task's own limit: see `budgetUsd`
+under [Guarantees](spec-reference.md#guarantees). It counts agent spend only. Without
+`--max-usd` there is no ceiling over the comparison.
 
 Every binding is resolved to an adapter before the first run, and a binding whose adapter
 cannot replay stops the comparison there, before anything is spent. A replay refused once
@@ -222,7 +243,9 @@ seconds are the agent's run, without the checks. seed 1804289383. comparison /re
 `--json` prints the same thing as data, and `<stateDir>/replays/comparison-<stamp>.json`
 keeps it: the seed, the bindings, and per case the order run and one row per run with
 `passed`, `usd`, `turns`, `seconds` (`null` where not reported), `failed`, `why` and the
-path of the run's own report. A plain replay (one binding, once) prints and returns what
+path of the run's own report. With `--max-usd` it also has `ceiling`: the ceiling, the
+worst case, what was counted, the bindings that reported no spend and how many runs were
+not started. A plain replay (one binding, once) prints and returns what
 it always did: the list of reports.
 
 Replay runs only on an adapter that declares `detachedWorkspaces`, which today is

@@ -22,7 +22,7 @@
  *   percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]
  *   percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]
  *   percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]
- *   percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--keep] [--json]
+ *   percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]
  *
  * validate: static spec validation — ok/issues with severity, exact field path
  *   and the fixing action. Exit 0 ok (warnings allowed), 1 errors, 2 usage.
@@ -93,7 +93,7 @@ const USAGE = [
   "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
   "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
   "  percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]   (the dispatches on record, each with the file that says what the agent was given; --escalated keeps those of nodes that escalated afterwards)",
-  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; only an adapter that declares detachedWorkspaces, today local-subagent)",
+  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; --max-usd is a ceiling over all of them: a run that could pass it, and every run after, is not started; only an adapter that declares detachedWorkspaces, today local-subagent)",
   "",
 ].join("\n");
 
@@ -638,7 +638,7 @@ function flags(args: string[], name: string): string[] {
  * nothing to check is not a failure), 1 when one did or was refused.
  */
 async function replay(file: string, args: string[]): Promise<number> {
-  const files = positional(file, args, ["--contract", "--model", "--binding", "--repeat", "--seed"]);
+  const files = positional(file, args, ["--contract", "--model", "--binding", "--repeat", "--seed", "--max-usd"]);
   if (files.length === 0) {
     process.stderr.write(USAGE);
     return 2;
@@ -656,6 +656,9 @@ async function replay(file: string, args: string[]): Promise<number> {
   };
   const repeat = whole("--repeat", 1) ?? 1;
   const seed = whole("--seed", 0) ?? Math.floor(Math.random() * 2 ** 31);
+  const ceilingText = flag(args, "--max-usd");
+  if (ceilingText !== undefined && !(/^\d+(\.\d+)?$/.test(ceilingText) && Number(ceilingText) > 0)) throw new Error(`replay: --max-usd takes a number of dollars above zero, not "${ceilingText}"`);
+  const maxUsd = ceilingText === undefined ? undefined : Number(ceilingText);
   const json = args.includes("--json");
   const rt = await buildRuntime(file, { log: () => {}, alsoAdapters: bindings.flatMap((b) => (b.adapter ? [b.adapter] : [])) });
   const cases: Array<{ c: DispatchCase; file: string; sha256: string }> = [];
@@ -681,6 +684,7 @@ async function replay(file: string, args: string[]): Promise<number> {
     dirFor: (c, id) => join(rt.stateDir, "replays", `${c.node}-${c.step}-${id}`),
     repeat,
     seed,
+    ...(maxUsd !== undefined ? { maxUsd } : {}),
     ...(contractFile ? { contract: contractFile } : {}),
     ...(args.includes("--keep") ? { keep: true } : {}),
     log: (l) => process.stderr.write(`[percheron] replay ${l}\n`),
@@ -695,8 +699,16 @@ async function replay(file: string, args: string[]): Promise<number> {
     },
   });
   const failed = comparison.cases.some((c) => c.rows.some((r) => r.passed === false || r.refused));
+  const kept = comparison.ceiling;
+  const ceilingLines = kept
+    ? [
+        `ceiling $${kept.maxUsd.toFixed(2)}: $${kept.countedUsd.toFixed(2)} counted, worst case was $${kept.worstCaseUsd.toFixed(2)}${kept.notStarted ? `; ${kept.notStarted} run(s) NOT STARTED` : ""}`,
+        ...(kept.unreported.length ? [`the ceiling could not be kept for ${kept.unreported.join(", ")}: spend was not reported, so each such run was counted at its task limit`] : []),
+      ]
+    : [];
   // One case as recorded, or under one other model, once: what it always printed.
   if (plain) {
+    for (const l of ceilingLines) process.stderr.write(`[percheron] replay ${l}\n`);
     if (json) process.stdout.write(`${JSON.stringify(reports, null, 2)}\n`);
     return failed ? 1 : 0;
   }
@@ -709,10 +721,11 @@ async function replay(file: string, args: string[]): Promise<number> {
   }
   for (const c of comparison.cases) {
     process.stdout.write(`\n${c.case.node}/${c.case.step}  (${c.case.file ?? c.case.run})\n`);
-    process.stdout.write(formatRows(comparisonRows(c.rows, repeat), 90));
+    process.stdout.write(formatRows(comparisonRows(c.rows, repeat), 120));
     if (bindings.length > 1) process.stdout.write(`order run: ${c.order.map((o, i) => `${repeat > 1 ? `${i + 1}: ` : ""}${o.join(", ")}`).join("; ")}\n`);
   }
   process.stdout.write(`\nseconds are the agent's run, without the checks. ${bindings.length > 1 ? `seed ${seed}. ` : ""}comparison ${comparisonFile}\n`);
+  for (const l of ceilingLines) process.stdout.write(`${l}\n`);
   return failed ? 1 : 0;
 }
 

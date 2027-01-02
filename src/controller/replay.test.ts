@@ -437,3 +437,76 @@ test("compare: a replay refused under way is a row that says why, and the others
     await rm(r.root, { recursive: true, force: true });
   }
 });
+
+test("ceiling: the worst case is said first; a run that could pass the ceiling is not started, nor any after it", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const log: string[] = [];
+    // Each run may spend up to $2 (the case's limit) and sonnet reports $0.40.
+    const { comparison, reports } = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "sonnet", model: "sonnet" }], () => ({ id: "fake", adapter }), {
+      stamp: "c1", dirFor: (_c, id) => join(r.root, "replays", id), repeat: 4, seed: 1, maxUsd: 2.5, pollMs: 1, log: (l) => log.push(l),
+    });
+    assert.match(log[0]!, /^worst case \$8\.00: 4 run\(s\), each up to its case's task limit; ceiling \$2\.50$/);
+    const rows = comparison.cases[0]!.rows;
+    // 0 + 2 fits, 0.40 + 2 fits, 0.80 + 2 does not.
+    assert.deepEqual(rows.map((row) => [row.repeat, row.passed, row.usd, row.refused]), [[1, true, 0.4, undefined], [2, true, 0.4, undefined], [3, null, null, true], [4, null, null, true]]);
+    assert.match(rows[2]!.why, /^the ceiling of \$2\.50 stopped it: \$0\.80 is counted so far and this run may spend up to \$2\.00$/);
+    assert.equal(rows[3]!.why, rows[2]!.why);
+    assert.equal(adapter.requests.length, 2);
+    assert.equal(adapter.provisioned.length, 2);
+    assert.equal(reports.length, 2);
+    const { countedUsd, ...rest } = comparison.ceiling!;
+    assert.ok(Math.abs(countedUsd - 0.8) < 1e-9);
+    assert.deepEqual(rest, { maxUsd: 2.5, worstCaseUsd: 8, unreported: [], notStarted: 2 });
+    assert.deepEqual(comparisonRows(rows, 4)[3], { binding: "sonnet", run: "4", passed: "not run", spend: "", turns: "", seconds: "", "first failure": rows[2]!.why });
+    assert.ok(log.some((l) => /\[sonnet #3\] n1\/implement: not run: the ceiling of \$2\.50 stopped it.*no run after it is started/.test(l)));
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("ceiling: a run that reports no spend is counted at its task limit, and the binding is named as one the ceiling cannot be kept for", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const log: string[] = [];
+    // haiku reports nothing: each run counts as the $2 it was allowed.
+    const { comparison } = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "haiku", model: "haiku" }], () => ({ id: "fake", adapter }), {
+      stamp: "c2", dirFor: (_c, id) => join(r.root, "replays", id), repeat: 3, seed: 1, maxUsd: 5, pollMs: 1, log: (l) => log.push(l),
+    });
+    assert.deepEqual(comparison.cases[0]!.rows.map((row) => [row.usd, row.refused]), [[null, undefined], [null, undefined], [null, true]]);
+    assert.deepEqual(comparison.ceiling, { maxUsd: 5, worstCaseUsd: 6, countedUsd: 4, unreported: ["haiku"], notStarted: 1 });
+    assert.equal(adapter.requests.length, 2);
+    const said = log.filter((l) => /reported no spend, so the ceiling cannot be kept for this binding: each such run is counted at its task limit \(\$2\.00 here\)/.test(l));
+    assert.equal(said.length, 1, "said once per binding");
+    assert.match(said[0]!, /^\[haiku #1\] the fake adapter reported no spend/);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("ceiling: a first run that alone could pass it, and a case with no dollar limit, are refused before anything starts", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const log: string[] = [];
+    const at = (maxUsd: number) => ({ stamp: "c3", dirFor: (_c: DispatchCase, id: string) => join(r.root, "replays", id), seed: 1, maxUsd, pollMs: 1, log: (l: string) => log.push(l) });
+    const on = () => ({ id: "fake", adapter });
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, on, at(1.5)), /the first run \(n1\/implement\) may spend up to its task limit of \$2\.00, which is over the ceiling of \$1\.50; nothing was started/);
+    // The worst case was still said before the refusal.
+    assert.match(log[0]!, /^worst case \$4\.00: 2 run\(s\)/);
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r, { limits: { maxTurns: 40 } }) }], BOTH, on, at(50)), /has no dollar limit of its own.*a ceiling of \$50\.00 cannot be kept/);
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, on, at(0)), /--max-usd takes a number of dollars above zero/);
+    // One plain replay is held to the ceiling too.
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "as recorded" }], on, at(1)), /over the ceiling of \$1\.00/);
+    assert.equal(adapter.requests.length + adapter.provisioned.length, 0);
+
+    // Without a ceiling a comparison still says the worst case, and that none is set.
+    log.length = 0;
+    await replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, on, { stamp: "c4", dirFor: (_c, id) => join(r.root, "replays", id), seed: 1, pollMs: 1, log: (l) => log.push(l) });
+    assert.match(log[0]!, /^worst case \$4\.00: 2 run\(s\), each up to its case's task limit; no ceiling set \(--max-usd\)$/);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
