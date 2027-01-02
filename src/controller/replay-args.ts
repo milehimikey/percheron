@@ -9,13 +9,17 @@
  *
  * A value is written `--flag value` or `--flag=value`; both mean the same
  * for every flag that takes one.
+ *
+ * The reading itself is `parseArgs` in `../args.ts`, which every subcommand
+ * uses; what is here is what replay declares and what it makes of the result.
  */
 
+import { ArgsUsage, parseArgs, type CommandDecl } from "../args.js";
 import { bindingsNamed, MAX_SEED } from "./replay.js";
 import type { ReplayBinding } from "./replay.js";
 
-/** The command line cannot be read as a replay. The CLI exits 2 on it. */
-export class ReplayUsage extends Error {}
+/** The command line cannot be read as a replay. The CLI exits 2 on it. It is the shared reader's refusal under the name replay gave it. */
+export const ReplayUsage = ArgsUsage;
 
 export interface ReplayArgs {
   /** The engagement file: the first word that is not a flag or a flag's value. */
@@ -32,75 +36,37 @@ export interface ReplayArgs {
   json: boolean;
 }
 
-/** Flags that take a value, and whether they may be given more than once. */
-const VALUED: Record<string, { many: boolean }> = {
-  "--contract": { many: false },
-  "--model": { many: true },
-  "--binding": { many: true },
-  "--repeat": { many: false },
-  "--seed": { many: false },
-  "--max-usd": { many: false },
+/** What replay declares. The shared reader in `args.ts` holds a command line to it. */
+export const REPLAY: CommandDecl = {
+  name: "replay",
+  flags: [
+    { name: "--contract", takes: "text" },
+    { name: "--model", takes: "text", many: true },
+    { name: "--binding", takes: "text", many: true },
+    { name: "--repeat", takes: "whole", range: [1, 1000] },
+    { name: "--seed", takes: "whole", range: [0, MAX_SEED] },
+    { name: "--max-usd", takes: "dollars" },
+    { name: "--keep" },
+    { name: "--json" },
+  ],
+  words: { least: 2, most: Infinity, what: "an engagement file and at least one case file" },
+  usage:
+    "percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]]... [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; --max-usd is a ceiling over all of them: a run that could pass it, and every run after, is not started, and it is refused for a case without a dollar limit or an adapter that does not stop a task at its limit; a flag replay cannot read is refused with exit 2 before anything runs; only an adapter that declares detachedWorkspaces, today local-subagent)",
 };
-const SWITCHES = ["--keep", "--json"];
 
 export function replayArgs(args: readonly string[]): ReplayArgs {
-  const values = new Map<string, string[]>();
-  const switches = new Set<string>();
-  const words: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (!arg.startsWith("-") || arg === "-") {
-      words.push(arg);
-      continue;
-    }
-    const eq = arg.indexOf("=");
-    const name = eq < 0 ? arg : arg.slice(0, eq);
-    if (SWITCHES.includes(name)) {
-      if (eq >= 0) throw new ReplayUsage(`${name} takes no value, and "${arg}" gives it one`);
-      switches.add(name);
-      continue;
-    }
-    const known = VALUED[name];
-    if (!known) throw new ReplayUsage(`replay has no flag "${name}" (it has ${[...Object.keys(VALUED), ...SWITCHES].join(", ")})`);
-    let value: string | undefined;
-    if (eq >= 0) {
-      value = arg.slice(eq + 1);
-    } else {
-      const next = args[i + 1];
-      // The next word is this flag's value unless it is a flag itself.
-      if (next !== undefined && !(next.startsWith("-") && next !== "-")) {
-        value = next;
-        i++;
-      }
-    }
-    if (value === undefined || value === "") throw new ReplayUsage(`${name} needs a value and has none`);
-    const given = values.get(name) ?? [];
-    if (given.length && !known.many) throw new ReplayUsage(`${name} is given twice ("${given[0]}" and "${value}"), and it takes one value`);
-    values.set(name, [...given, value]);
-  }
-  const [spec, ...cases] = words;
-  if (!spec || cases.length === 0) throw new ReplayUsage("replay needs an engagement file and at least one case file");
-
-  const one = (name: string) => values.get(name)?.[0];
-  const whole = (name: string, least: number, most: number): number | undefined => {
-    const text = one(name);
-    if (text === undefined) return undefined;
-    if (!/^\d+$/.test(text) || Number(text) < least || Number(text) > most) throw new ReplayUsage(`${name} takes a whole number from ${least} to ${most}, not "${text}"`);
-    return Number(text);
-  };
-  const repeat = whole("--repeat", 1, 1000) ?? 1;
-  const seed = whole("--seed", 0, MAX_SEED);
-  const ceiling = one("--max-usd");
-  if (ceiling !== undefined && !(/^\d+(\.\d+)?$/.test(ceiling) && Number.isFinite(Number(ceiling)) && Number(ceiling) > 0)) {
-    throw new ReplayUsage(`--max-usd takes a number of dollars above zero, such as 8 or 2.50, not "${ceiling}"`);
-  }
+  const a = parseArgs(REPLAY, args);
+  const [spec, ...cases] = a.words as [string, ...string[]];
+  const repeat = a.number("--repeat") ?? 1;
+  const seed = a.number("--seed");
+  const maxUsd = a.number("--max-usd");
   let bindings: ReplayBinding[];
   try {
-    bindings = bindingsNamed(values.get("--model") ?? [], values.get("--binding") ?? []);
+    bindings = bindingsNamed(a.all("--model"), a.all("--binding"));
   } catch (err) {
     throw new ReplayUsage((err as Error).message.replace(/^replay: /, ""));
   }
-  const contract = one("--contract");
+  const contract = a.text("--contract");
   return {
     spec,
     cases,
@@ -108,8 +74,8 @@ export function replayArgs(args: readonly string[]): ReplayArgs {
     bindings,
     repeat,
     ...(seed !== undefined ? { seed } : {}),
-    ...(ceiling !== undefined ? { maxUsd: Number(ceiling) } : {}),
-    keep: switches.has("--keep"),
-    json: switches.has("--json"),
+    ...(maxUsd !== undefined ? { maxUsd } : {}),
+    keep: a.has("--keep"),
+    json: a.has("--json"),
   };
 }

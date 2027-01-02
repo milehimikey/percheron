@@ -58,6 +58,12 @@ percheron stop     engagement.yaml            # end the controller only; agents 
 `reopen`, `retry`, `reject`, `accept` and the ruling commands are given with the controller
 stopped. They refuse while it runs.
 
+Every command reads its command line strictly: an unknown flag, a flag without its value, a
+value given twice, a number that is not one or two flags that do not go together is refused
+with exit 2 before anything is done. A value is `--flag value` or `--flag=value`; one that
+looks like a flag (one or two dashes, then a letter) needs the second, as in
+`--reason="--done was wrong"`.
+
 `examples/em-engagement.yaml` is the canonical spec, commented. Agent steps run through the
 `local-subagent` adapter: one headless `claude -p` process per task, confined to a git
 worktree, with budget and turn ceilings passed as flags and anything that escapes the
