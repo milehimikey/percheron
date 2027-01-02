@@ -56,6 +56,12 @@ export interface DispatchCase {
     branch?: string;
     base?: string;
     baseRevision?: string;
+    /**
+     * Where the node's workspace was, as the adapter names it (a path, for a
+     * worktree). A replay reads it to keep that path from its own agent, and
+     * never works there. Absent in a case written before it was recorded.
+     */
+    location?: string;
     /** The commit the workspace stood at. Null when git could not say. */
     head: string | null;
     dirty: boolean;
@@ -132,6 +138,7 @@ export async function buildCase(
       ...(about.refs["branch"] ? { branch: about.refs["branch"] } : {}),
       ...(about.refs["base"] ? { base: about.refs["base"] } : {}),
       ...(about.refs["baseRevision"] ? { baseRevision: about.refs["baseRevision"] } : {}),
+      ...(ws.location ? { location: ws.location } : {}),
       head,
       dirty: entries.length > 0,
       ...(patch && patchBytes <= MAX_PATCH_BYTES ? { patch } : {}),

@@ -123,6 +123,7 @@ the task starts. It is the dispatch as the agent met it:
 | `role`, `model`, `readOnly`, `produces`, `limits` | The task as it was asked for |
 | `inputs` | The decisions handed over, by id and version |
 | `workspace.head` | The commit the workspace stood at |
+| `workspace.location` | Where the node's workspace was, as the adapter names it (a path, for a worktree). A replay reads it to keep that path from its own agent. Absent in a case written before it was recorded |
 | `workspace.patch` | Uncommitted changes to tracked files, as `git diff HEAD --binary`. Past 1 MB it is left out and `patchBytes` says how large it was |
 | `workspace.untracked` | Untracked files, by name. Their content is not kept |
 
@@ -157,7 +158,9 @@ For each case it:
    stood at, and applies the uncommitted changes the case kept;
 2. hands an agent the same task: the role, the facts, the briefs, the decisions and the
    limits of the case, with the contract as it read then (or the one `--contract` names)
-   and the model of the case (or `--model`);
+   and the model of the case (or `--model`). One thing is changed on the way: where the
+   recorded task names the node's branch or workspace, the agent is given the replay's
+   (see below);
 3. runs the check steps the pipeline runs on that step's work: it follows `on.done`
    through checks and through steps that change nothing (a read-only agent, a judge), and
    stops at the first gate or the next step that writes. An `irreversible` step is never
@@ -177,6 +180,36 @@ What a replay could not put back is listed under `not as it was` and in the repo
 names only), a patch too large to have been kept. Read a verdict with drift as a verdict on
 something a little different.
 
+The replayed agent is never told the node's branch or workspace. A case records the task
+as the node's agent got it: the `branch` fact is the node's branch, and the feedback of an
+earlier round can hold paths in the node's workspace. An agent told those could push to
+the node's branch or write in its worktree. So before dispatch, in the title, in every
+fact and in every brief path:
+
+- the node's branch (the one the case stood on, and the one its `branch` fact names)
+  becomes the replay's branch, wherever it stands as a name of its own. `impl/n1` inside
+  `impl/n1-fix` or `docs/impl/n1.md` is another name and is left. When the node worked on
+  its base branch, only the `branch` fact is changed: elsewhere that name means the base;
+- the node's workspace path becomes the replay's. It is `workspace.location` in the case;
+  a case written before that was recorded has none, and the directory beside the replay's
+  workspace under the node's key is taken for it, which is where the local adapter keeps
+  a node's worktree.
+
+Each substitution is a line of `drift`, since it is a way the replayed agent did not meet
+what the original met:
+
+```
+  not as it was: the fact `branch` named the node's branch impl/place-hold: the replayed agent is given the replay's own in its place (replay/place-hold-20270102101500)
+```
+
+So a case whose facts name the branch always has at least that one line. What a replay
+does not rewrite is the text of files the agent reads. When the contract or a brief names
+the node's branch or workspace in its text, `drift` says so (`the brief ... names the
+node's branch ... in its text, which a replay does not rewrite`), and the agent can read
+it there. The replay's workspace is a worktree of the same repository, so the node's
+branch is still a ref the agent's git can see; what the replay takes away is every
+instruction that names it.
+
 Each replay leaves `<stateDir>/replays/<node>-<step>-<stamp>/` with `report.json`, the
 contract as recorded, the patch, and the full output of a failing check. The agent's own
 artifacts land with the node's evidence, in a folder of their own. The workspace is removed
@@ -186,6 +219,22 @@ you have looked.
 
 Checks are run once each: `retryUnrelated` is not applied, so a flaky test can fail a
 replay.
+
+A check step stops at its first failing command, and the check steps after it are not
+run. Both are named, under `not run` and in the report's `notRun`, each line starting
+with its step: a command of the failing step that never ran, with the command that
+stopped it, and then each later step as a whole.
+
+```
+  ok     verify: em validate (2s)
+  FAILED verify: ./gradlew test (148s)
+  not run verify: `em coverage --strict` was not run: `./gradlew test` failed first
+  not run lint: verify failed first
+```
+
+So a failing replay says of every command whether it passed, failed or was never tried;
+a command that is not listed under any of the three is one the pipeline does not run on
+that step's work.
 
 ### Comparing models on recorded work
 
@@ -294,12 +343,14 @@ seconds are the agent's run, without the checks. seed 1804289383. comparison /re
 - **seconds** is the agent's run alone: the adapter's own figure, or replay's clock from
   dispatch to exit (to the nearest poll, five seconds) when it gives none.
 - **first failure** is the first check command that failed, or how the agent exited when
-  it did not exit `done`.
+  it did not exit `done`. `(2 not run after it)` counts what that failure kept from
+  running: the later commands of its step and the check steps after it. The row's `notRun`
+  and the run's report name them.
 
 `--json` prints the same thing as data, and `<stateDir>/replays/comparison-<stamp>.json`
 keeps it: the seed, the bindings, and per case the order run and one row per run with
-`passed`, `usd`, `turns`, `seconds` (`null` where not reported), `failed`, `why` and the
-path of the run's own report. A row that did not run to its end says which way:
+`passed`, `usd`, `turns`, `seconds` (`null` where not reported), `failed`, `why`, `notRun`
+(the report's lines of that name, when it has any) and the path of the run's own report. A row that did not run to its end says which way:
 `refused`, `stopped` (the ceiling) or `errored`, the last with `workspace`. With
 `--max-usd` it also has `ceiling`: the ceiling, the worst case, what was counted, the
 bindings whose spend was not known, how many runs were not started, and `exceededByUsd`
@@ -810,16 +861,27 @@ checkout-2026-11/place-hold/hold-expiry-unit  v1  [confirmed]
 | reads the same on another line | text was added or removed above it | no, but the decision says so |
 | is not in the file any more | it was reworded or deleted | yes |
 | has no file | the file was moved or deleted | yes |
+| could not be read | git failed: nothing is known about the line | no: it is an error |
 
 This is a flag and not a verdict. A line can be reworded and still say the same thing, and
 nothing reruns because of it: a person reads the line and, if the choice no longer stands,
 overrules the decision in the usual way. A confirmed decision is listed too, because a
 ruling was given on the line as it read then.
 
-The files are read with `git show`, from the node's branch while that is ahead of the
-checkout the command runs in, and from the checkout once the branch has been merged or is
-gone. So the command needs the repository, and a branch that exists only on another
-machine is compared against the checkout. Only `path:line` citations are pinned: a rule
+The files are read with `git show` in the repository the engagement works on: the
+adapter's `repoRoot`, or the repository the spec is in when none is named. Where the
+command is typed and where the spec sits do not matter, so a spec kept beside a clone
+(`adapters.local-subagent.repoRoot: toolshed`) reads the clone. They are read from the
+node's branch while that is ahead of that checkout, and from the checkout once the branch
+has been merged or is gone. So the command needs the repository, and a branch that exists
+only on another machine is compared against the checkout.
+
+"The file is no longer there" means git looked and the commit has no such file. When git
+could not look (there is no repository at `repoRoot`, a ref cannot be read), the basis is
+not judged: the decision's line reads `could not be read (git ... failed in <repoRoot>:
+<what git said>)`, in `--json` its standing is `unread` with an `error`, it is not counted
+or listed as stale, the reason is printed once on stderr, and the command exits 1. The
+decisions are still listed, so a ruling does not wait on git. Only `path:line` citations are pinned: a rule
 id, a section name or a URL is not, and a decision that cites only those never goes stale.
 A file named with no directory is taken for a file when it has an extension
 (`constitution.md:40`) and for a rule id when it has none, so `Makefile:3` is not pinned.

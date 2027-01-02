@@ -28,11 +28,17 @@
  * What a replay cannot put back is named in the report's `drift`, never
  * passed over: a brief whose content has changed since, untracked files (a
  * case keeps their names only), a patch that was too large to keep.
+ *
+ * One thing a replay changes on purpose is named there too: where the
+ * recorded request names the node's branch or workspace, the replayed agent
+ * is given the replay's own (`replayStandIns`). It is in `drift` because
+ * `drift` is the list of ways this agent did not meet what the original met,
+ * and a reader who finds it empty takes the two requests for the same.
  */
 
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import type { Adapter, TaskRef, TaskRequest, TaskResult, WorkspaceRef } from "../contracts/adapter.js";
 import { readAt } from "./cases.js";
@@ -83,7 +89,11 @@ export interface ReplayReport {
   /** What ran, and whether it differs from what the case recorded. */
   contract: { ref: string; sha256: string; changed: boolean };
   model: { used?: string; recorded?: string; changed: boolean };
-  /** What could not be put back as it was. Empty: the agent met what the original met. */
+  /**
+   * What the agent did not meet as the original did: what could not be put
+   * back, and each place the node's branch or workspace was named and the
+   * replay's own was given instead. Empty: the agent met what the original met.
+   */
   drift: string[];
   /**
    * `usd` is absent when the adapter did not report it, or reported something
@@ -94,7 +104,12 @@ export interface ReplayReport {
   agent: { exit: TaskResult["exit"]; usd?: number; turns?: number; seconds?: number; summary?: string; violations?: string[]; transcript?: string };
   /** The check steps the pipeline runs after this step, as far as they were run. */
   checks: ReplayCheck[];
-  /** Check steps that were not run, and why. */
+  /**
+   * What was not run, and why, each line starting with its step: a check step
+   * as a whole (`lint: verify failed first`), and a single command of a step
+   * whose earlier command failed (``verify: `em coverage --strict` was not
+   * run: `./gradlew test` failed first``) or that needs a sign-off.
+   */
   notRun: string[];
   /** True: the agent exited done and every check passed. False: it did not. Null: there was nothing to check. */
   passed: boolean | null;
@@ -127,6 +142,46 @@ export function checksAfter(steps: readonly StepSpec[], from: string): { checks:
     }
     next = step.on.done;
   }
+}
+
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The engagement's own workspace, taken out of what a replayed agent is told.
+ *
+ * A case records the request as the node's agent got it, and that request
+ * names the node's branch (the provider's `branch` fact) and can name the
+ * node's workspace (a check's output kept as feedback holds its paths). A
+ * replay works on another branch in another workspace. An agent told the
+ * node's would be told to push to, check out or write in the engagement's
+ * work, so every such name is replaced with the replay's before dispatch.
+ *
+ * The node's branch is the one the case stood on and the one its `branch`
+ * fact names. The node's workspace is the location the case recorded; a case
+ * written before that was recorded has none, and the directory beside the
+ * replay's workspace under the node's key stands in for it, which is where a
+ * worktree adapter keeps it. A branch is replaced where it stands as a name
+ * of its own, not inside a longer one (`impl/n1` in `impl/n1-fix` is left).
+ * A branch that is also the base is replaced only as the `branch` fact:
+ * elsewhere the name means the base.
+ */
+export function replayStandIns(c: DispatchCase, ws: WorkspaceRef, branch: string): { swap: (text: string, fact?: string) => string; names: (text: string) => string[] } {
+  const bases = new Set([c.workspace.base, c.context.facts["base"]]);
+  const branches = [...new Set([c.workspace.branch, c.context.facts["branch"]])].filter((b): b is string => !!b && b !== branch);
+  const locations = [...new Set([c.workspace.location, isAbsolute(ws.location) ? join(dirname(ws.location), c.node) : undefined])].filter((l): l is string => !!l && isAbsolute(l) && l !== ws.location);
+  const path = (l: string) => new RegExp(`${escaped(l)}(?![\\w-]|\\.\\w)`, "g");
+  const name = (b: string) => new RegExp(`(?<![\\w.-])${escaped(b)}(?![\\w/-]|\\.\\w)`, "g");
+  const inText = branches.filter((b) => !bases.has(b));
+  return {
+    swap: (text, fact) => {
+      if (fact === "branch" && branches.includes(text.trim())) return branch;
+      let out = text;
+      for (const l of locations) out = out.replace(path(l), ws.location);
+      for (const b of inText) out = out.replace(name(b), branch);
+      return out;
+    },
+    names: (text) => [...locations.filter((l) => path(l).test(text)).map((l) => `the node's workspace ${l}`), ...inText.filter((b) => name(b).test(text)).map((b) => `the node's branch ${b}`)],
+  };
 }
 
 async function git(adapter: Adapter, ws: WorkspaceRef, args: string[]): Promise<string | null> {
@@ -228,12 +283,31 @@ async function runReplay(
       const names = c.workspace.untracked.slice(0, 8).join(", ");
       drift.push(`${c.workspace.untracked.length} untracked file(s) were in the workspace and a case keeps their names only: ${names}${c.workspace.untracked.length > 8 ? ", ..." : ""}`);
     }
-    for (const brief of c.context.briefs) {
-      const now = await readAt(adapter, ws, brief.ref);
+    // The replayed agent is told the replay's branch and workspace wherever the recorded request named the node's.
+    const standIns = replayStandIns(c, ws, branch);
+    const swapped = (what: string, was: string, fact?: string): string => {
+      const now = standIns.swap(was, fact);
+      if (now === was) return was;
+      // The `branch` fact of a node that works on its base is replaced whole, and is the one case `names` does not see.
+      const named = standIns.names(was);
+      const given = [...(named.some((n) => n.startsWith("the node's workspace")) ? [ws.location] : []), ...(named.length === 0 || named.some((n) => n.startsWith("the node's branch")) ? [branch] : [])];
+      drift.push(`${what} named ${named.length ? named.join(" and ") : `the node's branch ${was.trim()}`}: the replayed agent is given the replay's own in its place (${given.join(", ")})`);
+      return now;
+    };
+    const title = c.context.title ? swapped("the title", c.context.title) : undefined;
+    const facts = Object.fromEntries(Object.entries(c.context.facts).map(([k, v]) => [k, swapped(`the fact \`${k}\``, v, k)]));
+    const briefRefs = c.context.briefs.map((b) => swapped(`the brief ${b.ref}`, b.ref));
+    for (const [i, brief] of c.context.briefs.entries()) {
+      const now = await readAt(adapter, ws, briefRefs[i]!);
       if (now === null) drift.push(`the brief ${brief.ref} cannot be read now`);
       else if (brief.sha256 === null) drift.push(`the brief ${brief.ref} could not be read at the time and can be now`);
       else if (sha256(now) !== brief.sha256) drift.push(`the brief ${brief.ref} has changed since the case was written`);
+      // A file the agent reads is not the replay's to rewrite: what it names is said, not changed.
+      const named = now === null ? [] : standIns.names(now);
+      if (named.length) drift.push(`the brief ${brief.ref} names ${named.join(" and ")} in its text, which a replay does not rewrite: the replayed agent can read it there`);
     }
+    const inContract = standIns.names(contractText);
+    if (inContract.length) drift.push(`the contract names ${inContract.join(" and ")} in its text, which a replay does not rewrite: the replayed agent can read it there`);
 
     const { checks, stoppedAt } = checksAfter(steps, c.step);
     const request: TaskRequest = {
@@ -241,7 +315,7 @@ async function runReplay(
       role: c.role,
       ...(model ? { model } : {}),
       contractRef,
-      context: { key: c.node, ...(c.context.title ? { title: c.context.title } : {}), briefRefs: c.context.briefs.map((b) => b.ref), facts: { ...c.context.facts } },
+      context: { key: c.node, ...(title ? { title } : {}), briefRefs, facts },
       ...(c.inputs ? { inputs: c.inputs } : {}),
       workspace: ws,
       ...(c.readOnly ? { readOnly: true } : {}),
@@ -298,11 +372,16 @@ async function runReplay(
             continue;
           }
           for (const argv of step.run) {
+            const cmd = argv.map((a) => a.replaceAll("{key}", c.node).replaceAll("{base}", base));
+            if (failed) {
+              // The step stops at its first failing command: the ones after it are named, each with the one that stopped it.
+              notRun.push(`${step.id}: \`${cmd.join(" ")}\` was not run: \`${failed.command}\` failed first`);
+              continue;
+            }
             if (argv.some((a) => a.includes("{signedBy}"))) {
               notRun.push(`${step.id}: \`${argv.join(" ")}\` needs a sign-off, and a replay has none`);
               continue;
             }
-            const cmd = argv.map((a) => a.replaceAll("{key}", c.node).replaceAll("{base}", base));
             const started = Date.now();
             const res = await adapter.exec(ws, cmd);
             const check: ReplayCheck = { step: step.id, command: cmd.join(" "), exitCode: res.exitCode, seconds: Math.round((Date.now() - started) / 1000) };
@@ -314,7 +393,6 @@ async function runReplay(
               failed = check;
             }
             ran.push(check);
-            if (failed) break;
           }
         }
         passed = !failed;
@@ -452,6 +530,8 @@ export interface ReplayRow {
   seconds: number | null;
   /** The first check that failed, or how the agent exited when it did not exit done. */
   failed?: string;
+  /** The report's `notRun`, when it names anything: the steps and commands a failure or a missing sign-off kept from running. */
+  notRun?: string[];
   why: string;
   /** The run's own report. Absent when the replay was refused before it began. */
   report?: string;
@@ -744,6 +824,7 @@ export async function replayCompare(
         turns: ran.turns ?? null,
         seconds: ran.seconds,
         ...(failing ? { failed: `${failing.step}: ${failing.command}` } : report.passed === false ? { failed: report.why } : {}),
+        ...(report.notRun.length ? { notRun: report.notRun } : {}),
         why: report.why,
         report: file,
       });
@@ -784,6 +865,6 @@ export function comparisonRows(rows: readonly ReplayRow[], repeat: number): Arra
     spend: known(r.usd, (n) => `$${n.toFixed(2)}`, r),
     turns: known(r.turns, String, r),
     seconds: known(r.seconds, String, r),
-    "first failure": unrun(r) || r.errored ? r.why : (r.failed ?? ""),
+    "first failure": unrun(r) || r.errored ? r.why : `${r.failed ?? ""}${r.failed && r.notRun?.length ? ` (${r.notRun.length} not run after it)` : ""}`,
   }));
 }

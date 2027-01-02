@@ -28,6 +28,7 @@ let caseFile: string;
  */
 const agent = (log: string) => `#!/bin/sh
 echo started >> "${log}"
+printf '%s\\n' "$*" > "${log}.prompt"
 model=""; prev=""
 for a in "$@"; do [ "$prev" = "--model" ] && model="$a"; prev="$a"; done
 echo made > made.txt
@@ -68,6 +69,11 @@ before(async () => {
       '    - { id: verify, kind: check, run: [["test", "-f", "made.txt"]], on: { done: node-done, failed: implement } }',
       "",
     ].join("\n"),
+  );
+  // The same engagement with a check step of three commands, the second of which fails.
+  await writeFile(
+    join(repo, "three.yaml"),
+    (await readFile(join(repo, "engagement.yaml"), "utf8")).replace('run: [["test", "-f", "made.txt"]]', 'run: [["test", "-f", "made.txt"], ["test", "-f", "never-made.txt"], ["echo", "{key}", "coverage"]]'),
   );
   const git = (...a: string[]) => run("git", a, { cwd: repo });
   await git("init", "-q", "-b", "main");
@@ -171,4 +177,58 @@ test("cli replay: spend past the ceiling is said in the output and the compariso
   const comparison = JSON.parse(await readFile(join(replays, file), "utf8"));
   assert.deepEqual(comparison.ceiling, { maxUsd: 5, worstCaseUsd: 6, countedUsd: 6, unreported: [], notStarted: 1, exceededByUsd: 1 });
   assert.deepEqual(comparison.cases[0].rows.map((r: { usd: number | null; stopped?: boolean }) => [r.usd, r.stopped]), [[3, undefined], [3, undefined], [null, true]]);
+});
+
+async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return run(process.execPath, [CLI, "replay", ...args], { cwd: repo }).then(
+    (r) => ({ code: 0, ...r }),
+    (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: typeof e.code === "number" ? e.code : -1, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }),
+  );
+}
+
+test("cli replay: the commands of a step that an earlier one kept from running are named, in the output, the report and the comparison", async () => {
+  const got = await cli("three.yaml", caseFile);
+  assert.equal(got.code, 1, got.stderr);
+  assert.match(got.stdout, /FAILED verify: test -f never-made\.txt/);
+  assert.match(got.stdout, /\n  not run verify: `echo n1 coverage` was not run: `test -f never-made\.txt` failed first\n/);
+  const json = await cli("three.yaml", caseFile, "--json");
+  const [report] = JSON.parse(json.stdout) as Array<{ checks: Array<{ command: string }>; notRun: string[] }>;
+  assert.deepEqual(report!.checks.map((c) => c.command), ["test -f made.txt", "test -f never-made.txt"]);
+  assert.deepEqual(report!.notRun, ["verify: `echo n1 coverage` was not run: `test -f never-made.txt` failed first"]);
+  // The plain form has the keys it had: the commands are new lines of `notRun`, not a new key.
+  assert.deepEqual(Object.keys(report!).sort(), ["agent", "at", "case", "checks", "contract", "drift", "model", "notRun", "passed", "replay", "why", "workspace"]);
+
+  const compared = await cli("three.yaml", caseFile, "--repeat", "2", "--json");
+  assert.equal(compared.code, 1);
+  const rows = (JSON.parse(compared.stdout) as { cases: Array<{ rows: Array<{ failed?: string; notRun?: string[] }> }> }).cases[0]!.rows;
+  assert.deepEqual(rows.map((r) => [r.failed, r.notRun]), Array(2).fill(["verify: test -f never-made.txt", ["verify: `echo n1 coverage` was not run: `test -f never-made.txt` failed first"]]));
+  const table = await cli("three.yaml", caseFile, "--repeat", "2");
+  assert.match(table.stdout, /FAILED\s+\$0\.37\s+9\s+52\s+verify: test -f never-made\.txt \(1 not run after it\)/);
+  assert.match(table.stderr, /not run verify: `echo n1 coverage` was not run/);
+});
+
+test("cli replay: the agent is told the replay's branch and workspace, never the node's, and the report says so", async () => {
+  const c = JSON.parse(await readFile(caseFile, "utf8")) as { context: { facts: Record<string, string> }; workspace: Record<string, unknown> };
+  const theirs = join(repo, ".percheron", "worktrees", "n1");
+  c.context.facts = { branch: "impl/n1", base: "main", lastValidateFailure: `${theirs}/src/A.kt:3 does not compile; fix it and push impl/n1` };
+  const withBranch = join(root, "case-branch.json");
+  await writeFile(withBranch, JSON.stringify(c));
+  const got = await cli("engagement.yaml", withBranch, "--keep", "--json");
+  assert.equal(got.code, 0, got.stderr);
+  const [report] = JSON.parse(got.stdout) as Array<{ drift: string[]; workspace: { branch: string; location: string } }>;
+  const prompt = await readFile(`${started}.prompt`, "utf8");
+  assert.match(report!.workspace.branch, /^replay\/n1-\d{14}$/);
+  assert.ok(prompt.includes(`branch=${report!.workspace.branch}; base=main`), prompt);
+  assert.ok(prompt.includes(`lastValidateFailure=${report!.workspace.location}/src/A.kt:3 does not compile; fix it and push ${report!.workspace.branch}`), prompt);
+  assert.ok(!prompt.includes("impl/n1"), "the node's branch is nowhere in what the agent is given");
+  assert.ok(!prompt.includes(theirs), "nor is the node's workspace");
+  assert.deepEqual(report!.drift, [
+    `the fact \`branch\` named the node's branch impl/n1: the replayed agent is given the replay's own in its place (${report!.workspace.branch})`,
+    `the fact \`lastValidateFailure\` named the node's workspace ${theirs} and the node's branch impl/n1: the replayed agent is given the replay's own in its place (${report!.workspace.location}, ${report!.workspace.branch})`,
+  ]);
+  await run("git", ["worktree", "remove", "--force", report!.workspace.location], { cwd: repo });
+  // In words, for a person: each is a line under the verdict.
+  const plain = await cli("engagement.yaml", withBranch);
+  assert.match(plain.stdout, /2 thing\(s\) not as they were/);
+  assert.match(plain.stdout, /\n  not as it was: the fact `branch` named the node's branch impl\/n1: the replayed agent is given the replay's own in its place \(replay\/n1-\d{14}\)\n/);
 });

@@ -188,7 +188,8 @@ test("replay: another contract and model are said to differ; a failing check is 
     assert.equal(report.contract.changed, true);
     assert.deepEqual(report.model, { used: "haiku", recorded: "sonnet", changed: true });
     assert.equal(report.checks.length, 1);
-    assert.deepEqual(report.notRun, ["lint: verify failed first"]);
+    // The step's own second command is named, and then the step after it.
+    assert.deepEqual(report.notRun, ["verify: `grep -q patched a.txt` was not run: `test -f made-n1.txt` failed first", "lint: verify failed first"]);
     assert.equal(report.workspace.kept, true);
     assert.ok(await exists(report.workspace.location!));
     assert.match(await readFile(join(dir, "check-verify.txt"), "utf8"), /^\$ test -f made-n1\.txt\nexit 1/);
@@ -716,6 +717,129 @@ test("a seed two could be mistaken for is refused, and a model and an adapter of
     assert.throws(() => bindingsNamed(["a"], ["a"]), /"a" is named both as a model \(--model\) and as an adapter \(--binding\).*--binding a\/<model>/);
     assert.throws(() => bindingsNamed([], ["a/m", "a/m"]), /"a\/m" is named twice; to run a binding more than once use --repeat/);
     assert.throws(() => bindingsNamed(["m,m"], []), /"m" is named twice/);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+// ----- what the run of 2027-01-02 found -----
+
+test("replay: a command that an earlier command of its step kept from running is named in notRun, with the one that failed", async () => {
+  const r = await repo();
+  try {
+    // `./gradlew test` failed and `em coverage --strict` was not run, and the report did not say so.
+    const steps: StepSpec[] = [
+      STEPS[0]!,
+      { id: "verify", kind: "check", run: [["test", "-f", "a.txt"], ["test", "-f", "made-{key}.txt"], ["echo", "coverage", "{key}", "{base}"], ["echo", "{signedBy}"]], on: { done: "lint", failed: "implement" } },
+      { id: "lint", kind: "check", run: [["test", "-f", "a.txt"]], on: { done: "node-done" } },
+    ];
+    const adapter = new WorktreeAdapter(r.dir, async () => done); // makes nothing: the second command fails
+    const one = await replayCase(adapter, steps, caseAt(r), { id: "n1", dir: join(r.root, "replays", "n1"), pollMs: 1 });
+    assert.deepEqual(one.checks.map((c) => [c.command, c.exitCode]), [["test -f a.txt", 0], ["test -f made-n1.txt", 1]]);
+    assert.deepEqual(one.notRun, [
+      "verify: `echo coverage n1 main` was not run: `test -f made-n1.txt` failed first",
+      "verify: `echo {signedBy}` was not run: `test -f made-n1.txt` failed first",
+      "lint: verify failed first",
+    ]);
+    assert.deepEqual(Object.keys(one).sort(), [...KEYS_ON_MAIN, "agent"].sort(), "named in a list the report already had");
+
+    // In a comparison the row carries the same lines, and the table says how many.
+    const { comparison } = await replayCompare(steps, [{ c: caseAt(r) }], BOTH, () => ({ id: "fake", adapter }), at(r, "n2"));
+    for (const row of comparison.cases[0]!.rows) {
+      assert.equal(row.failed, "verify: test -f made-n1.txt");
+      assert.deepEqual(row.notRun, one.notRun);
+    }
+    assert.equal(comparisonRows(comparison.cases[0]!.rows, 1)[0]!["first failure"], "verify: test -f made-n1.txt (3 not run after it)");
+    // A run with nothing left unrun has no such key.
+    const passing = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return done;
+    });
+    const ok = await replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, () => ({ id: "fake", adapter: passing }), at(r, "n3"));
+    assert.ok(ok.comparison.cases[0]!.rows.every((row) => row.passed === true && !("notRun" in row)));
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("replay: the agent is given the replay's branch and workspace wherever the recorded request named the node's, and drift says so", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return done;
+    });
+    const theirs = "/state/worktrees/n1";
+    const recorded = {
+      branch: "impl/n1",
+      base: "main",
+      lastValidateFailure: `${theirs}/src/A.kt:3: unresolved reference. Push impl/n1 (refs/heads/impl/n1) when it builds; ${theirs}-old and impl/n1-fix are other work, docs/impl/n1.md is a file.`,
+      feedback: "round one failed on X",
+    };
+    const c = caseAt(r, { context: { title: "Node one, on impl/n1", briefs: [{ ref: r.brief, sha256: sha("the brief\n") }, { ref: `${theirs}/docs/note.md`, sha256: null }], facts: recorded } });
+    c.workspace.location = theirs;
+    const report = await replayCase(adapter, STEPS, c, { id: "b1", dir: join(r.root, "replays", "b1"), pollMs: 1, keep: true });
+    const ours = report.workspace.location!;
+    const req = adapter.requests[0]!;
+    assert.equal(report.workspace.branch, "replay/n1-b1");
+    assert.equal(req.workspace.location, ours);
+    assert.deepEqual(req.context.facts, {
+      branch: "replay/n1-b1",
+      base: "main",
+      // Names that only begin like the node's are other names, and are left.
+      lastValidateFailure: `${ours}/src/A.kt:3: unresolved reference. Push replay/n1-b1 (refs/heads/replay/n1-b1) when it builds; ${theirs}-old and impl/n1-fix are other work, docs/impl/n1.md is a file.`,
+      feedback: "round one failed on X",
+    });
+    assert.equal(req.context.title, "Node one, on replay/n1-b1");
+    assert.deepEqual(req.context.briefRefs, [r.brief, `${ours}/docs/note.md`]);
+    // Nothing the agent is handed names the node's branch or workspace as such.
+    const handed = JSON.stringify({ ...req, workspace: undefined }).replaceAll(`${theirs}-old`, "").replaceAll("impl/n1-fix", "").replaceAll("docs/impl/n1.md", "");
+    assert.ok(!handed.includes("impl/n1") && !handed.includes(theirs), handed);
+    assert.deepEqual(report.drift, [
+      "the title named the node's branch impl/n1: the replayed agent is given the replay's own in its place (replay/n1-b1)",
+      "the fact `branch` named the node's branch impl/n1: the replayed agent is given the replay's own in its place (replay/n1-b1)",
+      `the fact \`lastValidateFailure\` named the node's workspace ${theirs} and the node's branch impl/n1: the replayed agent is given the replay's own in its place (${ours}, replay/n1-b1)`,
+      `the brief ${theirs}/docs/note.md named the node's workspace ${theirs}: the replayed agent is given the replay's own in its place (${ours})`,
+      `the brief ${theirs}/docs/note.md cannot be read now`,
+    ]);
+    assert.match(replayLine(report), /5 thing\(s\) not as they were/);
+    assert.deepEqual(Object.keys(report).sort(), [...KEYS_ON_MAIN, "agent"].sort(), "said in `drift`, which the report already had");
+    // The case is a record and is not rewritten.
+    assert.equal(c.context.facts["branch"], "impl/n1");
+    // The node's own branch was never made or touched.
+    await assert.rejects(run("git", ["rev-parse", "--verify", "impl/n1"], { cwd: r.dir }));
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("replay: a case that did not record its workspace, a node that works on its base, and text the replay cannot rewrite", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return done;
+    });
+    // A case written before the location was recorded: the node's worktree is the one beside the replay's, under the node's key.
+    const beside = join(r.root, "n1");
+    const old = caseAt(r, { context: { briefs: [], facts: { branch: "impl/n1", lastValidateFailure: `${beside}/a.txt:1 is wrong` } } });
+    const first = await replayCase(adapter, STEPS, old, { id: "o1", dir: join(r.root, "replays", "o1"), pollMs: 1, keep: true });
+    assert.deepEqual(adapter.requests[0]!.context.facts, { branch: "replay/n1-o1", lastValidateFailure: `${first.workspace.location}/a.txt:1 is wrong` });
+
+    // A node that works on its base: the `branch` fact is the replay's, and `main` elsewhere still means the base.
+    const onBase = caseAt(r, { context: { briefs: [], facts: { branch: "main", base: "main", note: "merge main first" } }, workspace: { branch: "main", base: "main", head: r.head, dirty: true, patch: PATCH, untracked: [] } });
+    const second = await replayCase(adapter, STEPS, onBase, { id: "o2", dir: join(r.root, "replays", "o2"), pollMs: 1 });
+    assert.deepEqual(adapter.requests[1]!.context.facts, { branch: "replay/n1-o2", base: "main", note: "merge main first" });
+    assert.deepEqual(second.drift, ["the fact `branch` named the node's branch main: the replayed agent is given the replay's own in its place (replay/n1-o2)"]);
+
+    // A brief and a contract are files the agent reads: what they name is said, since it cannot be changed.
+    await writeFile(r.brief, "work on impl/n1\n");
+    const told = caseAt(r, { contract: { ref: "/roles/implementer.md", sha256: sha("push to impl/n1\n"), content: "push to impl/n1\n" }, context: { briefs: [{ ref: r.brief, sha256: sha("work on impl/n1\n") }], facts: {} } });
+    const third = await replayCase(adapter, STEPS, told, { id: "o3", dir: join(r.root, "replays", "o3"), pollMs: 1 });
+    assert.deepEqual(third.drift, [
+      `the brief ${r.brief} names the node's branch impl/n1 in its text, which a replay does not rewrite: the replayed agent can read it there`,
+      "the contract names the node's branch impl/n1 in its text, which a replay does not rewrite: the replayed agent can read it there",
+    ]);
   } finally {
     await rm(r.root, { recursive: true, force: true });
   }
