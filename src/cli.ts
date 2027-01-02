@@ -2,27 +2,16 @@
 /**
  * percheron CLI (v0.2):
  *
- *   percheron validate <engagement.yaml> [--json]
- *   percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]
- *   percheron status   <engagement.yaml> [--json]
- *   percheron report   <engagement.yaml> [--nodes] [--json]
- *   percheron findings <engagement.yaml> [--json]
- *   percheron trace <engagement.yaml> [--ledger <file>] [--json] [--out <dir>]
- *   percheron reopen   <engagement.yaml> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]
- *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
- *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
- *   percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note "<note>"]
- *   percheron decisions <engagement.yaml> [--all] [--stale] [--json] [--template]
- *   percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]
- *   percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option> | --overrule-with "<text>" | --except) [--reason "<why>"] [--class-wide] [--by <name>] [--dry-run]
- *   percheron precedents <engagement.yaml> [--json]
- *   percheron precedent-add <engagement.yaml> --class <class> --text "<the rule>" [--every-class] [--from <decision-id>] [--by <name>]
- *   percheron precedent-retire <engagement.yaml> <rule-id> --reason "<why>" [--by <name>]
- *   percheron stop     <engagement.yaml>
- *   percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]
- *   percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]
- *   percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]
- *   percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]
+ *   percheron <command> <engagement.yaml> [words and flags]
+ *
+ * The commands, with the flags and words each accepts and its usage line,
+ * are declared in `commands.ts`; `percheron` with no command prints them.
+ * Every command line is held to its command's declaration by `parseArgs`
+ * (`args.ts`) before the command does anything: an unknown flag, a flag
+ * without its value, a value given twice to a flag that takes one, a value
+ * given to a switch and a number that is not one are each refused, exit 2.
+ * A value is `--flag value` or `--flag=value`; one that begins with "-"
+ * needs the second form.
  *
  * validate: static spec validation — ok/issues with severity, exact field path
  *   and the fixing action. Exit 0 ok (warnings allowed), 1 errors, 2 usage.
@@ -54,7 +43,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { filedCases, type DispatchCase } from "./controller/cases.js";
 import { comparisonRows, replayCompare, replayLine, type ReplayBinding } from "./controller/replay.js";
-import { replayArgs, ReplayUsage, type ReplayArgs } from "./controller/replay-args.js";
+import { replayArgs } from "./controller/replay-args.js";
+import { ArgsUsage, parseArgs } from "./args.js";
+import { COMMANDS, USAGE, type CommandName } from "./commands.js";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -72,56 +63,31 @@ import { FileLedger } from "./controller/file-ledger.js";
 import { heldMessage, releaseAllLocks } from "./controller/ledger-lock.js";
 import { parseReviewFile, reviewTemplate } from "./controller/review-file.js";
 
-const USAGE = [
-  "usage:",
-  "  percheron validate <engagement.yaml> [--json]",
-  "  percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
-  "  percheron status   <engagement.yaml> [--json]",
-  "  percheron report   <engagement.yaml> [--nodes] [--json]   (the scorecard, from the ledger: cost, rework, waits and a person's acts, per group and in total; --nodes adds a row per node)",
-  "  percheron findings <engagement.yaml> [--json]   (what reviewing steps found, by class; the rules cited on more than one node; what people wrote when they sent work back)",
-  "  percheron trace <engagement.yaml> [--ledger <file>] [--json] [--out <dir>]   (the ledger as the formal model in model/ reads it; --ledger reads that file ledger in place of the engagement's own; --out writes the files model/check.sh gives to the model checker)",
-  "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; refused while a controller runs)",
-  "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; refused while a controller runs)",
-  "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; refused while a controller runs)",
-  "  percheron accept   <engagement.yaml> (<node>... | --all) --by <name> [--note \"<note>\"]   (sign off nodes parked at a sign-off gate; refused while a controller runs)",
-  "  percheron decisions <engagement.yaml> [--all] [--stale] [--json] [--template]   (the review queue; --all includes ruled and superseded; --stale lists decisions, ruled or not, whose cited basis no longer reads as it did; --template prints a review file to fill in)",
-  "  percheron rule-batch <engagement.yaml> <review.yaml> [--dry-run]   (a whole review session at once: one rerun per affected node; refused while a controller runs)",
-  "  percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (refused while a controller runs)",
-  "  percheron precedents <engagement.yaml> [--json]          (rules in force, and how rulings have gone per decision class)",
-  "  percheron precedent-add <engagement.yaml> --class <class> --text \"<the rule>\" [--every-class] [--from <decision-id>] [--by <name>]   (a standing rule; --every-class lets a decision of any class be filed under it; refused while a controller runs)",
-  "  percheron precedent-retire <engagement.yaml> <rule-id> --reason \"<why>\" [--by <name>]   (refused while a controller runs)",
-  "  percheron stop     <engagement.yaml>                  (ends the controller only; agents keep running)",
-  "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
-  "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
-  "  percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]   (the dispatches on record, each with the file that says what the agent was given; --escalated keeps those of nodes that escalated afterwards)",
-  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; --max-usd is a ceiling over all of them: a run that could pass it, and every run after, is not started, and it is refused for a case without a dollar limit or an adapter that does not stop a task at its limit; a flag replay cannot read is refused with exit 2 before anything runs; only an adapter that declares detachedWorkspaces, today local-subagent)",
-  "",
-].join("\n");
-
 /**
  * Run the pipeline self-test for this spec: its own adapters, roles, models
  * and concurrency, a trivial node through every step kind. Real agents run,
  * so it spends a little and, with an adapter that pushes, leaves branches.
  * Exit 0 when every node got through every step.
  */
-async function selftest(given: string, args: string[]): Promise<number> {
+async function selftest(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.selftest, args);
   // The spec is built twice and the first build changes directory: a relative path is settled here, once.
-  const file = resolve(given);
+  const file = resolve(a.words[0]!);
   const quiet = () => {};
   // The real engagement is read once for where its work starts from.
   const real = await buildRuntime(file, { log: quiet });
   const graph = await real.controller.plan().catch(() => undefined);
-  const base = flag(args, "--base") ?? graph?.nodes.map((n) => n.meta["base"]).find((b) => !!b) ?? "main";
-  const count = flag(args, "--nodes");
+  const base = a.text("--base") ?? graph?.nodes.map((n) => n.meta["base"]).find((b) => !!b) ?? "main";
+  const count = a.number("--nodes");
   const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
   let plan: SelftestPlan | undefined;
   const rt = await buildRuntime(file, {
-    rewrite: (spec) => (plan = selftestPlan(spec, { stamp, base, ...(count ? { nodes: Number(count) } : {}) })),
+    rewrite: (spec) => (plan = selftestPlan(spec, { stamp, base, ...(count !== undefined ? { nodes: count } : {}) })),
   });
   if (!plan) throw new Error("selftest: the spec could not be rewritten");
   process.stderr.write(`[percheron] self-test ${rt.spec.name}: ${plan.branches.length} node(s) from ${base}, ledger ${rt.ledgerPath}\n`);
   await rt.controller.plan();
-  const summary = await rt.controller.runUntilSettled({ pollMs: Number(flag(args, "--poll-ms") ?? 5000), maxTicks: 2000 });
+  const summary = await rt.controller.runUntilSettled({ pollMs: a.number("--poll-ms") ?? 5000, maxTicks: 2000 });
   const { nodes, events } = await rt.ledger.load();
   const results = selftestReport(rt.spec, nodes, events);
   process.stdout.write(
@@ -153,26 +119,26 @@ async function selftest(given: string, args: string[]): Promise<number> {
  * the ledger service's address and the engagement's name and starts nothing:
  * no adapters, no provider, so it needs none of their credentials.
  */
-async function graph(file: string, args: string[]): Promise<number> {
+async function graph(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.graph, args);
+  const [file, question] = a.words as [string, string?];
   const { spec } = await loadSpecFile(file);
   if (!spec.ledger?.remote) {
     process.stderr.write("percheron: graph: this engagement keeps its ledger in a file; the graph is kept by the ledger service (`ledger.remote`)\n");
     return 2;
   }
-  const valued = ["--node", "--class"];
-  const question = args.filter((a, i) => !a.startsWith("--") && a !== file && !valued.includes(args[i - 1] ?? ""))[0];
   if (!question) {
     const questions = await graphQuestions(spec.ledger.remote);
     process.stdout.write(formatRows(questions.map((q) => ({ question: q.name, needs: q.needs.map((n) => `--${n}`).join(" "), about: q.about })), 140));
     return 0;
   }
   const values: Record<string, string> = {};
-  for (const name of valued) {
-    const v = flag(args, name);
+  for (const name of ["--node", "--class"]) {
+    const v = a.text(name);
     if (v) values[name.slice(2)] = v;
   }
   const answer = await graphAsk(spec.ledger.remote, spec.name, question, values);
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     process.stdout.write(`${JSON.stringify(answer, null, 2)}\n`);
     return 0;
   }
@@ -183,14 +149,11 @@ async function graph(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
-function flag(args: string[], name: string): string | undefined {
-  const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : undefined;
-}
-
-async function validate(file: string, args: string[]): Promise<number> {
+async function validate(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.validate, args);
+  const file = a.words[0]!;
   const v = await validateSpecFile(file);
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     const { spec: _spec, ...report } = v;
     process.stdout.write(JSON.stringify({ file, ...report }, null, 2) + "\n");
   } else {
@@ -207,12 +170,16 @@ async function validate(file: string, args: string[]): Promise<number> {
   return v.ok ? 0 : 1;
 }
 
-async function run(file: string, args: string[]): Promise<number> {
+async function run(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.run, args);
+  const file = a.words[0]!;
+  const pollMs = a.number("--poll-ms") ?? 5000;
+  const maxTicks = a.number("--max-ticks") ?? 100000;
   const rt = await buildRuntime(file);
   for (const w of rt.warnings) process.stderr.write(`[percheron] spec warning ${w.path}: ${w.message}\n`);
   process.stderr.write(`[percheron] ${rt.spec.name}: repo ${rt.repoRoot}, ledger ${rt.ledgerPath}\n`);
   const graph = await rt.controller.plan();
-  if (args.includes("--plan")) {
+  if (a.has("--plan")) {
     for (const n of [...graph.nodes].sort((a, b) => (a.orderingHint ?? 0) - (b.orderingHint ?? 0))) {
       process.stdout.write(
         `L${n.orderingHint ?? "?"}  ${n.key.padEnd(26)} deps=[${n.dependsOn.join(",")}]` +
@@ -221,7 +188,7 @@ async function run(file: string, args: string[]): Promise<number> {
     }
     return 0;
   }
-  if (args.includes("--once")) {
+  if (a.has("--once")) {
     // One tick is a writer like any other: with a ledger in a file it does not run beside a controller.
     if (!rt.spec.ledger && (await refusedWhileRunning(rt, "run --once", file))) return 1;
     const progressed = await rt.controller.tick();
@@ -229,8 +196,6 @@ async function run(file: string, args: string[]): Promise<number> {
     process.stdout.write(JSON.stringify({ progressed, ...s }, null, 2) + "\n");
     return 0;
   }
-  const pollMs = Number(flag(args, "--poll-ms") ?? 5000);
-  const maxTicks = Number(flag(args, "--max-ticks") ?? 100000);
   // A ledger in a file has one writer, and its lock is what keeps it so.
   // A remote ledger keeps controllers apart itself, by their claims: nothing
   // is refused, and the file is only how `stop` finds this process.
@@ -305,7 +270,8 @@ async function refusedWhileRunning(rt: Runtime, what: string, specFile?: string)
   return true;
 }
 
-async function stop(file: string): Promise<number> {
+async function stop(args: string[]): Promise<number> {
+  const file = parseArgs(COMMANDS.stop, args).words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
   if (rt.spec.ledger) return stopShared(rt);
   const pidPath = pidFile(rt.stateDir, rt.spec.name);
@@ -375,7 +341,9 @@ async function controllerNote(rt: Runtime, events: Parameters<typeof liveClaims>
   return here.length ? `${here.length} controller(s) running on this host, holding no node` : "no controller holding a node";
 }
 
-async function status(file: string, args: string[]): Promise<number> {
+async function status(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.status, args);
+  const file = a.words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
   const summary = await rt.controller.summary();
@@ -383,7 +351,7 @@ async function status(file: string, args: string[]): Promise<number> {
   const nodes: NodePipelineState[] = loaded.nodes;
   const flaky = flakyTests(loaded.events);
   const upstream = await rt.controller.upstreamStatus();
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     const controllers = rt.spec.ledger ? liveClaims(loaded.events) : [];
     process.stdout.write(JSON.stringify({ summary, nodes, ...(controllers.length ? { controllers } : {}), ...(upstream.length ? { upstream } : {}), ...(flaky.length ? { flaky } : {}) }, null, 2) + "\n");
     return 0;
@@ -412,7 +380,9 @@ async function status(file: string, args: string[]): Promise<number> {
  * groups come from the graph as the provider derives it now; when the provider
  * cannot be asked, from the graph the ledger last recorded.
  */
-async function report(file: string, args: string[]): Promise<number> {
+async function report(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.report, args);
+  const file = a.words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
   const { nodes: states, events } = await rt.ledger.load();
   let graphNodes: Array<{ key: string; group?: string }>;
@@ -425,7 +395,7 @@ async function report(file: string, args: string[]): Promise<number> {
   }
   const selfClearingGates = new Set(rt.spec.pipeline.steps.flatMap((s) => (s.kind === "human" && s.acceptance.observer === "decisions-ruled" ? [s.id] : [])));
   const card = scorecard({ events, states, nodes: graphNodes, selfClearingGates });
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     process.stdout.write(JSON.stringify(card, null, 2) + "\n");
     return 0;
   }
@@ -471,7 +441,7 @@ async function report(file: string, args: string[]): Promise<number> {
     const num = (v: number): string => (Number.isInteger(v) ? String(v) : v.toFixed(2));
     out(`\nmeasured by checks (the latest value from each node)\n${formatRows(card.measures.map((m) => ({ measure: m.measure, nodes: m.nodes, mean: num(m.mean), min: num(m.min), max: num(m.max), lowest: m.lowest })), 50)}`);
   }
-  if (args.includes("--nodes")) {
+  if (a.has("--nodes")) {
     out(
       `\nby node\n${formatRows(
         card.nodes.map((n) => ({
@@ -505,18 +475,15 @@ async function report(file: string, args: string[]): Promise<number> {
  * the model checker's work (`model/check.sh trace <spec>`); this only writes
  * what it is given.
  */
-async function trace(file: string, args: string[]): Promise<number> {
+async function trace(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.trace, args);
+  const file = a.words[0]!;
   // `--ledger <file>` reads that file ledger under the spec's pipeline, in place of the engagement's own:
   // a copy of a ledger, or one kept as a fixture. Only the spec is loaded then: no provider, no adapter.
-  const ledgerAt = args.indexOf("--ledger");
+  const path = a.text("--ledger");
   let spec: EngagementSpec;
   let records: LedgerEventRecord[];
-  if (ledgerAt >= 0) {
-    const path = args[ledgerAt + 1];
-    if (!path || path.startsWith("--")) {
-      process.stderr.write("percheron: trace: --ledger needs a ledger file\n");
-      return 2;
-    }
+  if (path !== undefined) {
     if (!existsSync(path)) {
       process.stderr.write(`percheron: trace: there is no ledger at ${path}\n`);
       return 2;
@@ -529,19 +496,14 @@ async function trace(file: string, args: string[]): Promise<number> {
     records = (await rt.ledger.load()).events;
   }
   const t = traceOf(spec, records);
-  const outAt = args.indexOf("--out");
-  if (outAt >= 0) {
-    const dir = args[outAt + 1];
-    if (!dir || dir.startsWith("--")) {
-      process.stderr.write("percheron: trace: --out needs a directory\n");
-      return 2;
-    }
+  const dir = a.text("--out");
+  if (dir !== undefined) {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "TraceRun.tla"), traceModule(t));
     await writeFile(join(dir, "TraceRun.cfg"), traceConfig(TRACE_PROPERTIES));
     await writeFile(join(dir, "TraceRun.events.json"), JSON.stringify({ events: t.events.map(({ deps: _deps, ...e }) => e), unfollowed: t.respec?.unfollowed ?? [], respecAt: t.respec?.seq ?? null }));
   }
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     process.stdout.write(JSON.stringify(t, null, 2) + "\n");
     return 0;
   }
@@ -555,7 +517,7 @@ async function trace(file: string, args: string[]): Promise<number> {
       (t.foreign.length
         ? `  ${t.foreign.length} event(s) name a step this pipeline does not have (${[...new Set(t.foreign.map((f) => f.step))].join(", ")}): the spec was changed after they were written, and the model will stop at the first, event ${t.foreign[0]!.seq}\n`
         : "") +
-      (outAt >= 0 ? `  written to ${args[outAt + 1]}\n` : "  to check it against the model: model/check.sh trace <engagement.yaml>\n"),
+      (dir !== undefined ? `  written to ${dir}\n` : "  to check it against the model: model/check.sh trace <engagement.yaml>\n"),
   );
   return 0;
 }
@@ -563,11 +525,13 @@ async function trace(file: string, args: string[]): Promise<number> {
 /** The properties of Node.tla a recorded ledger is held to. */
 const TRACE_PROPERTIES = ["TypeOK", "BoundedRounds", "BoundedHops", "BoundedWork", "ComesToRest", "IrreversibleBehindGate"];
 
-async function findings(file: string, args: string[]): Promise<number> {
+async function findings(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.findings, args);
+  const file = a.words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
   const { events } = await rt.ledger.load();
   const r = findingsReport(events);
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     process.stdout.write(JSON.stringify(r, null, 2) + "\n");
     return 0;
   }
@@ -611,14 +575,16 @@ async function findings(file: string, args: string[]): Promise<number> {
 }
 
 /** The dispatches the ledger has a case for. Reads the ledger and starts nothing. */
-async function cases(file: string, args: string[]): Promise<number> {
+async function cases(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.cases, args);
+  const file = a.words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
-  const node = flag(args, "--node");
+  const node = a.text("--node");
   const { events } = await rt.ledger.load();
-  const found = filedCases(events).filter((c) => (!node || c.node === node) && (!args.includes("--escalated") || c.escalatedLater));
-  if (args.includes("--json")) {
+  const found = filedCases(events).filter((c) => (!node || c.node === node) && (!a.has("--escalated") || c.escalatedLater));
+  if (a.has("--json")) {
     process.stdout.write(`${JSON.stringify(found, null, 2)}\n`);
-  } else if (args.includes("--paths")) {
+  } else if (a.has("--paths")) {
     for (const c of found) process.stdout.write(`${c.ref}\n`);
   } else if (found.length === 0) {
     process.stdout.write(`${rt.spec.name}: no cases on record\n`);
@@ -636,14 +602,7 @@ async function cases(file: string, args: string[]): Promise<number> {
  * command line cannot be read, before anything is built or run.
  */
 async function replay(args: string[]): Promise<number> {
-  let parsed: ReplayArgs;
-  try {
-    parsed = replayArgs(args);
-  } catch (err) {
-    if (!(err instanceof ReplayUsage)) throw err;
-    process.stderr.write(`percheron: replay: ${err.message}\n${USAGE.split("\n").filter((l) => l.includes("percheron replay")).join("\n")}\n`);
-    return 2;
-  }
+  const parsed = replayArgs(args);
   const { bindings, repeat, maxUsd, json } = parsed;
   // Settled before the runtime is built: building it changes directory.
   const caseFiles = parsed.cases.map((f) => resolve(f));
@@ -719,57 +678,44 @@ async function replay(args: string[]): Promise<number> {
   return failed ? 1 : 0;
 }
 
-/** The words of a command line that are not the spec, not a flag and not a flag's value. */
-function positional(file: string, args: string[], valued: string[]): string[] {
-  return args.filter((a, i) => !a.startsWith("--") && a !== file && !valued.includes(args[i - 1] ?? ""));
-}
-
-async function reopen(file: string, args: string[]): Promise<number> {
-  const nodes = positional(file, args, ["--reason", "--feedback", "--by"]);
-  const reason = flag(args, "--reason");
-  if (nodes.length === 0 || !reason) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
+async function reopen(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.reopen, args);
+  const [file, ...nodes] = a.words as [string, ...string[]];
+  const reason = a.text("--reason")!;
+  if (a.has("--clear-feedback") && a.text("--feedback") !== undefined) throw new ArgsUsage("--feedback and --clear-feedback are both given: one leaves a note, the other removes it");
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "reopen", file)) return 1;
-  const feedback = args.includes("--clear-feedback") ? null : flag(args, "--feedback");
-  const by = flag(args, "--by");
+  const feedback = a.has("--clear-feedback") ? null : a.text("--feedback");
+  const by = a.text("--by");
   const done = await rt.controller.reopenMany(nodes, reason, {
     ...(feedback === undefined ? {} : { feedback }),
     ...(by ? { by } : {}),
-    ...(args.includes("--update-base") ? { updateBase: true } : {}),
-    ...(args.includes("--done") ? { done: true } : {}),
+    ...(a.has("--update-base") ? { updateBase: true } : {}),
+    ...(a.has("--done") ? { done: true } : {}),
   });
   process.stdout.write(`${rt.spec.name}: reopened ${done.length} node(s): ${done.join(", ")}; \`percheron run\` starts them again\n`);
   return 0;
 }
 
-async function retry(file: string, args: string[]): Promise<number> {
-  const node = positional(file, args, ["--reason", "--by", "--at"])[0];
-  const reason = flag(args, "--reason");
-  if (!node || !reason) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
+async function retry(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.retry, args);
+  const [file, node] = a.words as [string, string];
+  const reason = a.text("--reason")!;
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "retry", file)) return 1;
-  const from = flag(args, "--at");
-  const at = await rt.controller.retry(node, reason, flag(args, "--by"), from ? { at: from } : {});
+  const from = a.text("--at");
+  const at = await rt.controller.retry(node, reason, a.text("--by"), from ? { at: from } : {});
   process.stdout.write(`${rt.spec.name}: ${node} is back at ${at}; \`percheron run\` continues from there\n`);
   return 0;
 }
 
-async function reject(file: string, args: string[]): Promise<number> {
-  const node = positional(file, args, ["--reason", "--feedback"])[0];
-  const reason = flag(args, "--reason");
-  if (!node || !reason) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
+async function reject(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.reject, args);
+  const [file, node] = a.words as [string, string];
+  const reason = a.text("--reason")!;
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "reject", file)) return 1;
-  const feedback = flag(args, "--feedback");
+  const feedback = a.text("--feedback");
   await rt.controller.rejectGate(node, reason, feedback === undefined ? {} : { feedback });
   // Say where the node went: `reject` reads as "send back", and the usual route is `escalate`.
   const after = (await rt.ledger.load()).nodes.find((n) => n.nodeKey === node);
@@ -782,18 +728,17 @@ async function reject(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
-async function accept(file: string, args: string[]): Promise<number> {
-  const by = flag(args, "--by");
-  const note = flag(args, "--note");
-  const named = args.filter((a, i) => !a.startsWith("--") && a !== file && !["--by", "--note"].includes(args[i - 1] ?? ""));
-  if (!by || (named.length === 0) === !args.includes("--all")) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
+async function accept(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.accept, args);
+  const [file, ...named] = a.words as [string, ...string[]];
+  const by = a.text("--by")!;
+  const note = a.text("--note");
+  if (named.length === 0 && !a.has("--all")) throw new ArgsUsage("accept needs the nodes to sign off, or --all for every node that is waiting");
+  if (named.length && a.has("--all")) throw new ArgsUsage(`accept takes nodes or --all, not both ("${named[0]}" and --all are given)`);
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "accept", file)) return 1;
   const waiting = await rt.controller.awaitingSignOff();
-  const keys = args.includes("--all") ? waiting.map((w) => w.nodeKey) : named;
+  const keys = a.has("--all") ? waiting.map((w) => w.nodeKey) : named;
   if (keys.length === 0) {
     process.stdout.write(`${rt.spec.name}: nothing is waiting for a sign-off\n`);
     return 0;
@@ -827,7 +772,9 @@ function readerFor(branch: string | undefined): (path: string) => Promise<string
   };
 }
 
-async function decisions(file: string, args: string[]): Promise<number> {
+async function decisions(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.decisions, args);
+  const file = a.words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
   const listed = await rt.controller.decisions();
@@ -842,12 +789,12 @@ async function decisions(file: string, args: string[]): Promise<number> {
   }
   const waitingNow = all.filter((d) => d.status === "in-force" && !d.orphaned);
   const staleNow = all.filter((d) => d.stale);
-  const shown = args.includes("--stale") ? staleNow : args.includes("--all") ? all : waitingNow;
-  if (args.includes("--json")) {
+  const shown = a.has("--stale") ? staleNow : a.has("--all") ? all : waitingNow;
+  if (a.has("--json")) {
     process.stdout.write(JSON.stringify(shown, null, 2) + "\n");
     return 0;
   }
-  if (args.includes("--template")) {
+  if (a.has("--template")) {
     process.stdout.write(reviewTemplate(rt.spec.name, waitingNow));
     return 0;
   }
@@ -914,12 +861,9 @@ async function ruleAcross(rt: Runtime, inputs: RuleInputs, dryRun: boolean): Pro
   return out;
 }
 
-async function ruleBatch(file: string, args: string[]): Promise<number> {
-  const review = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
-  if (!review) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
+async function ruleBatch(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS["rule-batch"], args);
+  const [file, review] = a.words as [string, string];
   const { inputs, skipped, problems } = parseReviewFile(await readFile(review, "utf8"));
   if (problems.length) {
     process.stderr.write(`percheron: ${review}: ${problems.length} problem(s), nothing recorded\n${problems.map((p) => `  ${p}`).join("\n")}\n`);
@@ -929,7 +873,7 @@ async function ruleBatch(file: string, args: string[]): Promise<number> {
     process.stdout.write(`${review}: no rulings filled in (${skipped} left empty)\n`);
     return 0;
   }
-  const dryRun = args.includes("--dry-run");
+  const dryRun = a.has("--dry-run");
   const rt = await buildRuntime(file);
   const results = await ruleAcross(rt, inputs, dryRun);
   if (results === null) return 1;
@@ -953,28 +897,28 @@ function reportReopened(engagement: string, specFile: string | undefined, res: R
   );
 }
 
-async function rule(file: string, args: string[]): Promise<number> {
-  const id = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
-  const overruling = args.includes("--overrule") || args.includes("--overrule-with");
-  const outcomes = [args.includes("--confirm"), overruling, args.includes("--except")].filter(Boolean).length;
-  if (!id || outcomes !== 1) {
-    process.stderr.write(USAGE);
-    return 2;
+async function rule(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.rule, args);
+  const [file, id] = a.words as [string, string];
+  const replacementChoice = a.text("--overrule");
+  const replacementText = a.text("--overrule-with");
+  const given = [...(a.has("--confirm") ? ["--confirm"] : []), ...(replacementChoice !== undefined ? ["--overrule"] : []), ...(replacementText !== undefined ? ["--overrule-with"] : []), ...(a.has("--except") ? ["--except"] : [])];
+  if (given.length !== 1) {
+    throw new ArgsUsage(`rule takes one of --confirm, --overrule <option-id>, --overrule-with "<your own option>" and --except${given.length ? `, and ${given.join(" and ")} are given` : ", and none is given"}`);
   }
-  const replacementChoice = flag(args, "--overrule");
-  const replacementText = flag(args, "--overrule-with");
-  const reason = flag(args, "--reason");
-  const by = flag(args, "--by");
-  const dryRun = args.includes("--dry-run");
+  const overruling = replacementChoice !== undefined || replacementText !== undefined;
+  const reason = a.text("--reason");
+  const by = a.text("--by");
+  const dryRun = a.has("--dry-run");
   const rt = await buildRuntime(file);
   const results = await ruleAcross(
     rt,
     [{
       decision: id,
-      outcome: args.includes("--confirm") ? "confirm" : overruling ? "overrule" : "confirm-with-exception",
+      outcome: a.has("--confirm") ? "confirm" : overruling ? "overrule" : "confirm-with-exception",
       ...(replacementChoice ? { replacementChoice } : {}),
       ...(replacementText ? { replacementText } : {}),
-      ...(args.includes("--class-wide") ? { effect: "class-in-scope" as const } : {}),
+      ...(a.has("--class-wide") ? { effect: "class-in-scope" as const } : {}),
       ...(reason ? { reason } : {}),
       ...(by ? { by } : {}),
     }],
@@ -987,11 +931,13 @@ async function rule(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
-async function precedents(file: string, args: string[]): Promise<number> {
+async function precedents(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS.precedents, args);
+  const file = a.words[0]!;
   const rt = await buildRuntime(file, { log: () => {} });
   await rt.controller.plan();
   const res = await rt.controller.precedents();
-  if (args.includes("--json")) {
+  if (a.has("--json")) {
     process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     return 0;
   }
@@ -1005,89 +951,69 @@ async function precedents(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
-async function precedentAdd(file: string, args: string[]): Promise<number> {
-  const cls = flag(args, "--class");
-  const text = flag(args, "--text");
-  if (!cls || !text) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
-  const from = args.flatMap((a, i) => (a === "--from" && args[i + 1] ? [args[i + 1] as string] : []));
-  const by = flag(args, "--by");
+async function precedentAdd(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS["precedent-add"], args);
+  const file = a.words[0]!;
+  const cls = a.text("--class")!;
+  const text = a.text("--text")!;
+  const from = a.all("--from");
+  const by = a.text("--by");
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "precedent-add", file)) return 1;
-  const rule = await rt.controller.addStandingRule({ class: cls, statement: text, ...(from.length ? { from } : {}), ...(by ? { by } : {}), ...(args.includes("--every-class") ? { everyClass: true } : {}) });
+  const rule = await rt.controller.addStandingRule({ class: cls, statement: text, ...(from.length ? { from } : {}), ...(by ? { by } : {}), ...(a.has("--every-class") ? { everyClass: true } : {}) });
   process.stdout.write(`standing rule ${rule.ref.id} is in force\n`);
   return 0;
 }
 
-async function precedentRetire(file: string, args: string[]): Promise<number> {
-  const id = args.filter((a) => !a.startsWith("--")).find((a) => a !== file);
-  const reason = flag(args, "--reason");
-  if (!id || !reason) {
-    process.stderr.write(USAGE);
-    return 2;
-  }
+async function precedentRetire(args: string[]): Promise<number> {
+  const a = parseArgs(COMMANDS["precedent-retire"], args);
+  const [file, id] = a.words as [string, string];
+  const reason = a.text("--reason")!;
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "precedent-retire", file)) return 1;
-  await rt.controller.retireRule(id, reason, flag(args, "--by"));
+  await rt.controller.retireRule(id, reason, a.text("--by"));
   process.stdout.write(`standing rule ${id} retired\n`);
   return 0;
 }
 
+const HANDLERS: Record<CommandName, (args: string[]) => Promise<number>> = {
+  validate,
+  run,
+  status,
+  report,
+  trace,
+  findings,
+  reopen,
+  retry,
+  reject,
+  accept,
+  decisions,
+  rule,
+  "rule-batch": ruleBatch,
+  precedents,
+  "precedent-add": precedentAdd,
+  "precedent-retire": precedentRetire,
+  stop,
+  graph,
+  selftest,
+  cases,
+  replay,
+};
+
 async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
-  const file = rest.find((a) => !a.startsWith("--") && !/^\d+$/.test(a));
-  if (!cmd || !file) {
+  if (!cmd || !Object.hasOwn(HANDLERS, cmd)) {
     process.stderr.write(USAGE);
     return 2;
   }
-  switch (cmd) {
-    case "validate":
-      return validate(file, rest);
-    case "run":
-      return run(file, rest);
-    case "status":
-      return status(file, rest);
-    case "report":
-      return report(file, rest);
-    case "trace":
-      return trace(file, rest);
-    case "findings":
-      return findings(file, rest);
-    case "reopen":
-      return reopen(file, rest);
-    case "retry":
-      return retry(file, rest);
-    case "reject":
-      return reject(file, rest);
-    case "accept":
-      return accept(file, rest);
-    case "decisions":
-      return decisions(file, rest);
-    case "rule":
-      return rule(file, rest);
-    case "rule-batch":
-      return ruleBatch(file, rest);
-    case "precedents":
-      return precedents(file, rest);
-    case "precedent-add":
-      return precedentAdd(file, rest);
-    case "precedent-retire":
-      return precedentRetire(file, rest);
-    case "stop":
-      return stop(file);
-    case "graph":
-      return graph(file, rest);
-    case "selftest":
-      return selftest(file, rest);
-    case "cases":
-      return cases(file, rest);
-    case "replay":
-      return replay(rest);
-    default:
-      process.stderr.write(USAGE);
-      return 2;
+  const name = cmd as CommandName;
+  try {
+    // Each command reads its command line first, against what it declares, and throws `ArgsUsage` before it does anything else.
+    return await HANDLERS[name](rest);
+  } catch (err) {
+    if (!(err instanceof ArgsUsage)) throw err;
+    process.stderr.write(`percheron: ${name}: ${err.message}\n  ${COMMANDS[name].usage}\n`);
+    return 2;
   }
 }
 

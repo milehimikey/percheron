@@ -4,6 +4,17 @@ This page is for the person running the controller. It covers reading what perch
 writes, the knobs that bound a run, what the different ways a node can stop mean, and the
 problems people hit.
 
+## How a command line is read
+
+Every `percheron` command refuses a command line it cannot read, with exit 2 and a message
+naming the flag, before it does anything: a flag the command does not have, a flag that
+takes a value and has none (it is the last word, or the next word is another flag), a flag
+that takes one value given twice, a value given to a switch (`--json=true`), a number that
+is not one, and a word too many. Nothing is written to the ledger and no agent starts. A
+value is written `--flag value` or `--flag=value`. Every word that begins with `-` is read
+as a flag, so a value that begins with `-` takes the second form:
+`--reason="-1 was wrong"`. `percheron` with no command lists what each command accepts.
+
 ## Reading the log
 
 Every line is `[percheron HH:MM:SS] <node>: <event>`. The events you will see, in the order
@@ -243,11 +254,13 @@ wrong once runs are under way, and the rest go on after either; the command then
 
 ### The command line is read strictly
 
-Replay refuses a command line it cannot read, with exit 2, before anything is built or
-run: a flag that is not one of its own, a flag that takes a value and has none (`--max-usd`
-as the last word, or `--model --json`), a value given twice to a flag that takes one, a
-value given to `--keep` or `--json`, and a number that is not one. A value is written
-`--flag value` or `--flag=value`; both work for every flag that takes one. `--seed` is a
+Replay, like every command (see "How a command line is read"), refuses a command line it
+cannot read, with exit 2, before anything is built or run: a flag that is not one of its
+own, a flag that takes a value and has none (`--max-usd` as the last word, or
+`--model --json`), a value given twice to a flag that takes one (`--model` and `--binding`
+may be given more than once), a value given to `--keep` or `--json`, and a number that is
+not one. A value is written `--flag value` or `--flag=value`; both work for every flag
+that takes one. `--repeat` is a whole number from 1 to 1000 and `--seed` is a
 whole number from 0 to 2147483647. A name given both to `--model` and to `--binding` is
 refused, since the two rows could not be told apart: write the adapter's model too,
 `--binding <adapter>/<model>`.
@@ -351,7 +364,7 @@ reason is shown in `run --plan`.
 
 ## Before the first real run in a new environment
 
-`percheron selftest <spec> [--nodes <n>] [--base <branch>]` sends a trivial node through
+`percheron selftest <spec> [--nodes <n>] [--base <branch>] [--poll-ms N]` sends a trivial node through
 every step kind the spec uses, on the spec's own adapters, roles, models and ledger, with
 as many nodes at once as `scheduling.maxConcurrent` allows. Run it on a new machine, a new
 sandbox image or a new set of credentials before real work is dispatched. A fault found
@@ -671,7 +684,7 @@ note and a document disagree, also correct the document on the base and use
 A node put back by `retry` takes a place under `scheduling.maxConcurrent` like a node that
 starts. Put five back with three places and two wait their turn.
 
-`percheron retry <spec> <node> --reason "<what was fixed>" [--at <step>]` puts an escalated node back on
+`percheron retry <spec> <node> --reason "<what was fixed>" [--at <step>] [--by <name>]` puts an escalated node back on
 the step it stopped at, in a new generation. Nothing before that step runs again: no agent
 task, no new plan, no new pull request. Use it when the cause lay outside the work and you
 have fixed it: you signed in again, installed the missing tool, added the exception or the
@@ -875,7 +888,7 @@ question of the same class are shown what you ruled and why.
 `percheron precedent-add <spec> --class <class> --text "<the rule>"` writes a standing rule.
 It is in force at once and is handed to every dispatch from then on. It does not reopen
 anything by itself; rule on the decisions it contradicts to send that work back. Add
-`--from <decision-id>` to record which decisions prompted it.
+`--from <decision-id>` to record which decisions prompted it, once for each decision.
 
 `percheron precedent-retire <spec> <rule-id> --reason "<why>"` stops a standing rule being
 handed out. It stays on the ledger.
