@@ -96,3 +96,31 @@ test("commands: the words each takes", () => {
   assert.deepEqual(parseArgs(COMMANDS.graph, ["eng.yaml", "runs", "--node", "n1"]).words, ["eng.yaml", "runs"]);
   refused(COMMANDS.graph, ["eng.yaml", "runs", "more"], /"more" is one word too many/);
 });
+
+test("commands: the flags each command refuses together, and that each pair is refused naming both", () => {
+  const declared = Object.fromEntries(all.flatMap((c) => (c.excludes ? [[c.name, c.excludes.map((g) => g.flags.join(" | "))]] : [])));
+  assert.deepEqual(declared, {
+    run: ["--plan | --once", "--plan | --poll-ms", "--plan | --max-ticks", "--once | --poll-ms", "--once | --max-ticks"],
+    report: ["--nodes | --json"],
+    reopen: ["--feedback | --clear-feedback"],
+    decisions: ["--all | --stale", "--json | --template", "--all | --template", "--stale | --template"],
+    rule: ["--confirm | --overrule | --overrule-with | --except"],
+    cases: ["--paths | --json"],
+  });
+  for (const c of all) {
+    for (const group of c.excludes ?? []) {
+      assert.ok(group.why.length > 10, `${c.name}: says why`);
+      for (const name of group.flags) assert.ok(c.flags.some((f) => f.name === name), `${c.name}: ${name} is excluded and not declared`);
+      const give = (name: string): string[] => (c.flags.find((f) => f.name === name)!.takes ? [name, value(c.flags.find((f) => f.name === name)!)] : [name]);
+      const base = enough(c);
+      const without = (names: string[]) => base.filter((_, i) => !names.some((n) => base[i] === n || base[i - 1] === n));
+      for (const [i, first] of group.flags.entries()) {
+        assert.doesNotThrow(() => parseArgs(c, [...without([first]), ...give(first)]), `${c.name} ${first} alone`);
+        for (const second of group.flags.slice(i + 1)) {
+          // Named in the order the command declares them, whichever was typed first.
+          refused(c, [...without([first, second]), ...give(second), ...give(first)], new RegExp(`^${first} and ${second} are both given: `));
+        }
+      }
+    }
+  }
+});

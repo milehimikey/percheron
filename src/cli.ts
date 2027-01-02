@@ -9,9 +9,10 @@
  * Every command line is held to its command's declaration by `parseArgs`
  * (`args.ts`) before the command does anything: an unknown flag, a flag
  * without its value, a value given twice to a flag that takes one, a value
- * given to a switch and a number that is not one are each refused, exit 2.
- * A value is `--flag value` or `--flag=value`; one that begins with "-"
- * needs the second form.
+ * given to a switch, a number that is not one and two flags that do not go
+ * together are each refused, exit 2. A value is `--flag value` or
+ * `--flag=value`; one that looks like a flag (one or two dashes, then a
+ * letter) needs the second form.
  *
  * validate: static spec validation — ok/issues with severity, exact field path
  *   and the fixing action. Exit 0 ok (warnings allowed), 1 errors, 2 usage.
@@ -122,6 +123,9 @@ async function selftest(args: string[]): Promise<number> {
 async function graph(args: string[]): Promise<number> {
   const a = parseArgs(COMMANDS.graph, args);
   const [file, question] = a.words as [string, string?];
+  // With no question the questions are listed, as a table: a flag would have nothing to act on.
+  const idle = ["--node", "--class"].find((f) => a.text(f) !== undefined) ?? (a.has("--json") ? "--json" : undefined);
+  if (!question && idle) throw new ArgsUsage(`${idle} is given and no question is: with no question the questions are listed, and ${idle} would do nothing`);
   const { spec } = await loadSpecFile(file);
   if (!spec.ledger?.remote) {
     process.stderr.write("percheron: graph: this engagement keeps its ledger in a file; the graph is kept by the ledger service (`ledger.remote`)\n");
@@ -678,11 +682,17 @@ async function replay(args: string[]): Promise<number> {
   return failed ? 1 : 0;
 }
 
+/** A node named twice on one command line is a slip: the second is another node misnamed, or the first pasted again. */
+function refuseTwice(command: string, nodes: string[]): void {
+  const twice = nodes.find((n, i) => nodes.indexOf(n) !== i);
+  if (twice !== undefined) throw new ArgsUsage(`${command} is given the node "${twice}" twice`);
+}
+
 async function reopen(args: string[]): Promise<number> {
   const a = parseArgs(COMMANDS.reopen, args);
   const [file, ...nodes] = a.words as [string, ...string[]];
   const reason = a.text("--reason")!;
-  if (a.has("--clear-feedback") && a.text("--feedback") !== undefined) throw new ArgsUsage("--feedback and --clear-feedback are both given: one leaves a note, the other removes it");
+  refuseTwice("reopen", nodes);
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "reopen", file)) return 1;
   const feedback = a.has("--clear-feedback") ? null : a.text("--feedback");
@@ -735,6 +745,7 @@ async function accept(args: string[]): Promise<number> {
   const note = a.text("--note");
   if (named.length === 0 && !a.has("--all")) throw new ArgsUsage("accept needs the nodes to sign off, or --all for every node that is waiting");
   if (named.length && a.has("--all")) throw new ArgsUsage(`accept takes nodes or --all, not both ("${named[0]}" and --all are given)`);
+  refuseTwice("accept", named);
   const rt = await buildRuntime(file);
   if (await refusedWhileRunning(rt, "accept", file)) return 1;
   const waiting = await rt.controller.awaitingSignOff();
@@ -902,11 +913,9 @@ async function rule(args: string[]): Promise<number> {
   const [file, id] = a.words as [string, string];
   const replacementChoice = a.text("--overrule");
   const replacementText = a.text("--overrule-with");
-  const given = [...(a.has("--confirm") ? ["--confirm"] : []), ...(replacementChoice !== undefined ? ["--overrule"] : []), ...(replacementText !== undefined ? ["--overrule-with"] : []), ...(a.has("--except") ? ["--except"] : [])];
-  if (given.length !== 1) {
-    throw new ArgsUsage(`rule takes one of --confirm, --overrule <option-id>, --overrule-with "<your own option>" and --except${given.length ? `, and ${given.join(" and ")} are given` : ", and none is given"}`);
-  }
   const overruling = replacementChoice !== undefined || replacementText !== undefined;
+  // More than one of them is refused by the declaration; none is refused here.
+  if (!a.has("--confirm") && !overruling && !a.has("--except")) throw new ArgsUsage('rule needs one of --confirm, --overrule <option-id>, --overrule-with "<your own option>" and --except');
   const reason = a.text("--reason");
   const by = a.text("--by");
   const dryRun = a.has("--dry-run");

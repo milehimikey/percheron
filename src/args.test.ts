@@ -15,8 +15,13 @@ const DEMO: CommandDecl = {
     { name: "--max-usd", takes: "dollars" },
     { name: "--done" },
     { name: "--json" },
+    { name: "--dry-run" },
   ],
   words: { least: 1, most: 3, what: "an engagement file and at most two nodes" },
+  excludes: [
+    { flags: ["--done", "--json"], why: "one does, the other prints" },
+    { flags: ["--dry-run", "--json", "--count"], why: "no two of them go together" },
+  ],
   usage: "percheron demo <engagement.yaml> [<node>] [<node>] --reason <why>",
 };
 const BARE: CommandDecl = { name: "bare", flags: [], words: { least: 1, most: 1, what: "an engagement file and no other word" }, usage: "percheron bare <engagement.yaml>" };
@@ -49,20 +54,59 @@ test("args: words, switches, text and numbers, with a value in either spelling a
   assert.deepEqual(parseArgs(DEMO, ["eng.yaml", "-", "--reason", "-"]).words, ["eng.yaml", "-"]);
 });
 
-test("args: a value that begins with a dash is written with the equals sign", () => {
-  assert.equal(parseArgs(DEMO, ["eng.yaml", "--reason=-1 was wrong"]).text("--reason"), "-1 was wrong");
-  assert.equal(parseArgs(DEMO, ["eng.yaml", "--reason=--by"]).text("--reason"), "--by");
-  refused(["eng.yaml", "--reason", "-1 was wrong"], /--reason needs a value and has none: "-1 was wrong" after it reads as a flag \(a value that begins with "-" is written --reason=<value>\)/);
-  // A negative number reaches the number check, and is refused there, only when it is written with the equals sign.
+test("args: after a value flag the next word is its value unless it looks like a flag: dashes, then a letter", () => {
+  // A bulleted note, a reason that opens with a number, a lone dash or two: values, in either spelling.
+  for (const value of ["- add tests", "-1 was wrong", "-5", "--", "---", "-", "- ", "-.5", "--5 of them", "-é"]) {
+    assert.equal(parseArgs(DEMO, ["eng.yaml", "--reason", value]).text("--reason"), value, value);
+    assert.equal(parseArgs(DEMO, ["eng.yaml", `--reason=${value}`]).text("--reason"), value, value);
+  }
+  // One or two dashes and a letter is a flag, whether the command has it or not: the value was left out.
+  for (const flag of ["--done", "--json", "-x", "-X", "--no-such", "--by=mk", "-a b"]) {
+    refused(["eng.yaml", "--reason", flag], new RegExp(`--reason needs a value and has none: "${flag}" after it reads as a flag \\(a value that looks like a flag is written --reason=<value>\\)`));
+    assert.equal(parseArgs(DEMO, ["eng.yaml", `--reason=${flag}`]).text("--reason"), flag, flag);
+  }
+  // A negative number reaches the number check in either spelling, and is refused there.
   refused(["eng.yaml", "--reason=r", "--count=-1"], /--count takes a whole number from 1 to 10, not "-1"/);
-  refused(["eng.yaml", "--reason=r", "--count", "-1"], /--count needs a value and has none/);
+  refused(["eng.yaml", "--reason=r", "--count", "-1"], /--count takes a whole number from 1 to 10, not "-1"/);
+  // Where no value is due the rule is the old one: a word that begins with a dash is a flag.
+  refused(["eng.yaml", "--reason", "r", "-5"], /demo has no flag "-5"/);
+  refused(["eng.yaml", "- add tests", "--reason", "r"], /demo has no flag "- add tests"/);
+  refused(["--", "eng.yaml", "--reason", "r"], /demo has no flag "--"/);
+});
+
+test("args: a word that begins with a dash that is not the keyboard's is refused as a flag typed wrongly", () => {
+  for (const dash of ["\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212", "\uFE58", "\uFE63", "\uFF0D"]) {
+    const hex = dash.codePointAt(0)!.toString(16).toUpperCase();
+    refused(["eng.yaml", `${dash}done`, "--reason", "r"], new RegExp(`"${dash}done" begins with a dash that is not "-" \\(U\\+${hex}\\): it looks like a flag typed with the wrong dash`));
+    refused(["eng.yaml", "--reason", "r", `${dash}${dash}json`], /looks like a flag typed with the wrong dash/);
+    refused(["eng.yaml", "--reason", "r", `${dash}-json`], /looks like a flag typed with the wrong dash/);
+    refused(["eng.yaml", "--reason", "r", `${dash} a word`], /looks like a flag typed with the wrong dash/);
+    // Where a value is due, such a dash and then a letter is a flag typed wrongly too; and then anything else is a value.
+    refused(["eng.yaml", "--reason", `${dash}done`], /looks like a flag typed with the wrong dash/);
+    refused(["eng.yaml", "--reason", `${dash}${dash}done`], /looks like a flag typed with the wrong dash/);
+    assert.equal(parseArgs(DEMO, ["eng.yaml", "--reason", `${dash} add tests`]).text("--reason"), `${dash} add tests`);
+    assert.equal(parseArgs(DEMO, ["eng.yaml", "--reason", `${dash}1 was wrong`]).text("--reason"), `${dash}1 was wrong`);
+    assert.equal(parseArgs(DEMO, ["eng.yaml", `--reason=${dash}done`]).text("--reason"), `${dash}done`);
+  }
+  // Inside a word such a dash is only a character.
+  assert.deepEqual(parseArgs(DEMO, ["eng.yaml", "slice\u2013two", "--reason", "a \u2014 b"]).words, ["eng.yaml", "slice\u2013two"]);
+});
+
+test("args: two flags the command declares it cannot take together are refused, naming both", () => {
+  refused(["eng.yaml", "--reason", "r", "--done", "--json"], /^--done and --json are both given: one does, the other prints$/);
+  refused(["eng.yaml", "--reason", "r", "--json", "--done"], /^--done and --json are both given/);
+  refused(["eng.yaml", "--reason", "r", "--count=2", "--dry-run"], /^--dry-run and --count are both given: no two of them go together$/);
+  refused(["eng.yaml", "--reason", "r", "--count", "2", "--by=mk", "--json"], /^--json and --count are both given/);
+  assert.doesNotThrow(() => parseArgs(DEMO, ["eng.yaml", "--reason", "r", "--done", "--by", "mk"]));
+  assert.doesNotThrow(() => parseArgs(DEMO, ["eng.yaml", "--reason", "r", "--json", "--from", "a", "--from", "b"]));
 });
 
 test("args: an unknown flag is refused and the command's flags are named", () => {
-  refused(["eng.yaml", "--reason", "r", "--bye", "mk"], /demo has no flag "--bye" \(it has --reason, --by, --from, --count, --max-usd, --done, --json\)/);
+  refused(["eng.yaml", "--reason", "r", "--bye", "mk"], /demo has no flag "--bye" \(it has --reason, --by, --from, --count, --max-usd, --done, --json, --dry-run\)/);
   refused(["eng.yaml", "--reason", "r", "--bye=mk"], /demo has no flag "--bye"/);
   refused(["eng.yaml", "--reason", "r", "-d"], /demo has no flag "-d"/);
   refused(["eng.yaml", "--reason", "r", "--"], /demo has no flag "--"/);
+  refused(["eng.yaml", "--reason", "r", "-5"], /demo has no flag "-5"/);
   refused(["eng.yaml", "--Reason", "r"], /demo has no flag "--Reason"/);
   refused(["eng.yaml", "--json"], /bare has no flag "--json" \(it takes no flags\)/, BARE);
 });

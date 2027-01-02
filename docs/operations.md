@@ -10,10 +10,17 @@ Every `percheron` command refuses a command line it cannot read, with exit 2 and
 naming the flag, before it does anything: a flag the command does not have, a flag that
 takes a value and has none (it is the last word, or the next word is another flag), a flag
 that takes one value given twice, a value given to a switch (`--json=true`), a number that
-is not one, and a word too many. Nothing is written to the ledger and no agent starts. A
-value is written `--flag value` or `--flag=value`. Every word that begins with `-` is read
-as a flag, so a value that begins with `-` takes the second form:
-`--reason="-1 was wrong"`. `percheron` with no command lists what each command accepts.
+is not one, two flags that do not go together (`run --once --plan`, `cases --json --paths`),
+a node named twice on `accept` or `reopen`, and a word too many. Nothing is written to the
+ledger and no agent starts. `percheron` with no command lists what each command accepts.
+
+A value is written `--flag value` or `--flag=value`. After a flag that takes a value, the
+next word is that value unless it looks like a flag, which is one or two dashes and then a
+letter: `--feedback "- add tests"` and `--reason "-1 was wrong"` are read as written, and
+`--reason --done` is a reason left out. A value that does look like a flag takes the
+equals sign: `--reason="--done was wrong"`. A word that begins with a dash the keyboard
+does not have (an en dash, an em dash, a minus sign, as a word processor writes `--all`) is
+refused as a flag typed with the wrong dash.
 
 ## Reading the log
 

@@ -192,7 +192,7 @@ export function traceModule(trace: Trace, name = "TraceRun"): string {
   const routes = (s: string) => `[${EXITS.map((x) => `${x} |-> ${str(trace.on[s]![x])}`).join(", ")}]`;
   return [
     `---- MODULE ${name} ----`,
-    `\\* Written by \`percheron trace --tla\` from the ledger of ${trace.engagement}: ${trace.events.length} events. Not for editing.`,
+    `\\* Written by \`percheron trace --out <dir>\` from the ledger of ${trace.engagement}: ${trace.events.length} events. Not for editing.`,
     "EXTENDS NodeTrace, TLC",
     `T_Nodes == ${set(trace.nodes)}`,
     `T_Steps == <<${trace.steps.map(str).join(", ")}>>`,

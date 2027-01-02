@@ -123,6 +123,14 @@ test("cli: a mistyped `run` or `selftest` is refused before a ledger exists or a
     [["run", E, "--poll-ms=-5"], /--poll-ms takes a whole number/],
     [["run", E, "n1"], /run takes an engagement file and no other word, and "n1" is one word too many/],
     [["run", "--once"], /run needs an engagement file/],
+    // Flags that do not go together: one of them once won and the rest were dropped.
+    [["run", E, "--once", "--plan", "--poll-ms", "5", "--max-ticks", "3"], /--plan and --once are both given: --plan prints the graph and dispatches nothing, --once runs one tick/],
+    [["run", E, "--plan", "--poll-ms", "5"], /--plan and --poll-ms are both given/],
+    [["run", E, "--max-ticks=3", "--plan"], /--plan and --max-ticks are both given/],
+    [["run", E, "--once", "--max-ticks", "7"], /--once and --max-ticks are both given: --once runs one tick, whatever the most is/],
+    [["run", E, "--poll-ms", "5", "--once"], /--once and --poll-ms are both given/],
+    [["run", E, "\u2014once"], /"\u2014once" begins with a dash that is not "-" \(U\+2014\): it looks like a flag typed with the wrong dash/],
+    [["run", E, "\u2013\u2013max-ticks", "5"], /begins with a dash that is not "-" \(U\+2013\)/],
     [["selftest", E, "--node", "1"], /selftest has no flag "--node" \(it has --nodes, --base, --poll-ms\)/],
     [["selftest", E, "--nodes"], /--nodes needs a value and has none/],
     [["selftest", E, "--nodes", "--base", "main"], /--nodes needs a value and has none/],
@@ -168,7 +176,16 @@ test("cli: a mistyped accept, reject, reopen or retry is refused and the ledger 
     [["reject", E, "n2", "--reason", "no", "--by", "mk"], /reject has no flag "--by" \(it has --reason, --feedback\)/],
     [["reject", E, "n2", "--reason"], /--reason needs a value and has none/],
     [["reject", E, "n2", "--reason", "--feedback", "x"], /--reason needs a value and has none/],
-    [["reject", E, "n2", "--reason", "-1 was wrong"], /--reason needs a value and has none: "-1 was wrong" after it reads as a flag \(a value that begins with "-" is written --reason=<value>\)/],
+    [["reject", E, "n2", "--reason", "--was wrong"], /--reason needs a value and has none: "--was wrong" after it reads as a flag \(a value that looks like a flag is written --reason=<value>\)/],
+    // The wrong dash, as a word processor writes it: once read as a node that did not exist, after the ledger was opened.
+    [["accept", E, "n1", "\u2014all", "--by", "mk"], /"\u2014all" begins with a dash that is not "-" \(U\+2014\): it looks like a flag typed with the wrong dash/],
+    [["accept", E, "n1", "\u2013\u2013by", "mk"], /looks like a flag typed with the wrong dash/],
+    [["accept", E, "n1", "--by", "\u2212\u2212note"], /looks like a flag typed with the wrong dash/],
+    [["reject", E, "n2", "\u2212\u2212reason", "no"], /begins with a dash that is not "-" \(U\+2212\)/],
+    // A node named twice: `accept` once wrote two sign-offs for it.
+    [["accept", E, "n1", "n1", "--by", "mk"], /accept is given the node "n1" twice/],
+    [["accept", E, "n1", "n2", "n1", "--by", "mk"], /accept is given the node "n1" twice/],
+    [["reopen", E, "n2", "n1", "n2", "--reason", "again"], /reopen is given the node "n2" twice/],
     [["reject", E, "n2", "--reason", "no", "--feedbck", "x"], /reject has no flag "--feedbck"/],
     [["reject", E, "n2", "--reason", "no", "--feedback"], /--feedback needs a value and has none/],
     [["reject", E, "n2"], /reject needs --reason <value>/],
@@ -214,9 +231,11 @@ test("cli: a mistyped ruling, rule-batch or precedent is refused and the ledger 
     [["rule", E, "d1", "--overrule", "a", "--overrule", "b"], /--overrule is given twice/],
     [["rule", E, "d1", "--overrule-with"], /--overrule-with needs a value and has none/],
     [["rule", E, "d1", "--overule", "b"], /rule has no flag "--overule"/],
-    [["rule", E, "d1", "--overrule", "b", "--overrule-with", "my own"], /rule takes one of --confirm, .* and --overrule and --overrule-with are given/],
-    [["rule", E, "d1", "--confirm", "--except"], /rule takes one of --confirm, .* and --confirm and --except are given/],
-    [["rule", E, "d1", "--reason", "why"], /rule takes one of --confirm, .* and none is given/],
+    [["rule", E, "d1", "--overrule", "b", "--overrule-with", "my own"], /--overrule and --overrule-with are both given: a ruling is one of --confirm, --overrule <option-id>, --overrule-with "<your own option>" and --except/],
+    [["rule", E, "d1", "--confirm", "--except"], /--confirm and --except are both given/],
+    [["rule", E, "d1", "--reason", "why"], /rule needs one of --confirm, --overrule <option-id>, --overrule-with "<your own option>" and --except/],
+    [["rule", E, "d1", "--except", "--overrule-with", "mine"], /--overrule-with and --except are both given/],
+    [["rule", E, "d1", "--overrule=b", "--confirm"], /--confirm and --overrule are both given/],
     [["rule", E, "--confirm"], /rule needs an engagement file and one decision id/],
     [["rule", E, "d1", "d2", "--confirm"], /"d2" is one word too many/],
     // A dry run that is misspelt is not a dry run: it once recorded every ruling in the file.
@@ -260,6 +279,17 @@ test("cli: the commands that only read refuse what they cannot read too", async 
     [["validate", E, "--strict"], /validate has no flag "--strict"/],
     [["findings", E, "--json", "--json=1"], /--json takes no value/],
     [["precedents", E, "extra"], /"extra" is one word too many/],
+    // One way of printing once won and the other flag did nothing.
+    [["cases", E, "--json", "--paths"], /--paths and --json are both given: each is a way to print the cases, and only one is printed/],
+    [["decisions", E, "--stale", "--all", "--template", "--json"], /--all and --stale are both given: each says which decisions to list/],
+    [["decisions", E, "--template", "--json"], /--json and --template are both given/],
+    [["decisions", E, "--all", "--template"], /--all and --template are both given: the review file is of the decisions awaiting a ruling/],
+    [["decisions", E, "--template", "--stale"], /--stale and --template are both given/],
+    [["report", E, "--json", "--nodes"], /--nodes and --json are both given: --json has every node already/],
+    [["graph", E, "--node", "n1"], /--node is given and no question is/],
+    [["graph", E, "--class=naming"], /--class is given and no question is/],
+    [["graph", E, "--json"], /--json is given and no question is: with no question the questions are listed, and --json would do nothing/],
+    [["status", E, "\uFF0Djson"], /looks like a flag typed with the wrong dash/],
   ]);
   assert.equal(await ledgerText(), before);
 });
@@ -289,17 +319,25 @@ test("cli: typed rightly, in either spelling and with flags before the words, th
   assert.equal(all.code, 0, all.stderr);
   assert.match(all.stdout, /smoke: mk signed off 1 node\(s\): n2/);
 
-  const reopened = await percheron("reopen", E, "n1", "n2", "--done", "--reason=again", "--by=mk", "--clear-feedback");
+  // After a value flag, a word that opens with a dash and no letter is the value: a bulleted note, a reason that opens with a number.
+  const reopened = await percheron("reopen", E, "n1", "n2", "--done", "--reason", "-1 was wrong, again", "--by=mk", "--feedback", "- add tests");
   assert.equal(reopened.code, 0, reopened.stderr);
   assert.equal(reopened.stdout, "smoke: reopened 2 node(s): n1, n2; `percheron run` starts them again\n");
+  assert.match(await ledgerText(), /"-1 was wrong, again"/);
+  assert.match(await ledgerText(), /"humanNote": "- add tests"/);
+  // The flags that exclude each other still work alone, and the flags that go together still go together.
+  for (const args of [["cases", E, "--paths", "--escalated", "--node", "n1"], ["cases", E, "--json", "--node=n1"], ["decisions", E, "--stale", "--json"], ["decisions", E, "--all"], ["decisions", E, "--template"], ["report", E, "--nodes"], ["report", E, "--json"], ["run", E, "--plan"]]) {
+    const got = await percheron(...args);
+    assert.equal(got.code, 0, `${args.join(" ")}\n${got.stderr}`);
+  }
 
   const added = await percheron("precedent-add", E, "--class=naming", "--text", "names are kebab-case", "--every-class", "--by", "mk");
   assert.equal(added.code, 0, added.stderr);
   assert.equal(added.stdout, "standing rule smoke/naming/1 is in force\n");
-  const retired = await percheron("precedent-retire", E, "smoke/naming/1", "--reason=-case is not the point", "--by=mk");
+  const retired = await percheron("precedent-retire", E, "smoke/naming/1", "--reason", "\u2014 case is not the point", "--by=mk");
   assert.equal(retired.code, 0, retired.stderr);
   assert.equal(retired.stdout, "standing rule smoke/naming/1 retired\n");
-  assert.match(await ledgerText(), /"-case is not the point"/);
+  assert.match(await ledgerText(), /"\u2014 case is not the point"/);
 
   // A ruling that is read reaches the ledger's own answer: the decision is not there. Exit 1, not 2.
   const ruled = await percheron("rule", E, "d1", "--overrule=b", "--reason=-1 was wrong", "--by", "mk", "--class-wide", "--dry-run");

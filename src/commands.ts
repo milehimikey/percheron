@@ -30,6 +30,13 @@ export const COMMANDS = {
     name: "run",
     flags: [on("--plan"), on("--once"), whole("--poll-ms", 0, MAX_POLL_MS), whole("--max-ticks", 0, 1_000_000_000)],
     words: SPEC_ONLY,
+    excludes: [
+      { flags: ["--plan", "--once"], why: "--plan prints the graph and dispatches nothing, --once runs one tick" },
+      { flags: ["--plan", "--poll-ms"], why: "--plan prints the graph and does not run, so there is nothing to poll" },
+      { flags: ["--plan", "--max-ticks"], why: "--plan prints the graph and does not run, so there are no ticks to count" },
+      { flags: ["--once", "--poll-ms"], why: "--once runs one tick and does not wait for another" },
+      { flags: ["--once", "--max-ticks"], why: "--once runs one tick, whatever the most is" },
+    ],
     usage: "percheron run      <engagement.yaml> [--plan] [--once] [--poll-ms N] [--max-ticks N]",
   },
   status: {
@@ -42,6 +49,7 @@ export const COMMANDS = {
     name: "report",
     flags: [on("--nodes"), JSON_FLAG],
     words: SPEC_ONLY,
+    excludes: [{ flags: ["--nodes", "--json"], why: "--json has every node already, so --nodes would add nothing" }],
     usage: "percheron report   <engagement.yaml> [--nodes] [--json]   (the scorecard, from the ledger: cost, rework, waits and a person's acts, per group and in total; --nodes adds a row per node)",
   },
   findings: {
@@ -60,6 +68,7 @@ export const COMMANDS = {
     name: "reopen",
     flags: [text("--reason", { required: true }), text("--feedback"), on("--clear-feedback"), on("--update-base"), on("--done"), text("--by")],
     words: { least: 2, most: Infinity, what: "an engagement file and at least one node" },
+    excludes: [{ flags: ["--feedback", "--clear-feedback"], why: "one leaves a note, the other removes it" }],
     usage:
       "percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; refused while a controller runs)",
   },
@@ -85,6 +94,12 @@ export const COMMANDS = {
     name: "decisions",
     flags: [on("--all"), on("--stale"), JSON_FLAG, on("--template")],
     words: SPEC_ONLY,
+    excludes: [
+      { flags: ["--all", "--stale"], why: "each says which decisions to list, and only one list is printed" },
+      { flags: ["--json", "--template"], why: "each is a way to print the decisions, and only one is printed" },
+      { flags: ["--all", "--template"], why: "the review file is of the decisions awaiting a ruling, whatever else is asked for" },
+      { flags: ["--stale", "--template"], why: "the review file is of the decisions awaiting a ruling, whatever else is asked for" },
+    ],
     usage: "percheron decisions <engagement.yaml> [--all] [--stale] [--json] [--template]   (the review queue; --all includes ruled and superseded; --stale lists decisions, ruled or not, whose cited basis no longer reads as it did; --template prints a review file to fill in)",
   },
   "rule-batch": {
@@ -97,6 +112,7 @@ export const COMMANDS = {
     name: "rule",
     flags: [on("--confirm"), text("--overrule"), text("--overrule-with"), on("--except"), text("--reason"), on("--class-wide"), text("--by"), on("--dry-run")],
     words: { least: 2, most: 2, what: "an engagement file and one decision id" },
+    excludes: [{ flags: ["--confirm", "--overrule", "--overrule-with", "--except"], why: "a ruling is one of --confirm, --overrule <option-id>, --overrule-with \"<your own option>\" and --except" }],
     usage:
       "percheron rule     <engagement.yaml> <decision-id> (--confirm | --overrule <option-id> | --overrule-with \"<your own option>\" | --except) [--reason \"<why>\"] [--class-wide] [--by <name>] [--dry-run]   (refused while a controller runs)",
   },
@@ -141,6 +157,7 @@ export const COMMANDS = {
     name: "cases",
     flags: [on("--escalated"), text("--node"), on("--paths"), JSON_FLAG],
     words: SPEC_ONLY,
+    excludes: [{ flags: ["--paths", "--json"], why: "each is a way to print the cases, and only one is printed" }],
     usage: "percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]   (the dispatches on record, each with the file that says what the agent was given; --escalated keeps those of nodes that escalated afterwards)",
   },
   replay: REPLAY,
@@ -153,7 +170,7 @@ export const USAGE = [
   "usage:",
   ...Object.values(COMMANDS).map((c) => `  ${c.usage}`),
   "",
-  "  A flag's value is written `--flag value` or `--flag=value`; one that begins with \"-\" needs the second: --reason=\"-1 was wrong\".",
-  "  A command line that cannot be read (an unknown flag, a flag without its value, a value given twice, a number that is not one) is refused with exit 2 before anything is done.",
+  "  A flag's value is written `--flag value` or `--flag=value`; one that looks like a flag (one or two dashes, then a letter) needs the second: --reason=\"--done was wrong\".",
+  "  A command line that cannot be read (an unknown flag, a flag without its value, a value given twice, a number that is not one, two flags that do not go together) is refused with exit 2 before anything is done.",
   "",
 ].join("\n");
