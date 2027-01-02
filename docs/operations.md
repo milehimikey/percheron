@@ -1064,8 +1064,9 @@ was merged. Set it up once per repository.
 2. In the repository's settings on GitHub, add a webhook. The payload URL is
    `https://<where the service is reachable>/v1/webhooks/github`, the content type is
    `application/json`, the secret is the one from step 1, and the only event needed is
-   "Pull requests". A gate that the forge can also refuse (below) needs "Check runs" and
-   "Pull request reviews" as well.
+   "Pull requests". A gate that the forge can also refuse (below) needs "Check runs",
+   "Statuses" and "Pull request reviews" as well. "Statuses" is for CI that reports
+   through commit statuses (Jenkins, some hosted services); leave it out if none does.
 3. In the spec, name the observer on the gate and say which repository it is:
 
    ```yaml
@@ -1090,9 +1091,21 @@ What to expect:
 - With `candidateRef: branch`, only a merge seen after the node began its work counts. An
   older merge of a branch with the same name is ignored. With `candidateRef: pr` the
   pull request is named by number and no such rule is needed.
-- A delivery the service never received leaves the gate parked. GitHub lists every
-  delivery under the webhook's "Recent Deliveries" and can send one again. A delivery that
-  was received is not recorded twice.
+- With `candidateRef: branch`, the branch is one of the repository named in `observers`.
+  A pull request from a fork is never found by a branch name, whatever its own branch is
+  called, so merging one does not clear such a gate. A node whose pull request comes from
+  a fork uses `candidateRef: pr`.
+- A delivery the service never received leaves the gate parked. GitHub does not send a
+  failed delivery again by itself. It lists every delivery of the last three days under
+  the webhook's "Recent Deliveries", with a "Redeliver" button; the same is in its API
+  (`gh api repos/<owner>/<repo>/hooks/<hook>/deliveries`, then
+  `gh api -X POST repos/<owner>/<repo>/hooks/<hook>/deliveries/<id>/attempts`). So after
+  the service was down, send again what that list shows as failed. A delivery sent again
+  has the id it first had: one the service already recorded is answered
+  `{"recorded":0,"duplicate":true}` and changes nothing, and one it missed is recorded.
+  The order they arrive in does not matter: a fact says when the delivery says the thing
+  happened, and the gate goes by that. The service does not ask GitHub for what it
+  missed; that needs a credential it does not hold.
 - The service must be reachable from GitHub over HTTPS. Expose only `/v1/webhooks/`. The
   rest of the service is for controllers, and should ask for `PERCHERON_LEDGER_TOKEN`.
 
@@ -1114,13 +1127,18 @@ what the forge reported take the gate's `failed` route by itself:
   on: { done: node-done, failed: implement }
 ```
 
-A gate without `failedOn` behaves as it did before the key existed. The rules, which are
-the owner's rulings of 2027-01-01:
+A gate without `failedOn` behaves as it did before the key existed. The rules about check
+runs and reviews are the owner's rulings of 2027-01-01. What is said here about commit
+statuses, about deliveries that arrive late, and about finding checks by the head commit
+was added on 2027-01-02 to apply those rulings to them, and is the owner's to overrule:
 
 - **Which checks count.** The ones named, by the name the forge shows on the pull request
-  (for GitHub Actions, the job's name). `checks: all` counts every check run of the
-  commit. Only check runs are read; a CI system that reports through commit statuses is
-  not seen.
+  (for GitHub Actions, the job's name). `checks: all` counts every check of the commit. A
+  check is a check run or a commit status, which is how older CI reports. A status is
+  named by its context, written exactly as the forge shows it
+  (`continuous-integration/jenkins/pr-merge`), and is compared by hash as a check run's
+  name is. A check run and a status under one name are one check, and the newer report
+  stands.
 - **When a named list decides.** Not until every named check has reported on the head
   commit. Then, if any failed, the node is sent back once and is told all of them, so one
   round of work answers every failure. A named check that never reports (a workflow
@@ -1131,17 +1149,36 @@ the owner's rulings of 2027-01-01:
   suites stay queued for ever.
 - **Which result of a check.** A check run concluded `failure`, `timed_out` or
   `startup_failure` failed. `success`, `neutral` and `skipped` passed. `cancelled`,
-  `stale` and `action_required` say nothing about the work and are ignored.
-- **A check that is run again.** It stands as its newest run on the head commit says. One
+  `stale` and `action_required` say nothing about the work and are ignored. A status
+  reported `failure` or `error` failed and `success` passed. `pending` is a report still
+  to come and is ignored, so a status that failed and is being run again still stands as
+  failed until the new result arrives.
+- **A check that is run again.** It stands as its newest run on the head commit says.
+  Newest is by when the run finished, not by when its delivery arrived. For a status that
+  time is the forge's. For a check run it is the time the app or workflow that made the
+  run wrote, so it is believed only up to the moment the service recorded the delivery: a
+  run dated in the future counts as finished when it was recorded, and a real failure
+  after it stands. Two reports of the same moment stand in the order they were recorded.
+  Anyone who can write checks or statuses on the repository can still report a pass under
+  a check's name; see "Who can report a check" in
+  [Enterprise options](enterprise-options.md). One
   that failed, was run again and passed before the controller looked does nothing. Once
   the node has been sent back it stays sent back; a pass that arrives later does not call
   the agent off.
 - **Which commit.** Only checks of the commit the branch is on. After the agent pushes,
-  checks of the earlier commit no longer count.
+  checks of the earlier commit no longer count. The commit is the one the node reported
+  when the controller has it, and otherwise the one the newest fact about the pull
+  request names (it was opened, pushed to, reviewed; a dismissal does not count, since it
+  has no time of its own). The checks are then read by that
+  commit as well as by the pull request, because the forge names no pull request on a
+  commit status or on a check run of a pull request from a fork.
 - **A review.** A request for changes stands until its reviewer approves or the review is
   dismissed, whatever has been pushed since. One that was withdrawn before the controller
-  looked does nothing.
-- **Once per fact.** A delivery sends a node back at most once. A node that is parked
+  looked does nothing. Reviews are ordered by when they were handed in, and a dismissal
+  counts whether it arrived before or after the review it dismisses.
+- **Once per fact.** A delivery sends a node back at most once, and so does one report
+  recorded under two delivery ids (the same run, result, commit and time), whatever was
+  recorded between the two. A node that is parked
   again with the same failure standing waits; a new failure, or a new request for
   changes, sends it back again. `guards.maxRounds` bounds the loop, and the no-progress
   guard stops a node whose workspace did not change between two refusals.
@@ -1169,8 +1206,15 @@ What to expect:
   event with a person in `by`. `percheron report` counts the second as a person's act and
   not the first; both show in "sent back".
 - **In the log:** `gate <gate> refused by observed fact: <what>`.
-- **A pull request from a fork** is not covered: GitHub sends its check runs with no pull
-  request and no branch, so they are found by commit only.
+- **A pull request from a fork** is covered for what is reported to the repository the
+  pull request is in. GitHub sends a fork's check runs with no pull request and no
+  branch, so they are joined to the pull request by its head commit. If nothing has said
+  which commit that is (the node reported none, and no delivery about the pull request
+  has arrived since the webhook was added), the gate waits. CI that runs in the fork's
+  own repository reports there, and is not read: another repository's checks do not speak
+  for this one.
+- **Each poll asks twice** for such a gate: for the facts about the pull request, and for
+  those about its head commit.
 
 ## Workspace confinement
 

@@ -93,25 +93,82 @@ Not chosen as a starting point:
 
 ## Deliveries from the forge
 
-Today a repository webhook with a shared secret delivers three events: "Pull requests",
-and, for a gate the forge can refuse (`failedOn`), "Check runs" and "Pull request
-reviews". What changes for an organisation:
+Today a repository webhook with a shared secret delivers "Pull requests", and, for a gate
+the forge can refuse (`failedOn`), "Check runs", "Statuses" and "Pull request reviews".
+What changes for an organisation:
 
-- **A GitHub App in place of the webhook.** Its subscription list needs `pull_request`,
-  `check_run` and `pull_request_review`, and its permissions `pull_requests: read` and
-  `checks: read`. `check_suite` is not needed. The App's deliveries are signed the same
-  way, with the App's webhook secret, so the service's check does not change.
-- **Required checks are defined twice.** An organisation names its required checks in
-  branch protection or a ruleset. `failedOn.checks` is a second list in the spec and can
-  drift from the first. Reading the first from the forge would need a credential the
+- **A GitHub App in place of the webhook.** The App's deliveries are signed the same way,
+  with the App's webhook secret, so the service's check does not change. What it
+  subscribes to, and the repository permission GitHub asks for each:
+
+  | Event | Permission | Needed for |
+  |---|---|---|
+  | `pull_request` | `pull_requests: read` | every `pr-merged` gate: the merge, and which commit the pull request is on |
+  | `check_run` | `checks: read` | `failedOn.checks` |
+  | `status` | `statuses: read` ("Commit statuses") | `failedOn.checks`, where any CI reports through commit statuses |
+  | `pull_request_review` | `pull_requests: read` | `failedOn.reviews` |
+
+  `check_suite` is not needed. Nothing here needs a write permission.
+
+The four gaps recorded when `failedOn` was built, and where each stands:
+
+- **Commit statuses: closed.** Older CI (Jenkins, some hosted services) reports through
+  the `status` event and not as a check run. A status is now the same fact as a finished
+  check run. Its `context` is its name: `failedOn.checks` names a status by its context,
+  and the service keeps the context's SHA-256, as it keeps a check run's name. `failure`
+  and `error` failed, `success` passed, `pending` says nothing. What to settle for an
+  organisation: a CI that reports one context per stage (`ci/build`, `ci/test`) needs
+  each one it counts named in the spec, and a context whose text changes per build (a
+  build number in it) cannot be named at all, only counted under `checks: all`.
+- **Who can report a check.** A status context and a check run's name share one
+  namespace, and the newer report under a name stands. On GitHub any user with write
+  access to the repository can set a commit status. So such a user can set `build:
+  success` on a commit and it overrides a failed Actions run named `build`: the gate is
+  not refused. The same holds for an app or a workflow that can write checks. The gate
+  does not tell the sources apart today, and whether it should is for the owner to rule
+  on. What is there to build on: a check run's fact carries the `app` slug that made it
+  (`github-actions`), and a status's fact has a `statusId` and no `app`, so a spec could
+  later pin a named check to a source. Until then `failedOn` is a way to send work back
+  early, not a control: the control is the forge's own branch protection, which can
+  require a check from one named app, and the merge a person makes.
+- **A check run's time is the reporting app's.** `completed_at` is written by whoever
+  made the run. The gate believes it no later than the time the service recorded the
+  delivery, so a run dated in the future cannot stand over later ones. A status's and a
+  review's times are GitHub's own.
+- **Pull requests from forks: closed for what is reported to the repository the pull
+  request is in.** GitHub sends a fork's check runs with no pull request and no branch,
+  and sends no pull request with any status. The gate now finds the checks by the commit
+  the pull request is on. It learns that commit from the node, or from the forge: a
+  `pull_request` delivery when the pull request is opened, opened again or pushed to.
+  Still open: CI that runs in the fork's own repository reports there. Those deliveries
+  carry the fork's name, not this repository's, and are not joined. Joining them would
+  let a repository the organisation does not control speak for one it does, so it is
+  left out on purpose; inner-source teams whose checks must count run them on the pull
+  request in the upstream repository. A fact about a fork's pull request is found by the
+  pull request's number only and leaves out the fork's branch name, so a gate that waits
+  on a branch name (`candidateRef: branch`) is never cleared or refused by a fork; such
+  work names its pull request (`candidateRef: pr`).
+- **Missed deliveries: partly closed.** GitHub does not send a failed delivery again by
+  itself. It keeps deliveries for three days and sends one again when asked, under the
+  delivery id it first had. The service handles that: an id it recorded is not recorded
+  twice, an id it missed is recorded, and a delivery that arrives late or out of order
+  does not change what stands, because each fact carries the time the forge gives and
+  the gate orders by it. What is open is the asking. Finding the failed deliveries and
+  asking for them again is a call to GitHub's API, which needs a credential the service
+  does not hold: for a repository webhook, a token that can administer the repository's
+  webhooks; for an App, the App's own private key. Until that is built it is a person's
+  job or a scheduled script's (GitHub publishes one for each kind of webhook), to be run
+  after any outage of the service and within three days. A missed delivery leaves a gate
+  waiting for a person, which is safe.
+- **Required checks are defined twice: open.** An organisation names its required checks
+  in branch protection or a ruleset. `failedOn.checks` is a second list in the spec and
+  can drift from the first. Reading the first from the forge would need a credential the
   controller does not hold today (an App with `administration: read`, or
-  `metadata: read` and the rulesets API), and is not built.
-- **Commit statuses are not read.** Older CI (Jenkins, some hosted services) reports
-  through the `status` event and not as a check run. A gate would not see those. Reading
-  them is a new translation and `statuses: read`.
-- **Pull requests from forks are not covered.** GitHub sends a fork's check runs with no
-  pull request and no branch. Inner-source work through forks would need the fact to be
-  joined to the pull request by commit.
+  `metadata: read` and the rulesets API), and is not built. Until it is, a change to
+  branch protection is also a change to the spec.
+
+What else changes:
+
 - **A check is named by a hash.** The service keeps a check name's SHA-256, since anyone
   who can edit a workflow words the name. An auditor reading facts sees a run id and a
   link, and needs the forge to see the name.
@@ -122,9 +179,18 @@ reviews". What changes for an organisation:
 - **The run stays up.** A controller waits while a node is parked at such a gate. Under a
   process manager or as a long-lived task that is the normal shape; as a scheduled job
   that runs and exits it is not, and the schedule has to be frequent enough instead.
-- **One delivery path.** Deliveries reach one ledger service. If that service is down
-  GitHub retries for a limited time and then stops; a missed `check_run` leaves the gate
-  waiting for a person, which is safe, and "Recent Deliveries" can send it again.
+- **One delivery path.** Deliveries reach one ledger service. While it is down GitHub
+  records each delivery as failed and does not try again; see "Missed deliveries" above.
+  Several instances of the service behind a load balancer can share one event store: the
+  store refuses the second copy of a delivery whichever instance it reaches.
+- **A delivery is trusted by its signature alone.** The delivery id is not signed. A
+  party that can read a delivery in transit could send its body again under a new id, and
+  it would be recorded as a second fact. The id has to be a GUID, so it cannot carry
+  words. The gate takes two reports of one run with one result and one time as one,
+  whatever was recorded between them, so the copy neither sends a node back again nor
+  supersedes a newer run. It is still a fact on the record that the
+  forge did not send. TLS to the service and GitHub's published address ranges at the
+  edge are what prevent it.
 
 ## Controllers on more than one machine
 
