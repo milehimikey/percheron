@@ -22,7 +22,7 @@
  *   percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]
  *   percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]
  *   percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]
- *   percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>] [--keep] [--json]
+ *   percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--keep] [--json]
  *
  * validate: static spec validation — ok/issues with severity, exact field path
  *   and the fixing action. Exit 0 ok (warnings allowed), 1 errors, 2 usage.
@@ -53,7 +53,7 @@ import { checkBasis, isStale, type BasisCheck } from "./controller/basis.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { filedCases, type DispatchCase } from "./controller/cases.js";
-import { replayCase, replayLine, type ReplayReport } from "./controller/replay.js";
+import { bindingsNamed, comparisonRows, replayCompare, replayLine, type ReplayBinding } from "./controller/replay.js";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -93,7 +93,7 @@ const USAGE = [
   "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
   "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
   "  percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]   (the dispatches on record, each with the file that says what the agent was given; --escalated keeps those of nodes that escalated afterwards)",
-  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; a real agent run, off the ledger; local-subagent only)",
+  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; only an adapter that declares detachedWorkspaces, today local-subagent)",
   "",
 ].join("\n");
 
@@ -627,12 +627,18 @@ async function cases(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
+/** Every value a flag was given, in order: `--model a --model b`. */
+function flags(args: string[], name: string): string[] {
+  return args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]!] : []));
+}
+
 /**
- * Run recorded dispatches again, one after another. Exit 0 when none failed
- * (a replay with nothing to check is not a failure), 1 when one did.
+ * Run recorded dispatches again, one after another: each case under each
+ * binding named, `--repeat` times. Exit 0 when none failed (a replay with
+ * nothing to check is not a failure), 1 when one did or was refused.
  */
 async function replay(file: string, args: string[]): Promise<number> {
-  const files = positional(file, args, ["--contract", "--model"]);
+  const files = positional(file, args, ["--contract", "--model", "--binding", "--repeat", "--seed"]);
   if (files.length === 0) {
     process.stderr.write(USAGE);
     return 2;
@@ -641,43 +647,73 @@ async function replay(file: string, args: string[]): Promise<number> {
   const caseFiles = files.map((f) => resolve(f));
   const contract = flag(args, "--contract");
   const contractFile = contract ? resolve(contract) : undefined;
-  const model = flag(args, "--model");
-  const rt = await buildRuntime(file, { log: () => {} });
-  const reports: ReplayReport[] = [];
-  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  for (const [i, caseFile] of caseFiles.entries()) {
+  const bindings = bindingsNamed(flags(args, "--model"), flags(args, "--binding"));
+  const whole = (name: string, least: number): number | undefined => {
+    const text = flag(args, name);
+    if (text === undefined) return undefined;
+    if (!/^\d+$/.test(text) || Number(text) < least) throw new Error(`replay: ${name} takes a whole number${least ? `, ${least} or more` : ""}, not "${text}"`);
+    return Number(text);
+  };
+  const repeat = whole("--repeat", 1) ?? 1;
+  const seed = whole("--seed", 0) ?? Math.floor(Math.random() * 2 ** 31);
+  const json = args.includes("--json");
+  const rt = await buildRuntime(file, { log: () => {}, alsoAdapters: bindings.flatMap((b) => (b.adapter ? [b.adapter] : [])) });
+  const cases: Array<{ c: DispatchCase; file: string; sha256: string }> = [];
+  for (const caseFile of caseFiles) {
     const text = await readFile(caseFile, "utf8");
     const c = JSON.parse(text) as DispatchCase;
     if (!c.caseVersion || !c.node || !c.step || !c.workspace) throw new Error(`replay: ${caseFile} is not a case file`);
     if (c.engagement !== rt.spec.name) process.stderr.write(`[percheron] replay: ${caseFile} is a case of ${c.engagement}; replaying it on ${rt.spec.name}'s pipeline\n`);
-    const binding = rt.spec.roles[c.role];
-    if (!binding) throw new Error(`replay: the spec binds no role "${c.role}", which this case ran as`);
-    const adapter = rt.adapters[binding.adapter];
-    if (!adapter || adapter.info().id !== "local-subagent") {
-      throw new Error(`replay: the role "${c.role}" runs on the ${binding.adapter} adapter, and replay is built for local-subagent only: the others tie a task to its node's own workspace`);
-    }
-    const id = `${stamp}${caseFiles.length > 1 ? `-${i + 1}` : ""}`;
-    const dir = join(rt.stateDir, "replays", `${c.node}-${c.step}-${id}`);
-    const report = await replayCase(
-      adapter,
-      rt.spec.pipeline.steps,
-      c,
-      { id, dir, ...(contractFile ? { contract: contractFile } : {}), ...(model ? { model } : {}), ...(args.includes("--keep") ? { keep: true } : {}), log: (l) => process.stderr.write(`[percheron] replay ${l}\n`) },
-      { file: caseFile, sha256: createHash("sha256").update(text).digest("hex") },
-    );
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
-    reports.push(report);
-    if (!args.includes("--json")) {
-      process.stdout.write(`${replayLine(report)}\n`);
-      for (const d of report.drift) process.stdout.write(`  not as it was: ${d}\n`);
-      for (const ch of report.checks) process.stdout.write(`  ${ch.exitCode === 0 ? "ok    " : "FAILED"} ${ch.step}: ${ch.command} (${ch.seconds}s)\n`);
-      for (const n of report.notRun) process.stdout.write(`  not run ${n}\n`);
-      process.stdout.write(`  report ${join(dir, "report.json")}\n  branch ${report.workspace.branch}${report.workspace.location ? `, workspace kept at ${report.workspace.location}` : ", workspace removed"}\n`);
-    }
+    cases.push({ c, file: caseFile, sha256: createHash("sha256").update(text).digest("hex") });
   }
-  if (args.includes("--json")) process.stdout.write(`${JSON.stringify(reports, null, 2)}\n`);
-  return reports.some((r) => r.passed === false) ? 1 : 0;
+  const adapterFor = (b: ReplayBinding, c: DispatchCase) => {
+    const role = rt.spec.roles[c.role];
+    if (!role) throw new Error(`replay: the spec binds no role "${c.role}", which this case ran as`);
+    const id = b.adapter ?? role.adapter;
+    const adapter = rt.adapters[id];
+    if (!adapter) throw new Error(`replay: no adapter "${id}" was built for ${b.adapter ? `the binding "${b.name}"` : `the role "${c.role}"`}`);
+    return { id, adapter };
+  };
+  const plain = bindings.length === 1 && repeat === 1;
+  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const { comparison, reports } = await replayCompare(rt.spec.pipeline.steps, cases, bindings, adapterFor, {
+    stamp,
+    dirFor: (c, id) => join(rt.stateDir, "replays", `${c.node}-${c.step}-${id}`),
+    repeat,
+    seed,
+    ...(contractFile ? { contract: contractFile } : {}),
+    ...(args.includes("--keep") ? { keep: true } : {}),
+    log: (l) => process.stderr.write(`[percheron] replay ${l}\n`),
+    onReport: (report, dir) => {
+      if (json) return;
+      const out = (l: string) => (plain ? process.stdout : process.stderr).write(`${l}\n`);
+      out(replayLine(report));
+      for (const d of report.drift) out(`  not as it was: ${d}`);
+      for (const ch of report.checks) out(`  ${ch.exitCode === 0 ? "ok    " : "FAILED"} ${ch.step}: ${ch.command} (${ch.seconds}s)`);
+      for (const n of report.notRun) out(`  not run ${n}`);
+      out(`  report ${join(dir, "report.json")}\n  branch ${report.workspace.branch}${report.workspace.location ? `, workspace kept at ${report.workspace.location}` : ", workspace removed"}`);
+    },
+  });
+  const failed = comparison.cases.some((c) => c.rows.some((r) => r.passed === false || r.refused));
+  // One case as recorded, or under one other model, once: what it always printed.
+  if (plain) {
+    if (json) process.stdout.write(`${JSON.stringify(reports, null, 2)}\n`);
+    return failed ? 1 : 0;
+  }
+  const comparisonFile = join(rt.stateDir, "replays", `comparison-${stamp}.json`);
+  await mkdir(join(rt.stateDir, "replays"), { recursive: true });
+  await writeFile(comparisonFile, `${JSON.stringify(comparison, null, 2)}\n`);
+  if (json) {
+    process.stdout.write(`${JSON.stringify(comparison, null, 2)}\n`);
+    return failed ? 1 : 0;
+  }
+  for (const c of comparison.cases) {
+    process.stdout.write(`\n${c.case.node}/${c.case.step}  (${c.case.file ?? c.case.run})\n`);
+    process.stdout.write(formatRows(comparisonRows(c.rows, repeat), 90));
+    if (bindings.length > 1) process.stdout.write(`order run: ${c.order.map((o, i) => `${repeat > 1 ? `${i + 1}: ` : ""}${o.join(", ")}`).join("; ")}\n`);
+  }
+  process.stdout.write(`\nseconds are the agent's run, without the checks. ${bindings.length > 1 ? `seed ${seed}. ` : ""}comparison ${comparisonFile}\n`);
+  return failed ? 1 : 0;
 }
 
 /** The words of a command line that are not the spec, not a flag and not a flag's value. */

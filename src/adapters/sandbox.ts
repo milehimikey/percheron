@@ -320,6 +320,7 @@ export class SandboxAdapter implements Adapter {
       }
       result = {
         exit: parsed.exit, artifacts, spend: parsed.spend, transcriptRef,
+        ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
         ...(parsed.violations?.length ? { violations: parsed.violations } : {}),
         ...(parsed.summary ? { summary: parsed.summary } : {}),
       };

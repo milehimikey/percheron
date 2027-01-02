@@ -180,6 +180,8 @@ export class LocalSubagentAdapter implements Adapter {
       observation: ["poll"],
       workspaceKinds: ["worktree"],
       maxConcurrentTasks: this.cfg.maxConcurrentTasks ?? 4,
+      // A worktree is cut under whatever key it is given, at any commit the repository has, and a task runs where its request says.
+      detachedWorkspaces: true,
       guarantees: localSubagentGuarantees({ readOnlyTools: this.cfg.readOnlyTools, confine: this.cfg.confine }),
     };
   }
@@ -545,6 +547,7 @@ export class LocalSubagentAdapter implements Adapter {
       exit: parsed.exit,
       artifacts,
       spend: parsed.spend,
+      ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
       transcriptRef: record.stdoutFile,
       ...(parsed.violations?.length ? { violations: parsed.violations } : {}),
       ...(parsed.summary ? { summary: parsed.summary } : {}),

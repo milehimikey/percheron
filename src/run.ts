@@ -223,6 +223,12 @@ export async function buildRuntime(
      * directory: the pipeline self-test's, built from the spec just loaded.
      */
     rewrite?: (spec: EngagementSpec) => { spec: EngagementSpec; provider: Provider<unknown> };
+    /**
+     * Adapters to build besides those the roles bind to, by id, each from its
+     * `adapters.<id>` block: the ones a replay's bindings name. They are built
+     * after the roles' own and do not decide the state directory.
+     */
+    alsoAdapters?: string[];
   } = {},
 ): Promise<Runtime> {
   const abs = resolve(specFile);
@@ -243,7 +249,11 @@ export async function buildRuntime(
   const adapters: Record<string, Adapter> = {};
   let repoRoot: string | undefined;
   let stateDir: string | undefined;
-  for (const id of new Set(Object.values(spec.roles).map((r) => r.adapter))) {
+  const bound = new Set(Object.values(spec.roles).map((r) => r.adapter));
+  let own: { repoRoot: string | undefined; stateDir: string | undefined } | undefined;
+  for (const id of new Set([...bound, ...(opts.alsoAdapters ?? [])])) {
+    // Past the roles' own adapters: what they settled stays settled.
+    if (!bound.has(id) && !own) own = { repoRoot, stateDir };
     const cfg = (spec.adapters?.[id] ?? {}) as Record<string, unknown>;
     if (id === "sandbox" || id === "t3") {
       const built = id === "sandbox" ? sandboxAdapter(cfg, spec, specDir) : t3Adapter(cfg, spec, specDir);
@@ -282,6 +292,7 @@ export async function buildRuntime(
     };
     adapters[id] = new LocalSubagentAdapter(local);
   }
+  if (own?.repoRoot && own.stateDir) ({ repoRoot, stateDir } = own as { repoRoot: string; stateDir: string });
   if (!repoRoot || !stateDir) throw new Error("run: the pipeline binds no adapter");
 
   // Observer registry — every observer the human steps name must exist.

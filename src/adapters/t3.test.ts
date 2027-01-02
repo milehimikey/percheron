@@ -47,6 +47,8 @@ test("guarantees: read-only and confinement by sweep, deadline by the controller
   const a = new T3Adapter({ repoRoot: "/r", engagement: "e" });
   assert.deepEqual(a.info().guarantees, { readOnly: "sweep", budgetUsd: "none", maxTurns: "none", deadline: "sweep", cancel: false, workspaceConfinement: "sweep" });
   assert.equal(new T3Adapter({ repoRoot: "/r", engagement: "e", confine: false }).info().guarantees.workspaceConfinement, "none");
+  // A t3 workspace is its node's thread: replay cannot stand on it.
+  assert.equal(a.info().detachedWorkspaces, undefined);
 });
 
 test("the relay waits for its child and settles it, so no unowned turn wakes the slice and nothing is left live", () => {

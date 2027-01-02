@@ -17,7 +17,8 @@ import type { Adapter, AdapterGuarantees, ExecResult, TaskRef, TaskRequest, Task
 import type { LedgerEventRecord } from "../contracts/ledger.js";
 import { CASE_VERSION, filedCases } from "./cases.js";
 import type { DispatchCase } from "./cases.js";
-import { checksAfter, replayCase, replayLine } from "./replay.js";
+import { bindingsNamed, checksAfter, comparisonRows, replayCase, replayCompare, replayLine, seeded, shuffled } from "./replay.js";
+import type { ReplayBinding } from "./replay.js";
 import type { StepSpec } from "./spec.js";
 
 const run = promisify(execFile);
@@ -29,12 +30,14 @@ const exists = (p: string) => access(p).then(() => true, () => false);
 class WorktreeAdapter implements Adapter {
   requests: TaskRequest[] = [];
   released: string[] = [];
-  constructor(private readonly repo: string, private readonly work: (dir: string, request: TaskRequest) => Promise<TaskResult>) {}
+  provisioned: Array<{ key: string; branch?: string; base?: string }> = [];
+  constructor(private readonly repo: string, private readonly work: (dir: string, request: TaskRequest) => Promise<TaskResult>, private readonly detached = true) {}
   private results = new Map<string, TaskResult>();
   info() {
-    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const], guarantees: HARNESS };
+    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const], guarantees: HARNESS, ...(this.detached ? { detachedWorkspaces: true } : {}) };
   }
   async provisionWorkspace(nodeKey: string, opts?: { branch?: string; base?: string }): Promise<WorkspaceRef> {
+    this.provisioned.push({ key: nodeKey, ...opts });
     const location = join(this.repo, "..", `wt-${nodeKey}`);
     await run("git", ["worktree", "add", location, "-b", opts?.branch ?? nodeKey, opts?.base ?? "main"], { cwd: this.repo });
     return { id: nodeKey, kind: "worktree", location };
@@ -262,4 +265,175 @@ test("filedCases: every case the ledger names, and which belong to a node that e
   const got = filedCases(events);
   assert.deepEqual(got.map((c) => [c.ref, c.escalatedLater]), [["/e/a/case-0.json", true], ["/e/b/case-0.json", false], ["/e/a/case-1.json", false]]);
   assert.equal(got[0]!.role, "implementer");
+});
+
+test("bindingsNamed: models on the role's adapter, bindings that name their adapter, and the case as recorded when none is named", () => {
+  assert.deepEqual(bindingsNamed([], []), [{ name: "as recorded" }]);
+  assert.deepEqual(bindingsNamed(["opus"], []), [{ name: "opus", model: "opus" }]);
+  assert.deepEqual(bindingsNamed(["sonnet, opus", "haiku"], []).map((b) => b.model), ["sonnet", "opus", "haiku"]);
+  // The adapter ends at the first slash: the rest is the model in that adapter's own words.
+  assert.deepEqual(bindingsNamed(["sonnet"], ["ollama/qwen3-coder:30b", "router/meta/llama-4", "ollama"]), [
+    { name: "sonnet", model: "sonnet" },
+    { name: "ollama/qwen3-coder:30b", adapter: "ollama", model: "qwen3-coder:30b" },
+    { name: "router/meta/llama-4", adapter: "router", model: "meta/llama-4" },
+    { name: "ollama", adapter: "ollama" },
+  ]);
+  assert.throws(() => bindingsNamed(["sonnet,sonnet"], []), /"sonnet" is named twice; to run a binding more than once use --repeat/);
+  assert.throws(() => bindingsNamed(["sonnet,"], []), /names no model/);
+  assert.throws(() => bindingsNamed([], ["ollama/"]), /<adapter> or <adapter>\/<model>/);
+  assert.throws(() => bindingsNamed([], ["/qwen"]), /<adapter> or <adapter>\/<model>/);
+});
+
+test("shuffled: the same seed gives the same order, and every item is still there", () => {
+  const items = ["a", "b", "c", "d", "e", "f"];
+  const one = shuffled(items, seeded(7));
+  assert.deepEqual(one, shuffled(items, seeded(7)));
+  assert.deepEqual([...one].sort(), items);
+  assert.deepEqual(items, ["a", "b", "c", "d", "e", "f"]);
+  const orders = new Set(Array.from({ length: 20 }, (_, seed) => shuffled(items, seeded(seed)).join("")));
+  assert.ok(orders.size > 10, "different seeds give different orders");
+});
+
+/** sonnet does the work and says what it cost; haiku does not do it and reports nothing. */
+const byModel = async (dir: string, request: TaskRequest): Promise<TaskResult> => {
+  if (request.model === "sonnet") {
+    await writeFile(join(dir, "made-n1.txt"), "work\n");
+    return { exit: "done", artifacts: [], spend: { usd: 0.4, wallClockMs: 61_400 }, turns: 12 };
+  }
+  return { exit: "done", artifacts: [], spend: { wallClockMs: 9_000 } };
+};
+const BOTH: ReplayBinding[] = [{ name: "sonnet", model: "sonnet" }, { name: "haiku", model: "haiku" }];
+
+test("compare: each case under each binding, each repeat, in its own workspace and branch, in an order the seed gives and the result keeps", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const compare = (stamp: string) =>
+      replayCompare(STEPS, [{ c: caseAt(r), file: "/cases/n1.json", sha256: "abc" }], BOTH, () => ({ id: "fake", adapter }), {
+        stamp, dirFor: (c, id) => join(r.root, "replays", `${c.node}-${c.step}-${id}`), repeat: 2, seed: 11, pollMs: 1,
+      });
+    const { comparison, reports } = await compare("s1");
+    const rand = seeded(11);
+    const expected = [shuffled([0, 1], rand), shuffled([0, 1], rand)].map((o) => o.map((j) => BOTH[j]!.name));
+    const [only] = comparison.cases;
+    assert.deepEqual(only!.order, expected);
+    assert.deepEqual(only!.rows.map((row) => [row.binding, row.repeat]), [...expected[0]!.map((b) => [b, 1]), ...expected[1]!.map((b) => [b, 2])]);
+    assert.deepEqual(adapter.requests.map((q) => q.model), expected.flat());
+    assert.deepEqual([comparison.seed, comparison.repeat, comparison.bindings], [11, 2, BOTH]);
+    assert.deepEqual(only!.case, { file: "/cases/n1.json", sha256: "abc", engagement: "e", node: "n1", step: "implement", run: "run-1" });
+
+    // Four runs, four workspaces, four branches, four task keys, each cut at the case's commit.
+    assert.equal(new Set(adapter.provisioned.map((p) => p.key)).size, 4);
+    assert.deepEqual([...new Set(adapter.provisioned.map((p) => p.branch))].sort(), ["replay/n1-s1-b1-sonnet-r1", "replay/n1-s1-b1-sonnet-r2", "replay/n1-s1-b2-haiku-r1", "replay/n1-s1-b2-haiku-r2"]);
+    assert.ok(adapter.provisioned.every((p) => p.base === r.head));
+    assert.equal(new Set(adapter.requests.map((q) => q.idempotencyKey)).size, 4);
+    for (const p of adapter.provisioned) await run("git", ["rev-parse", "--verify", p.branch!], { cwd: r.dir });
+
+    const sonnet = only!.rows.find((row) => row.binding === "sonnet" && row.repeat === 2)!;
+    assert.deepEqual({ ...sonnet, report: undefined }, { binding: "sonnet", adapter: "fake", model: "sonnet", repeat: 2, passed: true, usd: 0.4, turns: 12, seconds: 61, why: "3 check command(s) passed, up to the gate gate", report: undefined });
+    const haiku = only!.rows.find((row) => row.binding === "haiku" && row.repeat === 1)!;
+    // Not reported is null, never zero.
+    assert.deepEqual([haiku.passed, haiku.usd, haiku.turns, haiku.seconds, haiku.failed], [false, null, null, 9, "verify: test -f made-n1.txt"]);
+
+    // Each run left its own report, which says what it ran under.
+    assert.equal(reports.length, 4);
+    const filed = JSON.parse(await readFile(sonnet.report!, "utf8"));
+    assert.deepEqual([filed.binding, filed.repeat, filed.agent.turns, filed.agent.seconds, filed.model.used], [{ name: "sonnet", adapter: "fake" }, 2, 12, 61, "sonnet"]);
+    assert.equal(sonnet.report, join(r.root, "replays", "n1-implement-s1-b1-sonnet-r2", "report.json"));
+
+    // The same seed, cases and bindings: the same order.
+    assert.deepEqual((await compare("s2")).comparison.cases[0]!.order, expected);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("compare: the table says passed or not, spend, turns, seconds and the first failing check, and says so when a figure was not reported", () => {
+  const rows = comparisonRows(
+    [
+      { binding: "sonnet", adapter: "a", model: "sonnet", repeat: 1, passed: true, usd: 0.4, turns: 12, seconds: 61, why: "3 check command(s) passed" },
+      { binding: "ollama/qwen", adapter: "ollama", model: "qwen", repeat: 1, passed: false, usd: null, turns: null, seconds: 9, failed: "verify: npm test", why: "npm test exited 1 at step verify" },
+      { binding: "haiku", adapter: "a", model: "haiku", repeat: 1, passed: false, usd: 0, turns: 40, seconds: 300, failed: "the agent exited failed (max-turns)", why: "the agent exited failed (max-turns)" },
+      { binding: "opus", adapter: "a", model: "opus", repeat: 1, passed: null, usd: 1.25, turns: 3, seconds: 20, why: "the step is read-only" },
+      { binding: "gone", adapter: "a", repeat: 1, passed: null, usd: null, turns: null, seconds: null, why: "replay: no workspace could be cut", refused: true },
+    ],
+    1,
+  );
+  assert.deepEqual(rows, [
+    { binding: "sonnet", passed: "passed", spend: "$0.40", turns: "12", seconds: "61", "first failure": "" },
+    { binding: "ollama/qwen", passed: "FAILED", spend: "not reported", turns: "not reported", seconds: "9", "first failure": "verify: npm test" },
+    // A reported zero is a zero.
+    { binding: "haiku", passed: "FAILED", spend: "$0.00", turns: "40", seconds: "300", "first failure": "the agent exited failed (max-turns)" },
+    { binding: "opus", passed: "no verdict", spend: "$1.25", turns: "3", seconds: "20", "first failure": "" },
+    { binding: "gone", passed: "not run", spend: "", turns: "", seconds: "", "first failure": "replay: no workspace could be cut" },
+  ]);
+  // With repeats, each row says which run it is.
+  assert.deepEqual(Object.keys(comparisonRows([{ binding: "s", adapter: "a", repeat: 2, passed: true, usd: 1, turns: 1, seconds: 1, why: "" }], 3)[0]!), ["binding", "run", "passed", "spend", "turns", "seconds", "first failure"]);
+});
+
+test("compare: a binding names its adapter; with no model named the adapter's own default is used, not the case's", async () => {
+  const r = await repo();
+  try {
+    const roles = new WorktreeAdapter(r.dir, byModel);
+    const other = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return { exit: "done", artifacts: [], spend: {} };
+    });
+    const bindings = bindingsNamed(["sonnet"], ["other", "other/qwen3:8b"]);
+    const { comparison } = await replayCompare(STEPS, [{ c: caseAt(r) }], bindings, (b) => (b.adapter ? { id: b.adapter, adapter: other } : { id: "fake", adapter: roles }), {
+      stamp: "s3", dirFor: (c, id) => join(r.root, "replays", id), seed: 1, pollMs: 1,
+    });
+    assert.deepEqual(roles.requests.map((q) => q.model), ["sonnet"]);
+    assert.deepEqual(other.requests.map((q) => q.model).sort(), ["qwen3:8b", undefined]);
+    const rows = comparison.cases[0]!.rows;
+    assert.deepEqual(rows.map((row) => [row.binding, row.adapter, row.model, row.passed]).sort(), [["other", "other", undefined, true], ["other/qwen3:8b", "other", "qwen3:8b", true], ["sonnet", "fake", "sonnet", true]]);
+    assert.deepEqual(rows.find((row) => row.binding === "other")!.usd, null);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("compare: an adapter that does not declare detached workspaces is refused before anything runs or is spent", async () => {
+  const r = await repo();
+  try {
+    const can = new WorktreeAdapter(r.dir, byModel);
+    const cannot = new WorktreeAdapter(r.dir, byModel, false);
+    const at = { stamp: "s4", dirFor: (_c: DispatchCase, id: string) => join(r.root, "replays", id), seed: 1, pollMs: 1 };
+    await assert.rejects(
+      replayCompare(STEPS, [{ c: caseAt(r) }], bindingsNamed(["sonnet"], ["sandbox/sonnet"]), (b) => (b.adapter ? { id: "sandbox", adapter: cannot } : { id: "fake", adapter: can }), at),
+      /the binding "sandbox\/sonnet" cannot be replayed: the sandbox adapter does not declare `detachedWorkspaces`/,
+    );
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], bindingsNamed([], []), () => ({ id: "t3", adapter: cannot }), at), /the role "implementer" cannot be replayed: the t3 adapter/);
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, () => ({ id: "fake", adapter: can }), { ...at, repeat: 0 }), /--repeat takes a whole number/);
+    assert.equal(can.requests.length + cannot.requests.length, 0);
+    assert.equal(can.provisioned.length + cannot.provisioned.length, 0);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("compare: a replay refused under way is a row that says why, and the others still run; a single plain replay throws as before", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const gone = caseAt(r, { node: "n2", workspace: { head: "0".repeat(40), dirty: false, untracked: [] } });
+    const at = (stamp: string) => ({ stamp, dirFor: (c: DispatchCase, id: string) => join(r.root, "replays", `${c.node}-${id}`), seed: 3, pollMs: 1 });
+    const { comparison, reports } = await replayCompare(STEPS, [{ c: gone }, { c: caseAt(r) }], BOTH, () => ({ id: "fake", adapter }), at("s5"));
+    const [first, second] = comparison.cases;
+    assert.deepEqual(first!.rows.map((row) => [row.refused, row.passed, row.usd, row.seconds, row.report]), [[true, null, null, null, undefined], [true, null, null, null, undefined]]);
+    assert.match(first!.rows[0]!.why, /no workspace could be cut at 000000000000/);
+    assert.deepEqual(second!.rows.map((row) => [row.binding, row.passed]).sort(), [["haiku", false], ["sonnet", true]]);
+    assert.equal(reports.length, 2);
+    // Several cases: each run's id says which case it is.
+    assert.ok(adapter.provisioned.some((p) => p.branch === "replay/n1-s5-2-b1-sonnet"));
+
+    await assert.rejects(replayCompare(STEPS, [{ c: gone }], [{ name: "as recorded" }], () => ({ id: "fake", adapter }), at("s6")), /no workspace could be cut/);
+    // One binding, once: the run is named as it always was.
+    const plain = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "as recorded" }], () => ({ id: "fake", adapter }), at("s7"));
+    assert.equal(plain.reports[0]!.workspace.branch, "replay/n1-s7");
+    assert.deepEqual(plain.comparison.cases[0]!.order, [["as recorded"]]);
+    assert.equal(plain.reports[0]!.model.used, "sonnet");
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
 });

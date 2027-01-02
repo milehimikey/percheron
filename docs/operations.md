@@ -166,9 +166,70 @@ when the replay passed and kept when it did not (`--keep` keeps it either way). 
 `replay/` branch stays in both cases, holding whatever the agent committed; delete it when
 you have looked.
 
-Replay works with the `local-subagent` adapter only. The sandbox and t3 adapters tie a
-task to its node's own workspace. Checks are run once each: `retryUnrelated` is not
-applied, so a flaky test can fail a replay.
+Checks are run once each: `retryUnrelated` is not applied, so a flaky test can fail a
+replay.
+
+### Comparing models on recorded work
+
+Name more than one binding and replay measures them against each other on the same cases:
+
+```
+percheron replay engagement.yaml case-a.json case-b.json --model sonnet,opus --repeat 3
+```
+
+| Flag | Meaning |
+|---|---|
+| `--model <model>[,<model>...]` | Each model is a binding on the adapter the case's role is bound to. May be given more than once. One model alone is the plain replay above. |
+| `--binding <adapter>[/<model>]` | A binding that names its adapter: an id under the spec's `adapters`, whose block there is the adapter's settings. The model is everything after the first slash, in that adapter's own words, so it may hold slashes and colons. Without a model the adapter uses its default. May be given more than once, and alongside `--model`. |
+| `--repeat <n>` | Run every case under every binding `n` times. Default 1. One run says little about a model: agents vary from run to run. |
+| `--seed <n>` | The number the order of runs is drawn from. Default: a new one each time, printed and kept in the comparison. Give one to get the same order again. |
+
+Each case under each binding, each time, is one replay as described above, in its own
+workspace and on its own branch (`replay/<node>-<stamp>-b<n>-<binding>-r<repeat>`), with
+its own `report.json`. Runs go one at a time. Within each repeat the order of the bindings
+is shuffled anew for every case, so no binding is always the one that runs first, or
+while the machine is busiest, and the order used is printed and kept.
+
+It costs cases × bindings × repeats agent runs, each capped by its case's own limits.
+There is no ceiling over the whole comparison: multiply before you start.
+
+Every binding is resolved to an adapter before the first run, and a binding whose adapter
+cannot replay stops the comparison there, before anything is spent. A replay refused once
+under way (the case's commit is gone, its patch no longer applies) is a row that says so
+and the rest go on; the command then exits 1.
+
+When it is done it prints a table per case, in the order run:
+
+```
+n1/implement  (/repo/.percheron/evidence/n1/case-implement-0.json)
+binding      run  passed  spend         turns         seconds  first failure
+opus         1    passed  $1.84         31            412
+sonnet       1    FAILED  $0.52         40            300      verify: ./gradlew test
+ollama/qwen  1    FAILED  not reported  not reported  95       the agent exited failed
+order run: 1: opus, sonnet, ollama/qwen
+
+seconds are the agent's run, without the checks. seed 1804289383. comparison /repo/.percheron/replays/comparison-20261220101500.json
+```
+
+- **passed** is `passed`, `FAILED`, `no verdict` (nothing to check) or `not run` (refused).
+- **spend** and **turns** are what the adapter reported. `not reported` means the adapter
+  did not say; it is never printed as 0. A `$0.00` is a reported zero.
+- **seconds** is the agent's run alone: the adapter's own figure, or replay's clock from
+  dispatch to exit (to the nearest poll, five seconds) when it gives none.
+- **first failure** is the first check command that failed, or how the agent exited when
+  it did not exit `done`.
+
+`--json` prints the same thing as data, and `<stateDir>/replays/comparison-<stamp>.json`
+keeps it: the seed, the bindings, and per case the order run and one row per run with
+`passed`, `usd`, `turns`, `seconds` (`null` where not reported), `failed`, `why` and the
+path of the run's own report. A plain replay (one binding, once) prints and returns what
+it always did: the list of reports.
+
+Replay runs only on an adapter that declares `detachedWorkspaces`, which today is
+`local-subagent`. What that asks of an adapter, and why `sandbox` and `t3` do not meet
+it, is in [extending](extending.md#an-adapter-a-replay-can-run-on). A model of another
+vendor, or a local one, is compared by writing an adapter for it that does and naming it
+with `--binding`.
 
 ## The knobs
 
