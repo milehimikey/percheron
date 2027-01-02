@@ -84,6 +84,21 @@ private val CONCLUSIONS =
  */
 private val STATES = mapOf("success" to "checks-passed", "failure" to "checks-failed", "error" to "checks-failed")
 
+/**
+ * Which kind of report a `checks-passed` or `checks-failed` fact is, in its `report` attribute: words of this
+ * code, chosen by which event the delivery was and never read from it. Only an app can create a check run; any
+ * user who can write to the repository can set a commit status. A reader keeps the two apart, so that neither
+ * can stand in for the other under one name.
+ */
+/**
+ * A status context as GitHub compares one. Its REST documentation says of `context`: "This field is
+ * case-insensitive". A check run's name is not folded: the documentation does not say its case is ignored.
+ */
+fun foldContext(context: String): String = context.lowercase(java.util.Locale.ROOT)
+
+private const val REPORT_CHECK_RUN = "check-run"
+private const val REPORT_STATUS = "status"
+
 /** What happened to a pull request that says which commit it is on, as the fact it becomes. */
 private val HEAD_ACTIONS = mapOf("opened" to "opened", "reopened" to "opened", "synchronize" to "head-moved")
 
@@ -105,8 +120,8 @@ private const val MAX_PULLS = 10
  *   pull_request, closed            `merged` or `closed`
  *   pull_request, opened, reopened  `opened`
  *   pull_request, synchronize       `head-moved`
- *   check_run, completed            `checks-passed` or `checks-failed`, one per check run
- *   status                          `checks-passed` or `checks-failed`, one per report of a context
+ *   check_run, completed            `checks-passed` or `checks-failed` with `report: check-run`, one per check run
+ *   status                          `checks-passed` or `checks-failed` with `report: status`, one per report of a context
  *   pull_request_review, submitted  `changes-requested` or `approved`
  *   pull_request_review, dismissed  `review-dismissed`
  *
@@ -256,9 +271,9 @@ class GithubTranslator(
         val id = "github/$repo/commit/$headSha"
         val event = fact(what, "commit", id, headSha, "https://github.com/$repo/runs/$runId", delivery)
         val attributes = event.putObject("attributes")
-        attributes.put("repo", repo).put("headSha", headSha).put("conclusion", conclusion).put("runId", runId.toString())
+        attributes.put("repo", repo).put("headSha", headSha).put("report", REPORT_CHECK_RUN).put("conclusion", conclusion).put("runId", runId.toString())
         // A check's name is worded by whoever wrote the workflow, and any words fit in one. So the name is not
-        // carried: its hash is, and a spec that names the checks it counts is compared by hash.
+        // carried: its hash is, and a spec that names the check runs it counts is compared by hash.
         run["name"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(it.toByteArray())) }
         run["app"]?.get("slug")?.asText()?.takeIf { SLUG.matches(it) }?.let { attributes.put("app", it) }
         branch?.let { attributes.put("branch", it) }
@@ -274,11 +289,13 @@ class GithubTranslator(
      * A commit status: the older way a CI system reports on a commit, and
      * the only way some do (Jenkins, some hosted services). Each delivery is
      * one report of one `context` on one commit, and a context reported again
-     * stands as its newest report says, so a status becomes the same fact as
-     * a finished check run. Its `context` takes the place of the check's
-     * name: it is hashed into `checkSha256` the same way, so a spec names a
-     * status by its context exactly as it names a check run by its name, and
-     * a check run and a status of one name are one check.
+     * stands as its newest report says. A status becomes a fact of the same
+     * name as a finished check run's, told apart by `report`: `status` here,
+     * `check-run` there. Its `context` is folded to lower case and hashed
+     * into `checkSha256` as a check run's name is, but the two are not one
+     * namespace: a reader
+     * compares a status only with the contexts a spec lists as statuses, and
+     * a status never stands over a check run of the same name.
      *
      * A status names a commit and no pull request. The delivery lists up to
      * ten branches of this repository that hold the commit; the fact is found
@@ -301,8 +318,10 @@ class GithubTranslator(
         // A status has no page of its own, and the link it carries is the reporting system's: the commit's page lists its statuses.
         val event = fact(what, "commit", id, headSha, "https://github.com/$repo/commit/$headSha", delivery)
         val attributes = event.putObject("attributes")
-        attributes.put("repo", repo).put("headSha", headSha).put("conclusion", state).put("statusId", statusId.toString())
-        payload["context"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(it.toByteArray())) }
+        attributes.put("repo", repo).put("headSha", headSha).put("report", REPORT_STATUS).put("conclusion", state).put("statusId", statusId.toString())
+        // GitHub compares a status's context without regard to case, so it is folded before it is hashed: `CI/Build`
+        // and `ci/build` are one context here as they are there. A reader folds the contexts a spec names the same way.
+        payload["context"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(foldContext(it).toByteArray())) }
         (instant(payload["updated_at"]) ?: instant(payload["created_at"]))?.let { attributes.put("happenedAt", it) }
         return listOf(TranslatedFact(listOf(id) + branches.map { "github/$repo/branch/$it" }, event))
     }

@@ -391,6 +391,11 @@ export interface AcceptanceSpec {
   head?: string;
   /** The facts this node has already been sent back on, by the id of each one's source. None of them refuses it again. */
   actedOn?: string[];
+  /**
+   * How many more facts the caller can remember in `actedOn`. An observer acts on no more new facts than
+   * this, so that none it acts on is forgotten and acted on again. Absent: as many as there are.
+   */
+  room?: number;
 }
 
 /**
@@ -398,8 +403,10 @@ export interface AcceptanceSpec {
  * spec's `acceptance.failedOn` gives it. See the spec reference.
  */
 export interface GateFailedOn {
-  /** The names of the checks that count, or `all`: any check of the head commit. */
+  /** Check runs only. The names of those that count, or `all`: any check run of the head commit. */
   checks?: string[] | "all";
+  /** Commit statuses only. The contexts of those that count, or `all`: any status of the head commit. */
+  statuses?: string[] | "all";
   reviews?: "changes-requested";
 }
 

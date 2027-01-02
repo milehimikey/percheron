@@ -91,7 +91,11 @@ import { buildCase, serializeCase } from "./cases.js";
 
 /** The node ref that keeps which facts a gate has already sent the node back on, one source id to a line. */
 const GATE_FACTS_ACTED = "gateFactsActed";
-/** More than any node is sent back in its life; older ones are let go. */
+/**
+ * How many of them a node keeps: more than any node is sent back on in its life. None is let go, since a
+ * fact forgotten would send the node back again. A gate's observer is told how much room is left and acts
+ * on no more new facts than that; with none left the forge no longer refuses the node, and a person does.
+ */
 const GATE_FACTS_KEPT = 200;
 /** The acceptance a person gives by name with `percheron accept`; see `HumanStepSpec`. */
 const SIGN_OFF = "sign-off";
@@ -1146,6 +1150,7 @@ export class Controller {
   /** What a gate's observer is asked: the candidate, and what the node knows that bears on it. */
   private acceptanceOf(step: HumanStepSpec, state: NodePipelineState, candidate: string): AcceptanceSpec {
     const head = /(?:^|\/)([0-9a-f]{40})$/.exec(state.refs["commit"] ?? "")?.[1];
+    const actedOn = (state.refs[GATE_FACTS_ACTED] ?? "").split("\n").filter(Boolean);
     return {
       candidate,
       verdicts: step.acceptance.verdicts,
@@ -1153,7 +1158,7 @@ export class Controller {
       ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}),
       ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
       ...(step.acceptance.failedOn
-        ? { failedOn: step.acceptance.failedOn, actedOn: (state.refs[GATE_FACTS_ACTED] ?? "").split("\n").filter(Boolean), ...(head ? { head } : {}) }
+        ? { failedOn: step.acceptance.failedOn, actedOn, room: Math.max(0, GATE_FACTS_KEPT - actedOn.length), ...(head ? { head } : {}) }
         : {}),
     };
   }
@@ -2544,7 +2549,7 @@ export class Controller {
       // but nobody acted. What refused it is remembered, so the same fact does not send the node back twice.
       const refused = check.refused;
       delete state.parked;
-      state.refs[GATE_FACTS_ACTED] = [...new Set([...(state.refs[GATE_FACTS_ACTED] ?? "").split("\n").filter(Boolean), ...refused.facts])].slice(-GATE_FACTS_KEPT).join("\n");
+      state.refs[GATE_FACTS_ACTED] = [...new Set([...(state.refs[GATE_FACTS_ACTED] ?? "").split("\n").filter(Boolean), ...refused.facts])].join("\n");
       state.refs["lastCheckFailure"] = refused.feedback;
       await this.deps.ledger.append({ kind: "gate-rejected", nodeKey: node.key, stepId: step.id, summary: refused.summary, by: this.self(), evidence: refused.evidence });
       this.log(`${node.key}: gate ${step.id} refused by observed fact: ${refused.summary}`);

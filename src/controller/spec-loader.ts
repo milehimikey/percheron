@@ -56,6 +56,7 @@ import type {
 } from "./spec.js";
 import { isBuiltInGate } from "./spec.js";
 import type { GateFailedOn } from "../contracts/ledger.js";
+import { foldContext } from "../observers/pr-merged.js";
 import { SYMBOL_LANGUAGES } from "../symbols.js";
 import { ACCEPTABLE_GUARANTEES } from "../contracts/adapter.js";
 import { declaredGuarantees } from "../adapters/declared.js";
@@ -683,23 +684,41 @@ function parseFailedOn(ctx: Ctx, path: string, raw: unknown, observer: unknown):
     ctx.error(path, `only the \`pr-merged\` observer reads what the forge reports, and this gate's observer is ${JSON.stringify(observer)}`, "Use `observer: pr-merged`, or leave `failedOn` out.");
     return null;
   }
-  if (!ctx.only(path, raw, ["checks", "reviews"])) return null;
+  if (!ctx.only(path, raw, ["checks", "statuses", "reviews"])) return null;
   const out: GateFailedOn = {};
   let ok = true;
-  const checks = raw["checks"];
-  if (checks === "all") out.checks = "all";
-  else if (Array.isArray(checks) && checks.length > 0 && checks.every((c) => isStr(c) && c.trim() === c && c.length > 0 && c.length <= 255) && new Set(checks).size === checks.length) out.checks = checks as string[];
-  else if (checks !== undefined) {
-    ctx.error(`${path}.checks`, "must be `all`, or a list of check names with none repeated", "Name each check as the forge shows it on the pull request, such as `[test, lint]`. With a list the gate waits until every one has reported on the head commit; a name the forge never reports leaves the gate waiting for a person.");
-    ok = false;
+  // Two lists, never read for each other: `checks` is compared with check runs only, `statuses` with commit statuses only.
+  for (const [key, what, example] of [["checks", "check run", "[test, lint]"], ["statuses", "commit status", "[ci/jenkins]"]] as const) {
+    const names = raw[key];
+    if (names === undefined) continue;
+    if (names === "all") out[key] = "all";
+    else if (Array.isArray(names) && names.length === 0) {
+      ctx.error(`${path}.${key}`, `an empty list counts no ${what}, so nothing it names could ever refuse the work`, `Name each ${what} that counts, write \`${key}: all\`, or leave \`${key}\` out.`);
+      ok = false;
+    } else if (Array.isArray(names) && names.includes("all")) {
+      ctx.error(`${path}.${key}`, `a list with \`all\` in it names a ${what} called "all", which would count nothing else`, `Write \`${key}: all\` with no brackets to count every ${what}, or list the names alone.`);
+      ok = false;
+    } else if (key === "statuses" && Array.isArray(names) && names.every(isStr) && new Set(names).size === names.length && new Set(names.map(foldContext)).size !== names.length) {
+      const twice = names.filter((n, i) => names.some((m, j) => j < i && foldContext(m) === foldContext(n)));
+      ctx.error(`${path}.${key}`, `${twice.map((n) => JSON.stringify(n)).join(", ")} differ${twice.length === 1 ? "s" : ""} from another context in the list only in case, and the forge does not tell the case of a status context apart`, "Name each context once, in whichever case.");
+      ok = false;
+    } else if (Array.isArray(names) && names.every((c) => isStr(c) && c.trim() === c && c.length > 0 && c.length <= 255) && new Set(names).size === names.length) out[key] = names as string[];
+    else {
+      ctx.error(
+        `${path}.${key}`,
+        `must be \`all\`, or a list of ${what} ${key === "checks" ? "names" : "contexts"} with none repeated`,
+        `Name each ${what} as the forge shows it on the pull request, such as \`${example}\`. ${key === "checks" ? "A check run's name is compared exactly, case included. A commit status is never counted here: name it under `statuses`." : "A status context is compared without regard to case. A check run is never counted here: name it under `checks`."} With a list the gate waits until every one has reported on the head commit; a name the forge never reports as a ${what} leaves the gate waiting for a person.`,
+      );
+      ok = false;
+    }
   }
   if (raw["reviews"] === "changes-requested") out.reviews = "changes-requested";
   else if (raw["reviews"] !== undefined) {
     ctx.error(`${path}.reviews`, `${JSON.stringify(raw["reviews"])} is not something a review can say here`, "Write `reviews: changes-requested`, or leave the key out.");
     ok = false;
   }
-  if (ok && !out.checks && !out.reviews) {
-    ctx.error(path, "names nothing that refuses the work", "Add `checks` (a list of names, or `all`), `reviews: changes-requested`, or both.");
+  if (ok && !out.checks && !out.statuses && !out.reviews) {
+    ctx.error(path, "names nothing that refuses the work, so the gate would be refused by nothing", "Add at least one of `checks` (check runs: a list of names, or `all`), `statuses` (commit statuses: a list of contexts, or `all`) and `reviews: changes-requested`.");
     ok = false;
   }
   return ok ? out : null;
