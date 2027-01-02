@@ -1,0 +1,9 @@
+# The two nodes of exercise-2027-01. Nothing plans from it.
+workplanVersion: "0.1"
+nodes:
+  - key: my-account
+    title: My Account
+    group: join-the-shed
+  - key: tool-inventory
+    title: Tool Inventory
+    group: stock-the-shed

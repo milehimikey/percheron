@@ -21,8 +21,9 @@ name: Model
 #
 # What this does not do:
 #  - Check that the controller still writes what the model allows. The fixtures
-#    were written by hand, not by a run; a ledger from a real run is the stronger
-#    test and is read by hand (`model/check.sh trace <engagement.yaml>`).
+#    are recorded: seven written by hand and one from a real run. A ledger the
+#    controller writes today is the test of today's controller, and is read by
+#    hand (`model/check.sh trace <engagement.yaml>`).
 #
 # The release waits for it: release.yml calls this workflow as its first job,
 # and stages only if it passed. It is still a job of its own there, so the job

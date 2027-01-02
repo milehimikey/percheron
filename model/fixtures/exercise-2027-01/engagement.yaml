@@ -1,0 +1,94 @@
+# The pipeline of exercise-2027-01, a two-node engagement run on 2027-01-01 against a clone
+# of toolshed (github.com/milehimikey/toolshed-v2), on the remote ledger. `ledger.json`
+# beside this file is that run's ledger, written by the controller and not by hand.
+#
+# It is cut down to what the trace reads. Kept: every event but the controllers' `claimed`
+# heartbeats, in order, with its time, node, step, exit or verdict, and a check's measures.
+# Taken out: what agents wrote (summaries, decisions, the text a finding is held against),
+# artifacts, task ids and paths on the machine it ran on.
+#
+# Nothing runs this. `model/check.sh fixtures` reads the ledger under it.
+specVersion: "0.2"
+
+engagement:
+  name: exercise-2027-01
+  mode: build
+
+work:
+  provider: workplan
+  config:
+    file: plan.yaml
+
+policy:
+  ratifiers: [owner]
+  mergeAuthority: human
+  exceptionRouting: human_only
+  budgets:
+    perNode: { usd: 7, dispatchFloorUsd: 0.5 }
+    perTask: { usd: 4, maxTurns: 100, wallClock: 25m }
+
+findings:
+  classes: [spec-fidelity, missing-part, isolation, project-rule, test-honesty, replay-safety, security]
+
+scheduling:
+  dispatchWhen: upstreamsMerged && ready
+  maxConcurrent: 2
+  levels: orderingHintOnly
+
+roles:
+  implementer: { adapter: local-subagent, model: sonnet }
+  reviewer:    { adapter: local-subagent, model: sonnet }
+  critic:
+    adapter: local-subagent
+    model: opus
+    independence: { freshContext: true, modelNot: [implementer], blindTo: [review] }
+
+adapters:
+  local-subagent: {}
+
+pipeline:
+  entry: implement
+  exits: [done, handoff, blocked, failed]
+  guards: { maxRounds: 2, maxHops: 14 }
+  steps:
+    - id: implement
+      kind: agent
+      role: implementer
+      contract: ../../../roles/implementer.md
+      produces: [evidenceMap, continuationNote, decision]
+      on: { done: validate, handoff: validate, blocked: escalate, failed: implement }
+    - id: validate
+      kind: check
+      run:
+        - ["./gradlew", "ktlintCheck", "--quiet"]
+        - ["./gradlew", "test", "--quiet"]
+        - ["em", "coverage", "toolshed.em", "--tests", "src/test/kotlin", "--slice", "{node.key}", "--strict"]
+      retryUnrelated: 1
+      on: { done: probe, failed: implement }
+    - id: probe
+      kind: check
+      run:
+        - ["sh", "percheron/mutation/probe.sh", "{node.base}"]
+      escalateOn: [78]
+      on: { done: review, failed: implement }
+    - id: review
+      kind: agent
+      role: reviewer
+      contract: ../../../roles/reviewer.md
+      readOnly: true
+      parallelWith: [critique]
+      produces: [findings]
+      on: { done: merge-gate, failed: implement, blocked: escalate }
+    - id: critique
+      kind: agent
+      role: critic
+      contract: ../../../roles/critic.md
+      readOnly: true
+      parallelWith: [review]
+      produces: [findings]
+      on: { done: merge-gate, failed: implement, blocked: escalate }
+    - id: merge-gate
+      kind: human
+      gate: { summary: "validate passed, probe ran, review and critique done" }
+      acceptance: { observer: git-merged, candidateRef: branch, verdicts: [merged] }
+      on: { done: node-done, failed: escalate }
