@@ -130,18 +130,23 @@ wrong about what it may do. Both are worth knowing, and the second is fixed in
 
 ### Ledgers kept as fixtures
 
-`model/fixtures` holds seven small ledgers written by hand for one pipeline
-(`engagement.yaml` there, the pipeline `check.sh node` explores), and `expected`, which
-gives the verdict each has to get. Two are ledgers the model allows. Five are refused, one
-for each way listed above, and each has to be refused at the event `expected` names.
-`model/check.sh fixtures` reads them all, and fails if a verdict moved or a ledger has no
-line in `expected`.
+`model/fixtures` holds ledgers and, in `expected`, the verdict each has to get.
+`model/check.sh fixtures` reads them all, each under the `engagement.yaml` in its own
+directory, and fails if a verdict moved or a ledger has no line in `expected`.
+
+- Seven small ledgers written by hand for the pipeline `check.sh node` explores. Two are
+  ledgers the model allows. Five are refused, one for each way listed above, and each has
+  to be refused at the event `expected` names.
+- One written by the controller, in `exercise-2027-01/`: the ledger of a real engagement
+  of two nodes, each sent back once, through an agent, two checks, two reviewers together
+  and a gate. It is cut down to what the trace reads, and it has to conform.
 
 This is the mechanical link between the model and the code: the ledgers reach the model
 through `percheron trace`, so a change to what the trace makes of an event, or to what the
-model allows, shows as a fixture that no longer gets its verdict. It does not show that
-the controller writes only what the model allows. These ledgers were written by hand, and
-only a ledger from a real run tests that.
+model allows, shows as a fixture that no longer gets its verdict. The recorded run shows
+that the controller, as it was on the day of that run, wrote only what the model allows
+on one ordinary path. It does not show that today's controller does: that takes a new
+run, and `model/check.sh trace` on its ledger.
 
 `percheron trace <spec> --ledger <file>` reads that file ledger under the spec's pipeline,
 in place of the engagement's own. It loads the spec and the file and nothing else, so it
@@ -200,5 +205,5 @@ Three other recorded ledgers, of 13, 36 and 391 events, conform in full.
   controller or the controller from the model. A change to `Controller.route`,
   `enterStep`, `claim` or the operator commands needs the same change in the model, and a
   recorded ledger that stops conforming is how a missed one shows. The fixtures in
-  `model/fixtures` catch a change to the model or to the trace; they were not written by
-  the controller, so they do not catch a change to the controller.
+  `model/fixtures` catch a change to the model or to the trace. They are recorded, so they
+  do not catch a change to the controller: a ledger the changed controller writes does.

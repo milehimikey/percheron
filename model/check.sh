@@ -165,8 +165,8 @@ case "${1:-all}" in
     node "$here/explain.mjs" "$work/out" "$work/TraceRun.events.json" || status=1
     ;;
   fixtures)
-    # Recorded ledgers kept in model/fixtures, each read under that directory's pipeline
-    # and held to the verdict `expected` gives for it: its first line has to begin with it.
+    # Recorded ledgers kept in model/fixtures, each read under the pipeline in its own
+    # directory and held to the verdict `expected` gives for it: its first line has to begin with it.
     # A ledger the model should refuse has to be refused at the event named, and one it
     # should allow has to be read to the end.
     echo "model/fixtures: recorded ledgers against Node.tla, each with the verdict it has to get"
@@ -175,7 +175,8 @@ case "${1:-all}" in
     while IFS='|' read -r ledger want; do
       case "$ledger" in ''|'#'*) continue ;; esac
       seen=$((seen + 1))
-      if ! $cli trace "$here/fixtures/engagement.yaml" --ledger "$here/fixtures/$ledger" --out "$work" > "$work/trace.out" 2>&1; then
+      # A ledger is read under the `engagement.yaml` in its own directory.
+      if ! $cli trace "$here/fixtures/$(dirname "$ledger")/engagement.yaml" --ledger "$here/fixtures/$ledger" --out "$work" > "$work/trace.out" 2>&1; then
         echo "  $ledger: could not be read: $(head -1 "$work/trace.out")"; status=1; continue
       fi
       tlc TraceRun.tla TraceRun.cfg || true
@@ -186,8 +187,10 @@ case "${1:-all}" in
       esac
     done < "$here/fixtures/expected"
     # Every ledger there has a line, so one added without a verdict is not passed over.
-    for f in "$here"/fixtures/*.json; do
-      grep -q "^$(basename "$f")|" "$here/fixtures/expected" || { echo "  $(basename "$f"): has no line in model/fixtures/expected"; status=1; }
+    for f in "$here"/fixtures/*.json "$here"/fixtures/*/*.json; do
+      [ -f "$f" ] || continue
+      name=${f#"$here/fixtures/"}
+      grep -q "^$name|" "$here/fixtures/expected" || { echo "  $name: has no line in model/fixtures/expected"; status=1; }
     done
     [ "$seen" -gt 0 ] || { echo "  model/fixtures/expected names no ledger"; status=1; }
     ;;

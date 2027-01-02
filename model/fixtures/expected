@@ -13,3 +13,7 @@ exited-without-dispatch.json|DOES NOT CONFORM: the model does not allow ledger e
 gate-cleared-twice.json|DOES NOT CONFORM: the model does not allow ledger event 14 
 started-before-dependency.json|DOES NOT CONFORM: the model does not allow ledger event 4 
 retry-past-gate.json|DOES NOT CONFORM: the model does not allow ledger event 6 
+# One written by the controller: the ledger of a real engagement, two nodes, each sent back
+# once (a failed check, a failed review), cut down to what the trace reads. See the
+# engagement.yaml beside it.
+exercise-2027-01/ledger.json|conforms: all 32 events
