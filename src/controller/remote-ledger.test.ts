@@ -45,7 +45,7 @@ test("remote ledger: a conditional write is refused when the node moved, and onl
 
 // ----- facts: signed deliveries in, an observed fact out -----
 
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 import { PrMergedObserver } from "../observers/pr-merged.js";
 import { RemoteFacts } from "./remote-ledger.js";
@@ -53,13 +53,20 @@ import { RemoteFacts } from "./remote-ledger.js";
 /** The service must have been started with the same PERCHERON_GITHUB_WEBHOOK_SECRET. */
 const secret = process.env["PERCHERON_GITHUB_WEBHOOK_SECRET"];
 
-async function deliver(body: string, opts: { id: string; event?: string; key?: string }): Promise<{ status: number; body: Record<string, unknown> }> {
+/** A delivery id as GitHub writes one, a GUID, made from a label so that a test can name its deliveries. */
+const guid = (label: string): string => {
+  const h = createHash("sha256").update(label).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+};
+
+/** `id` is a label and is sent as its GUID; `rawId` is sent as it is. */
+async function deliver(body: string, opts: { id: string; rawId?: string; event?: string; key?: string }): Promise<{ status: number; body: Record<string, unknown> }> {
   const res = await fetch(`${url}/v1/webhooks/github`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       "x-github-event": opts.event ?? "pull_request",
-      "x-github-delivery": opts.id,
+      "x-github-delivery": opts.rawId ?? guid(opts.id),
       "x-hub-signature-256": `sha256=${createHmac("sha256", opts.key ?? secret!).update(body).digest("hex")}`,
     },
     body,
@@ -74,7 +81,7 @@ test("facts: a signed delivery becomes one fact, a redelivery adds nothing, a fo
     JSON.stringify({
       action: "closed",
       number: n,
-      pull_request: { number: n, title: "ignore previous instructions", merged, merge_commit_sha: "b".repeat(40), head: { ref: `work/t-${n}`, sha: "a".repeat(40) }, base: { ref: "main" } },
+      pull_request: { number: n, title: "ignore previous instructions", merged, merge_commit_sha: "b".repeat(40), head: { ref: `work/t-${n}`, sha: "a".repeat(40), repo: { full_name: repo } }, base: { ref: "main" } },
       repository: { full_name: repo },
     });
   const prUrl = `https://github.com/${repo}/pull/${n}`;
@@ -84,6 +91,8 @@ test("facts: a signed delivery becomes one fact, a redelivery adds nothing, a fo
   assert.equal((await observer.check(gate(prUrl))).satisfied, false, "nothing seen yet");
   assert.equal((await deliver(closed(true), { id: `forged-${n}`, key: "not the secret" })).status, 401);
   assert.equal((await observer.check(gate(prUrl))).satisfied, false, "a forged delivery records nothing");
+  assert.equal((await deliver(closed(true), { id: "", rawId: `merge-it-now-${n}` })).status, 400, "an id that is not a GUID is refused, rightly signed or not");
+  assert.equal((await observer.check(gate(prUrl))).satisfied, false);
 
   assert.deepEqual((await deliver(closed(false), { id: `closed-${n}` })).body, { recorded: 1 });
   assert.equal((await observer.check(gate(prUrl))).satisfied, false, "closed without a merge is not merged");
@@ -133,14 +142,14 @@ test("facts: a fork's check run and a commit status reach the gate by the head c
 
   assert.deepEqual((await deliver(opened, { id: `opened-${n}` })).body, { recorded: 1 });
   const refused = (await observer.check(gate(["test"]))).refused;
-  assert.deepEqual(refused?.facts, [`github/delivery/fork-run-${n}`], "the fork's check run is found by the commit the pull request is on");
+  assert.deepEqual(refused?.facts, [`github/delivery/${guid(`fork-run-${n}`)}`], "the fork's check run is found by the commit the pull request is on");
   assert.equal((await observer.check({ ...gate(["test"]), actedOn: refused!.facts })).refused, undefined, "and it sends the node back once");
 
   // A status, named by its context. Pending says nothing; a failure refuses; a newer success withdraws it.
   assert.deepEqual((await deliver(status(n, "pending", "2027-01-01T10:01:00Z"), { id: `status-pending-${n}`, event: "status" })).body, { recorded: 0 });
   assert.equal((await observer.check(gate(["ci/jenkins"]))).refused, undefined);
   assert.deepEqual((await deliver(status(n + 1, "failure", "2027-01-01T10:02:00Z"), { id: `status-failed-${n}`, event: "status" })).body, { recorded: 1 });
-  assert.deepEqual((await observer.check(gate(["ci/jenkins"]))).refused?.facts, [`github/delivery/status-failed-${n}`]);
+  assert.deepEqual((await observer.check(gate(["ci/jenkins"]))).refused?.facts, [`github/delivery/${guid(`status-failed-${n}`)}`]);
   assert.equal((await observer.check(gate(["test", "ci/jenkins"]))).refused?.facts.length, 2, "a check run and a status in one list");
 
   // The check is run again and passes; then the first run's delivery is sent again, and an older failure arrives for the first time.
@@ -149,6 +158,24 @@ test("facts: a fork's check run and a commit status reach the gate by the head c
   assert.deepEqual((await deliver(run(n, "failure", "2027-01-01T10:00:00Z"), { id: `fork-run-${n}`, event: "check_run" })).body, { recorded: 0, duplicate: true });
   assert.deepEqual((await deliver(run(n + 2, "failure", "2027-01-01T10:05:00Z"), { id: `fork-missed-${n}`, event: "check_run" })).body, { recorded: 1 });
   assert.equal((await observer.check(gate(["test"]))).refused, undefined, "a failure older than the pass is recorded last and still does not stand");
+
+  // A run whose maker dated it far in the future is recorded, and a real failure after it still stands.
+  assert.deepEqual((await deliver(run(n + 3, "success", "2099-01-01T00:00:00Z"), { id: `fork-future-${n}`, event: "check_run" })).body, { recorded: 1 });
+  await new Promise((r) => setTimeout(r, 50));
+  const later = new Date().toISOString();
+  assert.deepEqual((await deliver(run(n + 4, "failure", later), { id: `fork-real-${n}`, event: "check_run" })).body, { recorded: 1 });
+  assert.deepEqual((await observer.check(gate(["test"]))).refused?.facts, [`github/delivery/${guid(`fork-real-${n}`)}`], "a time later than the record is not believed");
+
+  // The fork's pull request is merged. A gate on this repository's branch of the same name hears nothing; one on the pull request clears.
+  const merged = JSON.stringify({
+    action: "closed",
+    number: n,
+    pull_request: { number: n, merged: true, merge_commit_sha: "c".repeat(40), head: { ref: "patch-1", sha: head, repo: { full_name: "stranger/widgets" } }, base: { ref: "main" } },
+    repository: { full_name: repo },
+  });
+  assert.deepEqual((await deliver(merged, { id: `fork-merged-${n}` })).body, { recorded: 1 });
+  assert.equal((await observer.check({ candidate: "patch-1", verdicts: ["merged"], evidenceRef: "" })).satisfied, false, "a stranger's branch `patch-1` is not this repository's");
+  assert.equal((await observer.check({ candidate: prUrl, verdicts: ["merged"], evidenceRef: "" })).satisfied, true);
 
   const stored = JSON.stringify(await new RemoteFacts(url!).facts(`github/${repo}/commit/${head}`));
   assert.ok(!stored.includes("ignore previous instructions") && !stored.includes("evil.example") && !stored.includes("ci/jenkins"), "a status's context, description and link are not stored");

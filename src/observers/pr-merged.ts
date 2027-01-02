@@ -45,17 +45,31 @@ const REVIEW_FACTS = ["changes-requested", "approved", "review-dismissed"];
 /** Facts that say which commit a pull request is on, besides the checks and reviews that carry it. */
 const HEAD_FACTS = ["opened", "head-moved"];
 
-/** When the thing happened, as the forge said, in milliseconds; when the fact was recorded where it did not say. */
+/**
+ * When the thing happened, in milliseconds: the time the delivery gave, and
+ * never later than when the fact was recorded. The time of a check run is
+ * written by whoever made the run (an app, a workflow), and a thing cannot
+ * have happened after the service wrote it down; unbounded, a run dated in
+ * the future would stand over every real one after it. The bound is applied
+ * here, by the reader, and not where the fact is written, so that it holds
+ * for facts already recorded, does not rest on every writer applying it, and
+ * leaves on record what the delivery said. Where the delivery gave no time,
+ * it is when the fact was recorded.
+ */
 const happened = (r: LedgerEventRecord): number => {
+  const recorded = Date.parse(r.at);
   const said = r.event.kind === "fact-observed" ? Date.parse(r.event.attributes?.["happenedAt"] ?? "") : NaN;
-  return Number.isNaN(said) ? Date.parse(r.at) : said;
+  if (Number.isNaN(said)) return recorded;
+  return Number.isNaN(recorded) ? said : Math.min(said, recorded);
 };
 
 /**
  * Facts in the order the things happened, each delivery once. Deliveries can
  * arrive late or out of order (one sent again after the service was down),
  * so arrival says nothing about which of two runs of a check is the newer.
- * Two facts of the same moment keep the order they arrived in.
+ * Two facts of the same moment are in the order they were recorded, and only
+ * then in the order they were handed over: the facts of two subjects are
+ * handed over one list after the other.
  */
 export function inOrder(records: readonly LedgerEventRecord[]): LedgerEventRecord[] {
   const seen = new Set<string>();
@@ -65,31 +79,61 @@ export function inOrder(records: readonly LedgerEventRecord[]): LedgerEventRecor
     return seen.has(id) ? false : (seen.add(id), true);
   });
   return once
-    .map((r, i) => ({ r, i, t: happened(r) || 0 }))
-    .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.i - b.i))
+    .map((r, i) => ({ r, i, t: happened(r) || 0, at: Date.parse(r.at) || 0 }))
+    .sort((a, b) => (a.t !== b.t ? a.t - b.t : a.at !== b.at ? a.at - b.at : a.i - b.i))
     .map((x) => x.r);
 }
 
 /**
- * Is `b` the report `a` already is: one run, status or review, with one
- * result and one time? A delivery's id is not under its signature, so a body
- * sent a second time under another id is a second fact. It is the first one
- * that stands, and a node already sent back on it is not sent back again.
+ * What one report is, whichever delivery carried it: one run, status or
+ * review, with one result, one commit and one time. Null for a fact that
+ * cannot be told from another this way (it has no id, or no time).
+ *
+ * A delivery's id is not under its signature, so a body sent a second time
+ * under another id is a second fact about the same report.
  */
-function sameReport(a: Fact | undefined, b: Fact): boolean {
-  if (!a || a.fact !== b.fact) return false;
-  const x = a.attributes ?? {};
-  const y = b.attributes ?? {};
-  const id = (["runId", "statusId", "reviewId"] as const).find((k) => x[k]);
-  return !!id && x[id] === y[id] && x["headSha"] === y["headSha"] && (x["happenedAt"] ?? "") === (y["happenedAt"] ?? "") && !!x["happenedAt"];
+function reportOf(f: Fact): string | null {
+  const a = f.attributes ?? {};
+  const id = (["runId", "statusId", "reviewId"] as const).find((k) => a[k]);
+  return id && a["happenedAt"] ? [f.fact, id, a[id], a["headSha"] ?? "", a["happenedAt"]].join("|") : null;
 }
 
-/** The commit the newest fact about a pull request says it is on. */
+/**
+ * Facts in order, each report once: the copy recorded first, with the
+ * delivery ids of all its copies. A node sent back on any of them has been
+ * sent back on the report.
+ */
+function reports(records: readonly LedgerEventRecord[]): { seen: Fact[]; deliveries: (f: Fact) => string[] } {
+  const first = new Map<string, Fact>();
+  const ids = new Map<Fact, string[]>();
+  const seen: Fact[] = [];
+  for (const r of inOrder(records)) {
+    if (r.event.kind !== "fact-observed") continue;
+    const f = r.event;
+    const key = reportOf(f);
+    const original = key ? first.get(key) : undefined;
+    if (original) {
+      ids.get(original)!.push(f.source.ref.id);
+      continue;
+    }
+    if (key) first.set(key, f);
+    ids.set(f, [f.source.ref.id]);
+    seen.push(f);
+  }
+  return { seen, deliveries: (f) => ids.get(f) ?? [f.source.ref.id] };
+}
+
+/**
+ * The commit the newest fact about a pull request says it is on. A dismissal
+ * is not asked: it has no time of its own and carries the commit the pull
+ * request was on when it was made, so one that is delivered late would say
+ * the head had gone back.
+ */
 export function headOf(facts: readonly LedgerEventRecord[]): string | undefined {
   for (const r of [...inOrder(facts)].reverse()) {
     if (r.event.kind !== "fact-observed") continue;
     const sha = r.event.attributes?.["headSha"];
-    if (sha && [...CHECK_FACTS, ...REVIEW_FACTS, ...HEAD_FACTS].includes(r.event.fact)) return sha;
+    if (sha && r.event.fact !== "review-dismissed" && [...CHECK_FACTS, ...REVIEW_FACTS, ...HEAD_FACTS].includes(r.event.fact)) return sha;
   }
   return undefined;
 }
@@ -101,7 +145,7 @@ export const checkId = (name: string): string => createHash("sha256").update(nam
  * Does what the forge has reported refuse the work, under the gate's
  * `failedOn`? `facts` are everything recorded about the pull request and
  * about its head commit, in any order: they are put in the order the forge
- * says the things happened.
+ * says the things happened, and no later than they were recorded.
  *
  * Checks. Only checks of the head commit count: `head` when the controller
  * knows it, else the commit the newest fact is about. A check is a check run
@@ -118,16 +162,18 @@ export const checkId = (name: string): string => createHash("sha256").update(nam
  * review it dismisses, so it counts whichever of the two arrived first.
  *
  * One report under two delivery ids (a body sent again by someone other
- * than the forge) is one report: the first stands.
+ * than the forge) is one report: the copy recorded first is the one read,
+ * wherever the other falls, and a node sent back on either has been sent
+ * back on the report.
  *
  * A fact refuses once: those in `actedOn` are left out, so a node sent back
  * and parked again is not sent back by what it was already told. A refusal
  * names every failure that stands, old ones too, as long as one is new.
  */
 export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFailedOn, opts: { head?: string; actedOn?: readonly string[]; where?: string } = {}): GateRefusal | null {
-  const seen = inOrder(facts).flatMap((r) => (r.event.kind === "fact-observed" ? [r.event] : []));
+  const { seen, deliveries } = reports(facts);
   const acted = new Set(opts.actedOn ?? []);
-  const fresh = (f: Fact) => !acted.has(f.source.ref.id);
+  const fresh = (f: Fact) => !deliveries(f).some((id) => acted.has(id));
   const where = opts.where ?? "the pull request";
   const parts: string[] = [];
   const tell: string[] = [];
@@ -138,11 +184,7 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
     const head = opts.head ?? headOf(facts);
     const standing = new Map<string, Fact>(); // per check, its newest run on the head commit
     const unnamed = (f: Fact) => (f.attributes!["runId"] ? `run/${f.attributes!["runId"]}` : f.attributes!["statusId"] ? `status/${f.attributes!["statusId"]}` : `fact/${f.source.ref.id}`);
-    for (const f of checks) {
-      if (f.attributes!["headSha"] !== head) continue;
-      const key = f.attributes!["checkSha256"] ?? unnamed(f);
-      if (!sameReport(standing.get(key), f)) standing.set(key, f);
-    }
+    for (const f of checks) if (f.attributes!["headSha"] === head) standing.set(f.attributes!["checkSha256"] ?? unnamed(f), f);
     let failed: Fact[] = [];
     let names: string[] = [];
     if (failedOn.checks === "all") {
@@ -175,7 +217,7 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
       if (f.fact !== "changes-requested" && f.fact !== "approved") continue;
       const who = f.attributes?.["reviewer"] ?? `review/${f.attributes?.["reviewId"] ?? f.source.ref.id}`;
       if (f.fact === "approved") asked.delete(who);
-      else if (!dismissed.has(f.attributes?.["reviewId"] ?? "") && !sameReport(asked.get(who), f)) asked.set(who, f);
+      else if (!dismissed.has(f.attributes?.["reviewId"] ?? "")) asked.set(who, f);
     }
     const stands = [...asked.values()];
     if (stands.some(fresh)) {

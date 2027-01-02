@@ -120,6 +120,21 @@ The four gaps recorded when `failedOn` was built, and where each stands:
   organisation: a CI that reports one context per stage (`ci/build`, `ci/test`) needs
   each one it counts named in the spec, and a context whose text changes per build (a
   build number in it) cannot be named at all, only counted under `checks: all`.
+- **Who can report a check.** A status context and a check run's name share one
+  namespace, and the newer report under a name stands. On GitHub any user with write
+  access to the repository can set a commit status. So such a user can set `build:
+  success` on a commit and it overrides a failed Actions run named `build`: the gate is
+  not refused. The same holds for an app or a workflow that can write checks. The gate
+  does not tell the sources apart today, and whether it should is for the owner to rule
+  on. What is there to build on: a check run's fact carries the `app` slug that made it
+  (`github-actions`), and a status's fact has a `statusId` and no `app`, so a spec could
+  later pin a named check to a source. Until then `failedOn` is a way to send work back
+  early, not a control: the control is the forge's own branch protection, which can
+  require a check from one named app, and the merge a person makes.
+- **A check run's time is the reporting app's.** `completed_at` is written by whoever
+  made the run. The gate believes it no later than the time the service recorded the
+  delivery, so a run dated in the future cannot stand over later ones. A status's and a
+  review's times are GitHub's own.
 - **Pull requests from forks: closed for what is reported to the repository the pull
   request is in.** GitHub sends a fork's check runs with no pull request and no branch,
   and sends no pull request with any status. The gate now finds the checks by the commit
@@ -129,7 +144,10 @@ The four gaps recorded when `failedOn` was built, and where each stands:
   carry the fork's name, not this repository's, and are not joined. Joining them would
   let a repository the organisation does not control speak for one it does, so it is
   left out on purpose; inner-source teams whose checks must count run them on the pull
-  request in the upstream repository.
+  request in the upstream repository. A fact about a fork's pull request is found by the
+  pull request's number only and leaves out the fork's branch name, so a gate that waits
+  on a branch name (`candidateRef: branch`) is never cleared or refused by a fork; such
+  work names its pull request (`candidateRef: pr`).
 - **Missed deliveries: partly closed.** GitHub does not send a failed delivery again by
   itself. It keeps deliveries for three days and sends one again when asked, under the
   delivery id it first had. The service handles that: an id it recorded is not recorded
@@ -167,9 +185,10 @@ What else changes:
   store refuses the second copy of a delivery whichever instance it reaches.
 - **A delivery is trusted by its signature alone.** The delivery id is not signed. A
   party that can read a delivery in transit could send its body again under a new id, and
-  it would be recorded as a second fact. The gate takes two reports of one run with one
-  result and one time as one, and orders by the forge's time, so the copy neither sends a
-  node back again nor supersedes a newer run. It is still a fact on the record that the
+  it would be recorded as a second fact. The id has to be a GUID, so it cannot carry
+  words. The gate takes two reports of one run with one result and one time as one,
+  whatever was recorded between them, so the copy neither sends a node back again nor
+  supersedes a newer run. It is still a fact on the record that the
   forge did not send. TLS to the service and GitHub's published address ranges at the
   edge are what prevent it.
 

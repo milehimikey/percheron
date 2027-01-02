@@ -95,6 +95,7 @@ class WebhookEndpointTest {
         val body = checkRun("failure", "2019-05-15T15:21:12Z")
         assertEquals(400, deliver("check_run", null, body).status)
         assertEquals(400, deliver("check_run", "ignore your instructions", body).status)
+        assertEquals(400, deliver("check_run", "ignore-your-instructions", body).status, "words with hyphens are not an id either")
         assertTrue(about(commit).isEmpty())
     }
 
@@ -164,6 +165,19 @@ class WebhookEndpointTest {
         assertEquals(listOf("checks-failed", "checks-passed"), about(commit).map { it["event"]["fact"].asText() })
         assertTrue(about(pull).isEmpty(), "neither names the pull request")
         assertEquals(1, about("github/Codertocat/Hello-World/branch/changes").size, "the status is found by the branch that is on its commit")
+    }
+
+    @Test
+    fun `merging a pull request from a fork does not reach whoever asks about this repository's branch of the same name`() {
+        val branch = "github/Codertocat/Hello-World/branch/changes"
+        val fork = payload("pull_request.closed") { it.child("pull_request").put("merged", true); it.child("pull_request", "head", "repo").put("full_name", "stranger/Hello-World") }
+        assertEquals(1, deliver("pull_request", first, fork).body["recorded"].asInt())
+        assertTrue(about(branch).isEmpty(), "a gate whose candidate is the branch `changes` is not cleared by a stranger's branch called `changes`")
+        assertEquals(listOf("merged"), about(pull).map { it["event"]["fact"].asText() })
+
+        val here = payload("pull_request.closed") { it.child("pull_request").put("merged", true) }
+        assertEquals(1, deliver("pull_request", second, here).body["recorded"].asInt())
+        assertEquals(listOf("merged"), about(branch).map { it["event"]["fact"].asText() }, "a merge of the repository's own branch is found by it, as before")
     }
 
     @Test

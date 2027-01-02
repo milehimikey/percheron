@@ -70,9 +70,9 @@ order, and read only if all three pass:
 2. `X-Hub-Signature-256` is the HMAC-SHA256 of the raw body under that secret. If not, 401.
 3. `X-GitHub-Delivery` has not been recorded before. The write carries the condition
    "nothing tagged with this delivery exists", so the store refuses a second copy even
-   when two arrive together. The id must be letters, digits and hyphens, as GitHub's
-   GUIDs are; anything else is answered 400, because the header is not under the
-   signature and the id is kept in the fact.
+   when two arrive together. The id must be a GUID, as GitHub's are (`8-4-4-4-12`
+   hexadecimal digits); anything else is answered 400, because the header is not under
+   the signature and the id is kept in the fact.
 
 GitHub sends a delivery again under the id it first had. So one that was recorded is
 answered `{"recorded":0,"duplicate":true}` and adds nothing, and one that was missed (the
@@ -107,6 +107,14 @@ arrive late or out of order, so whoever reads the facts orders them by `happened
 not by when they were recorded. A dismissal has no time of its own and names the review
 it dismisses.
 
+`happenedAt` is what the delivery said, and is not always the forge's own clock. A status's
+and a review's times are set by GitHub. A check run's `completed_at` is set by whoever
+made the run: an app, or a workflow allowed to write checks. The service keeps it as it
+was given, so the record shows what was said. A reader must not believe it later than the
+record's own `at`, which is the service's clock: a thing cannot have happened after it
+was written down. The `pr-merged` observer takes the earlier of the two. Two facts of the
+same moment are ordered by `at`.
+
 Nothing is added up here. Each fact is one observation; whether every check of a commit
 passed, or whether a request for changes still stands, is worked out by whoever reads the
 facts, because it depends on which checks an engagement counts.
@@ -116,9 +124,14 @@ A fact about a pull request is found by `github/<owner>/<repo>/pull/<n>` and by
 `github/<owner>/<repo>/commit/<sha>`, and also by the pull requests and the branch that
 commit is the head of. A run that finishes after its branch has moved on, and any run of
 a push to a fork, is found by its commit only. A commit status names no pull request: it
-is found by its commit, and by each branch of the repository whose head that commit is. A
-review of a pull request from a fork, and its `opened` and `head-moved` facts, are found
-by its number only.
+is found by its commit, and by each branch of the repository whose head that commit is.
+
+Every fact about a pull request from a fork (`merged`, `closed`, `opened`, `head-moved`
+and the reviews) is found by its number only, and never by a branch of this repository
+that has the same name. Its branch name is worded by the fork's owner, so the fact has
+`fork: true` in place of `branch`. A pull request whose fork has been deleted is treated
+the same way. Before this, a `merged` or `closed` fact of a fork was also filed under
+this repository's branch of that name.
 
 So the checks of a pull request are asked for twice: by the pull request, and by the
 commit it is on. The second is the only way to a fork's check runs and to every commit
