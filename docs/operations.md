@@ -667,6 +667,8 @@ checkout the command runs in, and from the checkout once the branch has been mer
 gone. So the command needs the repository, and a branch that exists only on another
 machine is compared against the checkout. Only `path:line` citations are pinned: a rule
 id, a section name or a URL is not, and a decision that cites only those never goes stale.
+A file named with no directory is taken for a file when it has an extension
+(`constitution.md:40`) and for a rule id when it has none, so `Makefile:3` is not pinned.
 A decision recorded before pins existed has none. Leading and trailing spaces are ignored,
 so re-indenting a line is not a change. The ledger holds the hash and never the line.
 

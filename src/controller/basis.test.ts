@@ -10,7 +10,11 @@ test("citedLine: a path and a line inside the workspace; nothing else is pinned"
   assert.deepEqual(citedLine("docs/model.md:12"), { path: "docs/model.md", line: 12 });
   assert.deepEqual(citedLine(" slices/my-loans.md:40-44 "), { path: "slices/my-loans.md", line: 40 });
   assert.deepEqual(citedLine("src/Loan.kt:9:3"), { path: "src/Loan.kt", line: 9 });
-  for (const not of ["constitution.md", "constitution §4", "https://example.org/a:12", "INV-2", "/etc/passwd:1", "../other/repo.md:3", "a/../../b.md:3", "doc.md:0", "rule:12", "docs/my model.md:3"]) {
+  // A file in the repository root: the first real run cited `constitution.md:233` and `toolshed.em:40`, and neither was pinned.
+  assert.deepEqual(citedLine("constitution.md:233"), { path: "constitution.md", line: 233 });
+  assert.deepEqual(citedLine("toolshed.em:40"), { path: "toolshed.em", line: 40 });
+  assert.deepEqual(citedLine(".editorconfig:3"), null, "a dot file has no extension to tell it from a rule id");
+  for (const not of ["constitution.md", "constitution §4", "https://example.org/a:12", "INV-2", "INV-MYAC-9:2", "/etc/passwd:1", "../other/repo.md:3", "a/../../b.md:3", "doc.md:0", "rule:12", "Makefile:3", "docs/my model.md:3"]) {
     assert.equal(citedLine(not), null, not);
   }
 });
