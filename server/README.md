@@ -70,21 +70,42 @@ order, and read only if all three pass:
 2. `X-Hub-Signature-256` is the HMAC-SHA256 of the raw body under that secret. If not, 401.
 3. `X-GitHub-Delivery` has not been recorded before. The write carries the condition
    "nothing tagged with this delivery exists", so the store refuses a second copy even
-   when two arrive together.
+   when two arrive together. The id must be letters, digits and hyphens, as GitHub's
+   GUIDs are; anything else is answered 400, because the header is not under the
+   signature and the id is kept in the fact.
+
+GitHub sends a delivery again under the id it first had. So one that was recorded is
+answered `{"recorded":0,"duplicate":true}` and adds nothing, and one that was missed (the
+service or the store was down, and GitHub got no answer or a 503) is recorded when it is
+sent again. GitHub does not send a failed delivery again by itself; see "Gates cleared
+by the forge" in [Operations](../docs/operations.md).
 
 These deliveries become facts. Everything else is answered with `{"recorded":0}`.
 
 | Delivery | Fact | About |
 |---|---|---|
 | `pull_request`, closed | `merged` or `closed` | the pull request |
+| `pull_request`, opened or reopened | `opened`, with the commit the pull request is on | the pull request |
+| `pull_request`, synchronize (its branch was pushed to) | `head-moved`, with the new commit | the pull request |
+| `status` | `checks-passed` (state `success`) or `checks-failed` (`failure`, `error`); nothing for `pending` | the commit |
 | `check_run`, completed | `checks-passed` (concluded `success`, `neutral`, `skipped`) or `checks-failed` (`failure`, `timed_out`, `startup_failure`); nothing for `cancelled`, `stale`, `action_required` | the commit |
 | `pull_request_review`, submitted | `changes-requested` or `approved`; nothing for a review that only comments | the pull request |
 | `pull_request_review`, dismissed | `review-dismissed`, with the id of the review it dismisses | the pull request |
 
 A fact carries typed fields only: the repository, numbers, the branch, commits, a
-conclusion, an app's slug, a reviewer's account name. It does not carry a title, a
+conclusion, an app's slug, a reviewer's account name, a time. It does not carry a title, a
 description, a review's words or a check's output. A check's name is worded by whoever
-wrote the workflow, so the fact carries its SHA-256 (`checkSha256`) and not the name.
+wrote the workflow, so the fact carries its SHA-256 (`checkSha256`) and not the name. A
+commit status's `context` is its name and is kept the same way, as `checkSha256`; its
+`description` and `target_url` are not read. A check run's fact has a `runId` and a
+status's a `statusId`.
+
+A fact carries `happenedAt` where the delivery says when the thing happened: when the
+check run finished, when the status was reported, when the review was handed in, when the
+pull request last changed. It is parsed and written again by the service. Deliveries can
+arrive late or out of order, so whoever reads the facts orders them by `happenedAt` and
+not by when they were recorded. A dismissal has no time of its own and names the review
+it dismisses.
 
 Nothing is added up here. Each fact is one observation; whether every check of a commit
 passed, or whether a request for changes still stands, is worked out by whoever reads the
@@ -94,11 +115,16 @@ A fact about a pull request is found by `github/<owner>/<repo>/pull/<n>` and by
 `github/<owner>/<repo>/branch/<branch>`. A check run's fact is found by
 `github/<owner>/<repo>/commit/<sha>`, and also by the pull requests and the branch that
 commit is the head of. A run that finishes after its branch has moved on, and any run of
-a push to a fork, is found by its commit only. A review of a pull request from a fork is
-found by its number only.
+a push to a fork, is found by its commit only. A commit status names no pull request: it
+is found by its commit, and by each branch of the repository whose head that commit is. A
+review of a pull request from a fork, and its `opened` and `head-moved` facts, are found
+by its number only.
 
-`check_suite` and `status` deliveries are not read: a suite names no check, and commit
-statuses are a different, older report that nothing here translates yet.
+So the checks of a pull request are asked for twice: by the pull request, and by the
+commit it is on. The second is the only way to a fork's check runs and to every commit
+status. The `pr-merged` observer does both.
+
+`check_suite` deliveries are not read: a suite names no check.
 
 ## The graph
 

@@ -16,6 +16,8 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.format.DateTimeParseException
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -76,6 +78,18 @@ private val CONCLUSIONS =
         "startup_failure" to "checks-failed",
     )
 
+/**
+ * What a commit status says, as the fact it becomes. `error` is the reporting system saying it could not finish,
+ * which GitHub's branch protection also counts as not passed. `pending` is a report still to come.
+ */
+private val STATES = mapOf("success" to "checks-passed", "failure" to "checks-failed", "error" to "checks-failed")
+
+/** What happened to a pull request that says which commit it is on, as the fact it becomes. */
+private val HEAD_ACTIONS = mapOf("opened" to "opened", "reopened" to "opened", "synchronize" to "head-moved")
+
+/** A delivery's id as GitHub writes one: a GUID. The header is not under the signature, so it is held to this shape. */
+private val DELIVERY_ID = Regex("^[A-Za-z0-9-]{1,100}$")
+
 /** What a review says, as the fact it becomes. A review that only comments is not a verdict. */
 private val REVIEWS = mapOf("changes_requested" to "changes-requested", "approved" to "approved")
 
@@ -86,13 +100,24 @@ private const val MAX_PULLS = 10
  * GitHub. What a delivery can become:
  *
  *   pull_request, closed            `merged` or `closed`
+ *   pull_request, opened, reopened  `opened`
+ *   pull_request, synchronize       `head-moved`
  *   check_run, completed            `checks-passed` or `checks-failed`, one per check run
+ *   status                          `checks-passed` or `checks-failed`, one per report of a context
  *   pull_request_review, submitted  `changes-requested` or `approved`
  *   pull_request_review, dismissed  `review-dismissed`
  *
  * A fact can be found by its pull request and by the head branch, since the
  * branch is the name a percheron node knows its work by. A check run belongs
- * to a commit, so its fact is found by the commit as well.
+ * to a commit, so its fact is found by the commit as well, and a commit
+ * status by the commit and by each branch whose head it is. A reader who
+ * knows which commit a pull request is on (an `opened` or `head-moved` fact
+ * says so) finds that commit's checks by the commit, which is the only way
+ * to the checks of a pull request from a fork and to every commit status.
+ *
+ * A fact carries `happenedAt` where the delivery says when the thing
+ * happened. Deliveries can arrive late or out of order (one sent again after
+ * the service was down), so a reader orders facts by that and not by arrival.
  *
  * Each fact is one observation and nothing is added up here: whether every
  * check of a commit has passed, or whether a request for changes still
@@ -109,13 +134,14 @@ class GithubTranslator(
 
     override fun verify(headers: HttpHeaders, body: ByteArray) = githubSignatureMatches(secret, body, headers.getFirst("X-Hub-Signature-256"))
 
-    override fun deliveryId(headers: HttpHeaders): String? = headers.getFirst("X-GitHub-Delivery")?.takeIf { it.isNotBlank() && it.length <= 100 }
+    override fun deliveryId(headers: HttpHeaders): String? = headers.getFirst("X-GitHub-Delivery")?.trim()?.takeIf { DELIVERY_ID.matches(it) }
 
     override fun translate(headers: HttpHeaders, body: ByteArray, deliveryId: String, at: Instant): List<TranslatedFact> {
         val translate: (JsonNode, String, Delivery) -> List<TranslatedFact> =
             when (headers.getFirst("X-GitHub-Event")) {
-                "pull_request" -> ::pullRequestClosed
+                "pull_request" -> ::pullRequest
                 "check_run" -> ::checkRunCompleted
+                "status" -> ::statusReported
                 "pull_request_review" -> ::reviewed
                 else -> return emptyList()
             }
@@ -126,8 +152,39 @@ class GithubTranslator(
 
     private class Delivery(val id: String, val at: Instant, val bodySha256: String)
 
+    private fun pullRequest(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> =
+        when (val action = payload["action"]?.asText()) {
+            "closed" -> pullRequestClosed(payload, repo, delivery)
+            in HEAD_ACTIONS -> pullRequestHead(payload, repo, delivery, HEAD_ACTIONS.getValue(action!!))
+            else -> emptyList()
+        }
+
+    /**
+     * A pull request was opened, opened again, or its branch was pushed to.
+     * What the fact is for is `headSha`: the commit the pull request is on,
+     * which is how a check that names no pull request is joined to one.
+     *
+     * As with a review, a pull request from a fork is found by its number
+     * only, and not by a branch of the same name here.
+     */
+    private fun pullRequestHead(payload: JsonNode, repo: String, delivery: Delivery, what: String): List<TranslatedFact> {
+        val pr = payload["pull_request"] ?: return emptyList()
+        val number = pr["number"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
+        val branch = branchName(pr["head"]?.get("ref")) ?: return emptyList()
+        val headSha = sha(pr["head"]?.get("sha")) ?: return emptyList()
+        val sameRepo = pr["head"]?.get("repo")?.get("full_name")?.asText() == repo
+        val base = pr["base"]?.get("ref")?.asText()?.takeIf { it.length <= 255 } ?: ""
+
+        val id = "github/$repo/pull/$number"
+        val event = fact(what, "pullRequest", id, headSha, "https://github.com/$repo/pull/$number", delivery)
+        val attributes = event.putObject("attributes")
+        attributes.put("repo", repo).put("number", number.toString()).put("branch", branch).put("base", base).put("headSha", headSha)
+        if (!sameRepo) attributes.put("fork", "true")
+        instant(pr["updated_at"])?.let { attributes.put("happenedAt", it) }
+        return listOf(TranslatedFact(listOfNotNull(id, "github/$repo/branch/$branch".takeIf { sameRepo }), event))
+    }
+
     private fun pullRequestClosed(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> {
-        if (payload["action"]?.asText() != "closed") return emptyList()
         val pr = payload["pull_request"] ?: return emptyList()
         val number = pr["number"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
         val branch = branchName(pr["head"]?.get("ref")) ?: return emptyList()
@@ -152,7 +209,8 @@ class GithubTranslator(
      *
      * GitHub lists the pull requests of the run's branch, and only those in
      * the repository itself: for a push to a fork the list is empty and the
-     * branch is null, and then the fact is found by its commit alone. A run
+     * branch is null, and then the fact is found by its commit alone. Whoever
+     * reads about such a pull request asks for its head commit as well. A run
      * that finishes after its branch has moved on is found by its commit
      * alone too, so whoever asks about the pull request or the branch is
      * told only about the commit it is on.
@@ -183,11 +241,49 @@ class GithubTranslator(
         run["name"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(it.toByteArray())) }
         run["app"]?.get("slug")?.asText()?.takeIf { SLUG.matches(it) }?.let { attributes.put("app", it) }
         branch?.let { attributes.put("branch", it) }
+        instant(run["completed_at"])?.let { attributes.put("happenedAt", it) }
         if (pulls.isNotEmpty()) attributes.put("pulls", pulls.joinToString(","))
         // Pull requests are listed and none is on this commit: the branch has moved on, and this run is about what it was.
         val current = listed.isEmpty() || pulls.isNotEmpty()
         val subjects = listOf(id) + pulls.map { "github/$repo/pull/$it" } + listOfNotNull(branch?.takeIf { current }?.let { "github/$repo/branch/$it" })
         return listOf(TranslatedFact(subjects, event))
+    }
+
+    /**
+     * A commit status: the older way a CI system reports on a commit, and
+     * the only way some do (Jenkins, some hosted services). Each delivery is
+     * one report of one `context` on one commit, and a context reported again
+     * stands as its newest report says, so a status becomes the same fact as
+     * a finished check run. Its `context` takes the place of the check's
+     * name: it is hashed into `checkSha256` the same way, so a spec names a
+     * status by its context exactly as it names a check run by its name, and
+     * a check run and a status of one name are one check.
+     *
+     * A status names a commit and no pull request. The delivery lists up to
+     * ten branches of this repository that hold the commit; the fact is found
+     * by those whose head it is, and by the commit. `description` and
+     * `target_url` are worded by the reporting system and are not read.
+     */
+    private fun statusReported(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> {
+        val state = payload["state"]?.takeIf { it.isTextual }?.asText() ?: return emptyList()
+        val what = STATES[state] ?: return emptyList()
+        val statusId = payload["id"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
+        val headSha = sha(payload["sha"]) ?: return emptyList()
+        val branches =
+            (payload["branches"]?.takeIf { it.isArray }?.toList() ?: emptyList())
+                .filter { sha(it["commit"]?.get("sha")) == headSha }
+                .mapNotNull { branchName(it["name"]) }
+                .distinct()
+                .take(MAX_PULLS)
+
+        val id = "github/$repo/commit/$headSha"
+        // A status has no page of its own, and the link it carries is the reporting system's: the commit's page lists its statuses.
+        val event = fact(what, "commit", id, headSha, "https://github.com/$repo/commit/$headSha", delivery)
+        val attributes = event.putObject("attributes")
+        attributes.put("repo", repo).put("headSha", headSha).put("conclusion", state).put("statusId", statusId.toString())
+        payload["context"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(it.toByteArray())) }
+        (instant(payload["updated_at"]) ?: instant(payload["created_at"]))?.let { attributes.put("happenedAt", it) }
+        return listOf(TranslatedFact(listOf(id) + branches.map { "github/$repo/branch/$it" }, event))
     }
 
     /**
@@ -222,11 +318,23 @@ class GithubTranslator(
         val attributes = event.putObject("attributes")
         attributes.put("repo", repo).put("number", number.toString()).put("branch", branch).put("base", base).put("headSha", headSha).put("reviewId", reviewId.toString())
         reviewedSha?.let { attributes.put("reviewedSha", it) }
+        // A dismissal carries no time of its own: the review's is when it was handed in.
+        if (action == "submitted") instant(review["submitted_at"])?.let { attributes.put("happenedAt", it) }
         review["user"]?.get("login")?.asText()?.takeIf { LOGIN.matches(it) }?.let { attributes.put("reviewer", it) }
         return listOf(TranslatedFact(listOfNotNull(id, "github/$repo/branch/$branch".takeIf { sameRepo }), event))
     }
 
     private fun sha(node: JsonNode?): String? = node?.takeIf { it.isTextual }?.asText()?.takeIf { SHA.matches(it) }
+
+    /** A time as the payload gives it (`2019-05-15T15:20:55Z`, or with an offset), rewritten by this code; anything else is left out. */
+    private fun instant(node: JsonNode?): String? =
+        node?.takeIf { it.isTextual }?.asText()?.takeIf { it.length <= 40 }?.let {
+            try {
+                OffsetDateTime.parse(it).toInstant().toString()
+            } catch (e: DateTimeParseException) {
+                null
+            }
+        }
 
     private fun branchName(node: JsonNode?): String? = node?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= 255 }
 

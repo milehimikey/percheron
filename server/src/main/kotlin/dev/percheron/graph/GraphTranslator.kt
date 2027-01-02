@@ -651,6 +651,10 @@ class GraphTranslator {
             when (fact) {
                 in REVIEW_FACTS -> mutableMapOf<String, Any?>("review" to fact, "reviewAt" to e.at.toString())
                 in CHECK_FACTS -> mutableMapOf()
+                // Opening a pull request, or pushing to it, says which commit it is on. Neither settles it, and one that
+                // arrives late (a delivery sent again) must not undo a merge or rewrite what it recorded. The commit is
+                // still joined to the pull request below.
+                in HEAD_FACTS -> mutableMapOf()
                 else -> mutableMapOf<String, Any?>("state" to fact, "stateAt" to e.at.toString()).also { state ->
                     // Attributes are typed, bounded fields the translator copied out; they become properties as they are.
                     attrs?.properties()?.forEach { (k, v) -> if (ATTRIBUTE.matches(k)) state[k] = v.asText() }
@@ -740,6 +744,7 @@ class GraphTranslator {
         private val ATTRIBUTE = Regex("[A-Za-z][A-Za-z0-9]{0,39}")
         private val REVIEW_FACTS = setOf("changes-requested", "approved", "review-dismissed")
         private val CHECK_FACTS = setOf("checks-passed", "checks-failed")
+        private val HEAD_FACTS = setOf("opened", "head-moved")
         private val PULL_URL = Regex("^https://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\\d+)/?$")
 
         /** The newest run of a step on a work item, open or not. */
