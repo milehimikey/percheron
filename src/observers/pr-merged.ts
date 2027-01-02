@@ -91,11 +91,17 @@ export function inOrder(records: readonly LedgerEventRecord[]): LedgerEventRecor
  *
  * A delivery's id is not under its signature, so a body sent a second time
  * under another id is a second fact about the same report.
+ *
+ * Which kind of report a check fact says it is (`report`) is part of what it
+ * is. So a fact that does not say, written by a service older than the word,
+ * is not a copy of one that does: it counts under neither list and hides
+ * nothing. Were the first copy recorded to stand for both, the one that
+ * cannot be counted would swallow the one that can.
  */
 function reportOf(f: Fact): string | null {
   const a = f.attributes ?? {};
   const id = (["runId", "statusId", "reviewId"] as const).find((k) => a[k]);
-  return id && a["happenedAt"] ? [f.fact, id, a[id], a["headSha"] ?? "", a["happenedAt"]].join("|") : null;
+  return id && a["happenedAt"] ? [f.fact, a["report"] ?? "", id, a[id], a["headSha"] ?? "", a["happenedAt"]].join("|") : null;
 }
 
 /**
@@ -146,8 +152,8 @@ export function headOf(facts: readonly LedgerEventRecord[]): string | undefined 
  * kind has its own names, its own newest report per name, and its own list.
  */
 const KINDS = [
-  { kind: "check-run", key: "checks", one: "check", many: "checks" },
-  { kind: "status", key: "statuses", one: "commit status", many: "commit statuses" },
+  { kind: "check-run", key: "checks", one: "check", many: "checks", id: (name: string) => checkId(name) },
+  { kind: "status", key: "statuses", one: "commit status", many: "commit statuses", id: (context: string) => statusId(context) },
 ] as const;
 
 /** Which kind of report a check fact is, or null when it does not say: such a fact counts in neither list. */
@@ -155,6 +161,17 @@ const kindOf = (f: Fact): (typeof KINDS)[number]["kind"] | null => KINDS.find((k
 
 /** A check's name as the ledger service keeps it: hashed, because the name is worded by whoever wrote the workflow. */
 export const checkId = (name: string): string => createHash("sha256").update(name, "utf8").digest("hex");
+
+/**
+ * A status context as GitHub compares one: without regard to case (its REST
+ * documentation says of `context`, "This field is case-insensitive"). The
+ * service folds a context the same way before it hashes it. A check run's
+ * name is not folded: the documentation does not say its case is ignored.
+ */
+export const foldContext = (context: string): string => context.toLowerCase();
+
+/** A status's context as the ledger service keeps it: folded, then hashed as a check run's name is. */
+export const statusId = (context: string): string => checkId(foldContext(context));
 
 /**
  * Does what the forge has reported refuse the work, under the gate's
@@ -187,57 +204,37 @@ export const checkId = (name: string): string => createHash("sha256").update(nam
  * A fact refuses once: those in `actedOn` are left out, so a node sent back
  * and parked again is not sent back by what it was already told. A refusal
  * names every failure that stands, old ones too, as long as one is new.
+ *
+ * `room` is how many more facts the caller can remember having acted on.
+ * No more new failures than that are acted on; the rest are counted in the
+ * refusal and left for a person. With no room, nothing new refuses.
  */
-export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFailedOn, opts: { head?: string; actedOn?: readonly string[]; where?: string } = {}): GateRefusal | null {
+export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFailedOn, opts: { head?: string; actedOn?: readonly string[]; room?: number; where?: string } = {}): GateRefusal | null {
   const { seen, deliveries } = reports(facts);
   const acted = new Set(opts.actedOn ?? []);
   const fresh = (f: Fact) => !deliveries(f).some((id) => acted.has(id));
   const where = opts.where ?? "the pull request";
-  const parts: string[] = [];
-  const tell: string[] = [];
-  const used: Fact[] = [];
+  const head = opts.head ?? headOf(facts);
+  type Kind = (typeof KINDS)[number];
+  /** The failures that stand, in the order they are told: check runs, statuses, reviews. */
+  const standing: { f: Fact; k?: Kind; name?: string }[] = [];
 
   if (failedOn.checks || failedOn.statuses) {
-    const head = opts.head ?? headOf(facts);
     // Per kind and per name, the newest report on the head commit. The kind is in the key, so a status
     // never takes the place of a check run of its name, nor a check run the place of a status.
-    const standing = new Map<string, Fact>();
+    const newest = new Map<string, Fact>();
     const unnamed = (f: Fact) => (f.attributes!["runId"] ? `run/${f.attributes!["runId"]}` : f.attributes!["statusId"] ? `status/${f.attributes!["statusId"]}` : `fact/${f.source.ref.id}`);
     for (const f of seen) {
       const kind = CHECK_FACTS.includes(f.fact) ? kindOf(f) : null;
-      if (kind && f.attributes!["headSha"] === head) standing.set(`${kind}|${f.attributes!["checkSha256"] ?? unnamed(f)}`, f);
+      if (kind && f.attributes!["headSha"] === head) newest.set(`${kind}|${f.attributes!["checkSha256"] ?? unnamed(f)}`, f);
     }
-    const asked = KINDS.flatMap((k) => (failedOn[k.key] ? [{ ...k, list: failedOn[k.key]! }] : []));
+    const asked = KINDS.flatMap((k) => (failedOn[k.key] ? [{ k, list: failedOn[k.key]! }] : []));
     // Named ones, of both kinds, are answered together: nothing until every one has reported.
-    const named = asked.flatMap((k) => (k.list === "all" ? [] : k.list.map((name) => ({ k, name, fact: standing.get(`${k.kind}|${checkId(name)}`) }))));
-    const bad = named.every((n) => n.fact) ? named.filter((n) => n.fact!.fact === "checks-failed") : [];
-    const failed: Fact[] = [];
-    const short: string[] = [];
-    const long: string[] = [];
-    for (const k of asked) {
-      if (k.list === "all") {
-        const any = [...standing.entries()].filter(([key, f]) => key.startsWith(`${k.kind}|`) && f.fact === "checks-failed").map(([, f]) => f);
-        if (!any.length) continue;
-        // A check no spec named is counted and linked, never named.
-        const count = `${any.length} ${any.length === 1 ? k.one : k.many}`;
-        failed.push(...any);
-        short.push(count);
-        long.push(count);
-      } else {
-        const mine = bad.filter((n) => n.k.kind === k.kind);
-        if (!mine.length) continue;
-        // The names are the spec's own words.
-        failed.push(...mine.map((n) => n.fact!));
-        short.push(`${k.kind === "status" ? `${mine.length === 1 ? "status" : "statuses"} ` : ""}${mine.map((n) => n.name).join(", ")}`);
-        long.push(`the ${mine.length === 1 ? k.one : k.many} ${mine.map((n) => `\`${n.name}\``).join(", ")}`);
-      }
-    }
-    if (failed.some(fresh)) {
-      const commit = (head ?? "").slice(0, 12);
-      const told = long.join(" and ");
-      parts.push(`${short.join(", ")} failed on ${commit}`);
-      tell.push(`${told[0]!.toUpperCase()}${told.slice(1)} failed on commit ${commit} of ${where}:`, ...new Set(failed.map((f) => `  ${f.source.uri}`)));
-      used.push(...failed);
+    const named = asked.flatMap(({ k, list }) => (list === "all" ? [] : list.map((name) => ({ k, name, f: newest.get(`${k.kind}|${k.id(name)}`) }))));
+    const bad = named.every((n) => n.f) ? named.filter((n) => n.f!.fact === "checks-failed") : [];
+    for (const { k, list } of asked) {
+      if (list === "all") standing.push(...[...newest.entries()].filter(([key, f]) => key.startsWith(`${k.kind}|`) && f.fact === "checks-failed").map(([, f]) => ({ f, k })));
+      else standing.push(...bad.filter((n) => n.k === k).map((n) => ({ f: n.f!, k, name: n.name })));
     }
   }
 
@@ -250,15 +247,52 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
       if (f.fact === "approved") asked.delete(who);
       else if (!dismissed.has(f.attributes?.["reviewId"] ?? "")) asked.set(who, f);
     }
-    const stands = [...asked.values()];
-    if (stands.some(fresh)) {
-      parts.push(`${stands.length === 1 ? "a review asks" : `${stands.length} reviews ask`} for changes`);
-      tell.push(`${stands.length === 1 ? "A review of" : `${stands.length} reviews of`} ${where} ask${stands.length === 1 ? "s" : ""} for changes:`, ...stands.map((f) => `  ${f.source.uri}`));
-      used.push(...stands);
-    }
+    standing.push(...[...asked.values()].map((f) => ({ f })));
   }
 
-  if (!used.length) return null;
+  // Only as many new failures are acted on as the caller can remember having acted on. The rest are left
+  // out and counted: acted on without being remembered, one of them would send the node back a second time.
+  let room = opts.room ?? Infinity;
+  const told = standing.filter(({ f }) => !fresh(f) || room-- > 0);
+  const more = standing.length - told.length;
+  if (!told.some(({ f }) => fresh(f))) return null;
+
+  const parts: string[] = [];
+  const tell: string[] = [];
+  const failed = told.filter((t) => t.k);
+  if (failed.length) {
+    const short: string[] = [];
+    const long: string[] = [];
+    for (const k of KINDS) {
+      const mine = failed.filter((t) => t.k === k);
+      if (!mine.length) continue;
+      if (mine[0]!.name === undefined) {
+        // A check no spec named is counted and linked, never named.
+        const count = `${mine.length} ${mine.length === 1 ? k.one : k.many}`;
+        short.push(count);
+        long.push(count);
+      } else {
+        // The names are the spec's own words.
+        short.push(`${k.kind === "status" ? `${mine.length === 1 ? "status" : "statuses"} ` : ""}${mine.map((t) => t.name).join(", ")}`);
+        long.push(`the ${mine.length === 1 ? k.one : k.many} ${mine.map((t) => `\`${t.name}\``).join(", ")}`);
+      }
+    }
+    const commit = (head ?? "").slice(0, 12);
+    const said = long.join(" and ");
+    parts.push(`${short.join(", ")} failed on ${commit}`);
+    tell.push(`${said[0]!.toUpperCase()}${said.slice(1)} failed on commit ${commit} of ${where}:`, ...links(failed.map((t) => t.f)));
+  }
+  const reviews = told.filter((t) => !t.k).map((t) => t.f);
+  if (reviews.length) {
+    parts.push(`${reviews.length === 1 ? "a review asks" : `${reviews.length} reviews ask`} for changes`);
+    tell.push(`${reviews.length === 1 ? "A review of" : `${reviews.length} reviews of`} ${where} ask${reviews.length === 1 ? "s" : ""} for changes:`, ...links(reviews));
+  }
+  if (more) {
+    parts.push(`${more} more not acted on`);
+    tell.push(`${more} more failure${more === 1 ? " stands" : "s stand"} on ${where} and ${more === 1 ? "is" : "are"} not listed here: this gate has acted on as many reports as it keeps track of, and acts on no more of them.`);
+  }
+
+  const used = told.map((t) => t.f);
   return {
     summary: `${where}: ${parts.join("; ")}`,
     feedback: [
@@ -269,6 +303,15 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
     evidence: used.map((f) => ({ kind: "report" as const, ref: f.source.uri, summary: `${f.fact}${f.attributes?.["headSha"] ? ` at ${f.attributes["headSha"].slice(0, 12)}` : ""}, seen in ${f.source.ref.id}` })),
     facts: used.map((f) => f.source.ref.id),
   };
+}
+
+/** More links than this in what an agent is told are counted, not listed. The ledger's evidence has every one. */
+const MOST_LINKS = 20;
+
+/** Where to read each of these, one link to a line, each link once. */
+function links(facts: readonly Fact[]): string[] {
+  const all = [...new Set(facts.map((f) => `  ${f.source.uri}`))];
+  return all.length > MOST_LINKS ? [...all.slice(0, MOST_LINKS), `  and ${all.length - MOST_LINKS} more, listed on the pull request`] : all;
 }
 
 /** A subject as a person would say it: `acme/widgets#7`, or the branch. */
@@ -310,7 +353,7 @@ export class PrMergedObserver implements AcceptanceObserver {
     const hit = [...facts].reverse().find((r) => r.event.kind === "fact-observed" && wanted.includes(r.event.fact));
     if (!hit || hit.event.kind !== "fact-observed") {
       const refused = acceptance.failedOn
-        ? refusalOf(await about(), acceptance.failedOn, { ...(acceptance.head ? { head: acceptance.head } : {}), ...(acceptance.actedOn ? { actedOn: acceptance.actedOn } : {}), where: whereOf(subject) })
+        ? refusalOf(await about(), acceptance.failedOn, { ...(acceptance.head ? { head: acceptance.head } : {}), ...(acceptance.actedOn ? { actedOn: acceptance.actedOn } : {}), ...(acceptance.room !== undefined ? { room: acceptance.room } : {}), where: whereOf(subject) })
         : null;
       return { satisfied: false, evidence: [], ...(refused ? { refused } : {}) };
     }

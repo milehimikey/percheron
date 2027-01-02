@@ -90,6 +90,12 @@ private val STATES = mapOf("success" to "checks-passed", "failure" to "checks-fa
  * user who can write to the repository can set a commit status. A reader keeps the two apart, so that neither
  * can stand in for the other under one name.
  */
+/**
+ * A status context as GitHub compares one. Its REST documentation says of `context`: "This field is
+ * case-insensitive". A check run's name is not folded: the documentation does not say its case is ignored.
+ */
+fun foldContext(context: String): String = context.lowercase(java.util.Locale.ROOT)
+
 private const val REPORT_CHECK_RUN = "check-run"
 private const val REPORT_STATUS = "status"
 
@@ -285,8 +291,9 @@ class GithubTranslator(
      * one report of one `context` on one commit, and a context reported again
      * stands as its newest report says. A status becomes a fact of the same
      * name as a finished check run's, told apart by `report`: `status` here,
-     * `check-run` there. Its `context` is hashed into `checkSha256` as a
-     * check run's name is, but the two are not one namespace: a reader
+     * `check-run` there. Its `context` is folded to lower case and hashed
+     * into `checkSha256` as a check run's name is, but the two are not one
+     * namespace: a reader
      * compares a status only with the contexts a spec lists as statuses, and
      * a status never stands over a check run of the same name.
      *
@@ -312,7 +319,9 @@ class GithubTranslator(
         val event = fact(what, "commit", id, headSha, "https://github.com/$repo/commit/$headSha", delivery)
         val attributes = event.putObject("attributes")
         attributes.put("repo", repo).put("headSha", headSha).put("report", REPORT_STATUS).put("conclusion", state).put("statusId", statusId.toString())
-        payload["context"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(it.toByteArray())) }
+        // GitHub compares a status's context without regard to case, so it is folded before it is hashed: `CI/Build`
+        // and `ci/build` are one context here as they are there. A reader folds the contexts a spec names the same way.
+        payload["context"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(foldContext(it).toByteArray())) }
         (instant(payload["updated_at"]) ?: instant(payload["created_at"]))?.let { attributes.put("happenedAt", it) }
         return listOf(TranslatedFact(listOf(id) + branches.map { "github/$repo/branch/$it" }, event))
     }

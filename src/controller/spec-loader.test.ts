@@ -484,6 +484,11 @@ test("failedOn: what the forge can say that refuses a gate, for the pr-merged ob
   assert.deepEqual(paths(withFailedOn({ checks: "all", statuses: [] })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
   assert.deepEqual(paths(withFailedOn({ statuses: ["ci", "ci"] })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
   assert.deepEqual(paths(withFailedOn({ statuses: "some" })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
+  // A status context is compared without regard to case, so two that differ only in case are one name twice. A check run's name is exact.
+  assert.deepEqual(paths(withFailedOn({ statuses: ["ci/jenkins", "CI/Jenkins"] })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
+  assert.match(errors(withFailedOn({ statuses: ["ci/jenkins", "lint", "CI/Jenkins"] }))[0]?.message ?? "", /"CI\/Jenkins" differs from another context in the list only in case/);
+  assert.deepEqual(f({ checks: ["build", "Build"] }), { checks: ["build", "Build"] });
+  assert.deepEqual(f({ statuses: ["CI/Jenkins"] }), { statuses: ["CI/Jenkins"] }, "the spec's own spelling is kept");
   // A `failedOn` that would count nothing is refused, and told why.
   const said = (v: unknown) => withFailedOn(v).issues.filter((i) => i.severity === "error").map((i) => `${i.message} ${i.fix ?? ""}`).join("\n");
   assert.match(said({}), /refused by nothing/);

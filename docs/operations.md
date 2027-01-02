@@ -1140,9 +1140,15 @@ That a check run and a commit status are kept apart is the owner's ruling of 202
 - **Which checks count.** There are two kinds of report on a commit, and each has its
   own key. `checks` counts check runs, by the name the forge shows on the pull request
   (for GitHub Actions, the job's name). `statuses` counts commit statuses, which is how
-  older CI reports, by the context exactly as the forge shows it
-  (`continuous-integration/jenkins/pr-merge`). Both are compared by hash. Under either
-  key, `all` counts every report of that kind on the commit.
+  older CI reports, by the context the forge shows
+  (`continuous-integration/jenkins/pr-merge`). Both are compared by hash. A check run's
+  name is compared exactly, case included. A status context is compared without regard
+  to case, because GitHub compares it so (its REST documentation says of `context`,
+  "This field is case-insensitive"): `ci/jenkins` failed and then `CI/Jenkins` passed is
+  one context that passed, and a spec may name it in either case, once. GitHub's
+  documentation does not say that the case of a check run's name is ignored, so two
+  check runs whose names differ only in case are two checks. Under either key, `all`
+  counts every report of that kind on the commit.
 - **A check run and a status are never one check.** Only an app can make a check run;
   any user who can write to the repository can set a status, under any context. So a
   report counts only under its own key. A status is not read for a name under `checks`,
@@ -1151,7 +1157,17 @@ That a check run and a commit status are kept apart is the owner's ruling of 202
   check run `build` failed changes nothing, and the gate is refused. The same name under
   both keys is two things, and both must report. The service marks each fact with the
   kind (`report: check-run` or `report: status`), chosen by which event the delivery
-  was; a check fact that does not say counts under neither key.
+  was; a check fact that does not say counts under neither key, and does not hide a
+  copy of the same report that does say.
+- **An older ledger service.** A service from before 2027-01-02 writes no `report` on
+  its facts. A controller of this version reading them counts no check run and no
+  status, so a gate with `checks` or `statuses` is never refused by them and stays
+  parked for a merge or a person; `reviews` is unaffected. Upgrade the service before
+  the controller. Check facts such a service already recorded stay uncounted after the
+  upgrade; a check that is run again is counted. A status context with capital letters
+  recorded before contexts were folded no longer matches its name in a spec, and under
+  `statuses: all` stands apart from newer reports of the same context until the pull
+  request's head moves. Both exist only in development stores.
 - **When named lists decide.** Not until every named check run and every named status
   has reported on the head commit. Then, if any failed, the node is sent back once and is
   told all of them, so one round of work answers every failure. A named one that never
@@ -1201,7 +1217,15 @@ That a check run and a commit status are kept apart is the owner's ruling of 202
   recorded between the two. A node that is parked
   again with the same failure standing waits; a new failure, or a new request for
   changes, sends it back again. `guards.maxRounds` bounds the loop, and the no-progress
-  guard stops a node whose workspace did not change between two refusals.
+  guard stops a node whose workspace did not change between two refusals. A node keeps
+  track of up to 200 reports it was sent back on and forgets none, and a refusal acts
+  on no more new failures than there is room for. So where more failures stand than
+  that (under `all`, anyone who can set statuses can post hundreds), the node is sent
+  back once on as many as fit, the gate's summary says how many more were not acted on,
+  and those never send it back. Once a node has been sent back on 200 reports the forge
+  no longer refuses it, and a person does, with `percheron reject`. An agent is given at
+  most 20 links for the checks and 20 for the reviews; the ledger's evidence has every
+  one.
 - **A merge outranks both.** A pull request that was merged clears the gate whatever its
   checks said.
 

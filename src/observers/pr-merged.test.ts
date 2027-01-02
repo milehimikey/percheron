@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import type { FactSource, LedgerEventRecord } from "../contracts/ledger.js";
-import { PrMergedObserver, checkId, headOf, refusalOf, subjectOf } from "./pr-merged.js";
+import { PrMergedObserver, checkId, headOf, refusalOf, statusId, subjectOf } from "./pr-merged.js";
 
 const fact = (what: string, at: string, attributes: Record<string, string> = {}): LedgerEventRecord => ({
   at,
@@ -188,7 +188,7 @@ const COMMIT1 = `github/acme/widgets/commit/${H1}`;
 const status = (context: string, passed: boolean, head = H1, happenedAt?: string): LedgerEventRecord =>
   seen(
     passed ? "checks-passed" : "checks-failed",
-    { repo: "acme/widgets", headSha: head, report: "status", checkSha256: checkId(context), statusId: String(5000 + delivery), conclusion: passed ? "success" : "failure", ...(happenedAt ? { happenedAt } : {}) },
+    { repo: "acme/widgets", headSha: head, report: "status", checkSha256: statusId(context), statusId: String(5000 + delivery), conclusion: passed ? "success" : "failure", ...(happenedAt ? { happenedAt } : {}) },
     `https://github.com/acme/widgets/commit/${head}`,
   );
 /** The pull request was opened, or pushed to: which commit it is on. */
@@ -402,6 +402,74 @@ test("failedOn: a report recorded a second time under another delivery id sends 
   // The same run reported again with another result or at another time is a new report (an app may update its check run).
   const updated = at(ran("test", false, H1, "777"), "2026-12-31T10:30:00Z");
   assert.deepEqual(refusalOf([run, updated], { checks: ["test"] }, { actedOn: first.facts })?.facts, ids([updated]));
+});
+
+// ----- what the review of pull request #32 found -----
+
+test("failedOn: a copy of a report that does not say its kind does not hide the copy that does", () => {
+  // The same run, result, commit and time under two delivery ids; the one recorded first has no `report`.
+  const labelled = at(ran("build", false, H1, "7"), "2026-12-31T10:00:00Z");
+  const unlabelled: LedgerEventRecord = (() => {
+    if (labelled.event.kind !== "fact-observed") return labelled;
+    const { report: _, ...attributes } = labelled.event.attributes ?? {};
+    return { at: "2026-12-31T10:00:01Z", event: { ...labelled.event, attributes, source: { ...labelled.event.source, ref: { kind: "source", id: "github/delivery/unlabelled" } } } };
+  })();
+  for (const failedOn of [{ checks: ["build"] }, { checks: "all" as const }]) {
+    assert.deepEqual(refusalOf([unlabelled, labelled], failedOn)?.facts, ids([labelled]), "the one that can be counted is");
+    assert.deepEqual(refusalOf([labelled, unlabelled], failedOn)?.facts, ids([labelled]), "whichever was handed over first");
+    assert.equal(refusalOf([unlabelled, labelled], failedOn, { actedOn: ids([labelled]) }), null, "and it sends the node back once");
+    assert.equal(refusalOf([unlabelled], failedOn), null, "alone, the one that does not say counts under neither list");
+  }
+  // Two copies that both say their kind are still one report.
+  const copy: LedgerEventRecord = labelled.event.kind === "fact-observed" ? { at: "2027-01-03T00:00:00Z", event: { ...labelled.event, source: { ...labelled.event.source, ref: { kind: "source", id: "github/delivery/copy" } } } } : labelled;
+  assert.equal(refusalOf([labelled, copy], { checks: ["build"] }, { actedOn: ids([labelled]) }), null);
+});
+
+test("failedOn: no more new failures are acted on than the caller can remember, and the rest are counted", () => {
+  const failed = [status("a", false), status("b", false), status("c", false)];
+  const all = { statuses: "all" as const };
+  assert.deepEqual(refusalOf(failed, all)?.facts, ids(failed), "no limit given: every one");
+  const two = refusalOf(failed, all, { room: 2, where: URL7 })!;
+  assert.deepEqual(two.facts, ids(failed.slice(0, 2)));
+  assert.equal(two.summary, `${URL7}: 2 commit statuses failed on aaaaaaaaaaaa; 1 more not acted on`);
+  assert.match(two.feedback, /\n1 more failure stands on https:\/\/github\.com\/acme\/widgets\/pull\/7 and is not listed here/);
+  assert.equal(two.evidence.length, 2);
+  // Parked again: the two are remembered, and there is room for none. The third does not refuse, now or later.
+  assert.equal(refusalOf(failed, all, { room: 0, actedOn: two.facts }), null);
+  assert.equal(refusalOf(failed, all, { room: 0 }), null, "with no room nothing new refuses");
+  // Room again: the one left out is new, and those already told are named with it without taking room.
+  assert.deepEqual(refusalOf(failed, all, { room: 1, actedOn: two.facts })?.facts, ids(failed));
+  // Named lists and reviews the same.
+  const named = refusalOf([ran("test", false), status("ci", false), reviewed("changes-requested", "ann", "11")], { checks: ["test"], statuses: ["ci"], reviews: "changes-requested" }, { room: 1 })!;
+  assert.equal(named.facts.length, 1);
+  assert.match(named.summary, /: test failed on aaaaaaaaaaaa; 2 more not acted on$/);
+  // An agent is not handed hundreds of links: the ledger's evidence has every one.
+  const many = Array.from({ length: 30 }, (_, i) => ran(`job-${i}`, false, H1, String(9000 + i)));
+  const r = refusalOf(many, { checks: "all" })!;
+  assert.equal(r.evidence.length, 30);
+  assert.equal(r.feedback.split("/runs/").length - 1, 20);
+  assert.match(r.feedback, /\n {2}and 10 more, listed on the pull request\n/);
+});
+
+test("failedOn: a status context is compared without regard to case, as the forge compares it; a check run's name is exact", () => {
+  // GitHub's REST documentation on a status's `context`: "This field is case-insensitive".
+  assert.equal(statusId("CI/Jenkins"), statusId("ci/jenkins"));
+  assert.equal(statusId("CI/Jenkins"), "308ee9e23ccb6e85f336ba7c49ee9eb7ed7f7c6a1f30dcf82d858a8b926f0e30", "the service's test holds it to the same hashes");
+  assert.equal(statusId("Build/ÉTÉ"), "881238b601250257c3ec642df634c94e596e1d4de4f352871d7cdc03fbf2d854");
+  assert.equal(statusId("ΟΔΟΣ"), "3a2c9e1f2803431e23ed51a84e18ba04188301f1911b75310e9704974aebe4e8");
+  assert.equal(statusId("İstanbul"), "4a4df120f7d1f3c286f58651abfcec2aade892ace635f96f02b946c96e6e1f86");
+  assert.notEqual(checkId("Build"), checkId("build"));
+
+  const failedFirst = [status("ci/jenkins", false), status("CI/Jenkins", true)];
+  assert.equal(refusalOf(failedFirst, { statuses: ["ci/jenkins"] }), null, "one context, reported again and passed");
+  assert.equal(refusalOf(failedFirst, { statuses: "all" }), null);
+  const upper = status("CI/Jenkins", false);
+  assert.deepEqual(refusalOf([upper], { statuses: ["ci/jenkins"] })?.facts, ids([upper]), "the named context has reported, in another case");
+  assert.deepEqual(refusalOf([upper], { statuses: ["Ci/JENKINS"] }, { where: URL7 })?.summary, `${URL7}: status Ci/JENKINS failed on aaaaaaaaaaaa`, "and is told in the spec's own words");
+  // Check runs are not folded: `Build` and `build` are two checks.
+  assert.equal(refusalOf([ran("Build", false)], { checks: ["build"] }), null);
+  assert.ok(refusalOf([ran("build", false), ran("Build", true)], { checks: ["build"] }));
+  assert.ok(refusalOf([ran("build", false), ran("Build", true)], { checks: "all" }));
 });
 
 // ----- what the review of pull request #31 found -----

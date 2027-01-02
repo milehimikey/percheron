@@ -391,6 +391,11 @@ export interface AcceptanceSpec {
   head?: string;
   /** The facts this node has already been sent back on, by the id of each one's source. None of them refuses it again. */
   actedOn?: string[];
+  /**
+   * How many more facts the caller can remember in `actedOn`. An observer acts on no more new facts than
+   * this, so that none it acts on is forgotten and acted on again. Absent: as many as there are.
+   */
+  room?: number;
 }
 
 /**

@@ -96,7 +96,10 @@ A fact carries typed fields only: the repository, numbers, the branch, commits, 
 conclusion, an app's slug, a reviewer's account name, a time. It does not carry a title, a
 description, a review's words or a check's output. A check's name is worded by whoever
 wrote the workflow, so the fact carries its SHA-256 (`checkSha256`) and not the name. A
-commit status's `context` is its name and is kept the same way, as `checkSha256`; its
+commit status's `context` is its name and is kept the same way, as `checkSha256`, after
+it is folded to lower case: GitHub compares a status context without regard to case, so
+`CI/Build` and `ci/build` are one context and have one hash. A check run's name is
+hashed as it is written. A status's
 `description` and `target_url` are not read. A check run's fact has a `runId` and a
 status's a `statusId`.
 
@@ -108,7 +111,9 @@ context, and only an app can create a check run, so a reader must never let one 
 for the other. The `pr-merged` observer keeps the newest report per name within each
 kind, and compares a spec's `failedOn.checks` with check runs only and its
 `failedOn.statuses` with statuses only. A check fact with no `report` (one recorded
-before the attribute existed) is counted as neither.
+before the attribute existed, or read from a service older than it) is counted as
+neither, so a controller of this version in front of an older service counts no check
+and leaves such gates parked: upgrade the service first.
 
 A fact carries `happenedAt` where the delivery says when the thing happened: when the
 check run finished, when the status was reported, when the review was handed in, when the

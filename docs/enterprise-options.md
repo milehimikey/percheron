@@ -120,7 +120,12 @@ The four gaps recorded when `failedOn` was built, and where each stands:
   passed, `pending` says nothing. What to settle for an organisation: a CI that reports
   one context per stage (`ci/build`, `ci/test`) needs each one it counts named in the
   spec, and a context whose text changes per build (a build number in it) cannot be
-  named at all, only counted under `statuses: all`.
+  named at all, only counted under `statuses: all`. A context is compared without
+  regard to case, as GitHub compares it; a check run's name is compared exactly.
+  Under `all`, a writer can post any number of failing contexts: the node is sent back
+  once on up to 200 of them, and after 200 reports in a node's life the forge no longer
+  refuses that node and a person must. That bound is a constant in the controller, not
+  a setting.
 - **Who can report a check: closed between the two kinds, open within each.** On GitHub
   any user with write access to the repository and a token can set a commit status,
   under any context. Only an app can create a check run. When the two shared one
