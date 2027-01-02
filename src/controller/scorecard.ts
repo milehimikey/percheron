@@ -127,7 +127,8 @@ export interface Scorecard {
   roles: RoleCost[];
   /** What check steps measured, by name. Empty when no check reports a measure. */
   measures: MeasureSummary[];
-  decisions: { ruled: number; overruled: number; overruleRate: number | null; unruled: number };
+  /** `noWrongIf`: decisions standing that do not say what would prove them wrong. Shown, never acted on. */
+  decisions: { ruled: number; overruled: number; overruleRate: number | null; unruled: number; noWrongIf: number };
 }
 
 export interface ScorecardInput {
@@ -325,6 +326,7 @@ export function scorecard(input: ScorecardInput): Scorecard {
   const rates = classRates(decisions);
   const ruled = rates.reduce((a, r) => a + r.confirm + r.exception + r.overrule, 0);
   const overruled = rates.reduce((a, r) => a + r.overrule, 0);
+  const noWrongIf = [...decisions.values()].filter((st) => st.status !== "superseded" && !st.record.wrongIf).length;
 
   return {
     total: rollup("total", nodes),
@@ -336,7 +338,7 @@ export function scorecard(input: ScorecardInput): Scorecard {
       .map(({ ms: total, timed, ...r }) => ({ ...r, meanMs: timed ? Math.round(total / timed) : null }))
       .sort((a, b) => b.usd - a.usd || a.role.localeCompare(b.role)),
     measures: summarise(nodes),
-    decisions: { ruled, overruled, overruleRate: ruled ? overruled / ruled : null, unruled: rates.reduce((a, r) => a + r.unruled, 0) },
+    decisions: { ruled, overruled, overruleRate: ruled ? overruled / ruled : null, unruled: rates.reduce((a, r) => a + r.unruled, 0), noWrongIf },
   };
 }
 
