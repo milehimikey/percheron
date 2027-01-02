@@ -180,3 +180,153 @@ test("pr-merged: a gate without failedOn is never refused, and a merge outranks 
   const told = await new PrMergedObserver(source({ [PR]: facts })).check({ ...refusing, actedOn: refused.refused!.facts });
   assert.equal(told.refused, undefined);
 });
+
+// ----- commit statuses, pull requests from forks, and deliveries that arrive late -----
+
+const COMMIT1 = `github/acme/widgets/commit/${H1}`;
+/** A commit status as the service writes one: the same fact as a check run, its context hashed as a name is, and no pull request. */
+const status = (context: string, passed: boolean, head = H1, happenedAt?: string): LedgerEventRecord =>
+  seen(
+    passed ? "checks-passed" : "checks-failed",
+    { repo: "acme/widgets", headSha: head, checkSha256: checkId(context), statusId: String(5000 + delivery), conclusion: passed ? "success" : "failure", ...(happenedAt ? { happenedAt } : {}) },
+    `https://github.com/acme/widgets/commit/${head}`,
+  );
+/** The pull request was opened, or pushed to: which commit it is on. */
+const headIs = (head: string, what = "opened", more: Record<string, string> = {}): LedgerEventRecord => seen(what, { repo: "acme/widgets", number: "7", headSha: head, ...more });
+/** The same fact, as the forge says it happened at `when`. */
+const at = (r: LedgerEventRecord, when: string): LedgerEventRecord =>
+  r.event.kind === "fact-observed" ? { ...r, event: { ...r.event, attributes: { ...r.event.attributes, happenedAt: when } } } : r;
+
+test("failedOn: a commit status is a check named by its context", () => {
+  const jenkins = status("continuous-integration/jenkins/pr-merge", false);
+  const named = refusalOf([jenkins], { checks: ["continuous-integration/jenkins/pr-merge"] }, { where: URL7 });
+  assert.deepEqual(named?.facts, ids([jenkins]));
+  assert.equal(named?.summary, `${URL7}: continuous-integration/jenkins/pr-merge failed on aaaaaaaaaaaa`);
+  assert.match(named!.feedback, new RegExp(`\\n {2}https://github\\.com/acme/widgets/commit/${H1}`), "the link is to the commit, whose page lists its statuses");
+  assert.equal(refusalOf([jenkins], { checks: ["test"] }), null, "a status the spec does not name does not count");
+  assert.ok(refusalOf([status("ci", true), status("coverage", false)], { checks: "all" }), "with `all`, a failed status refuses as a failed check run does");
+  assert.equal(refusalOf([status("ci", false), status("ci", true)], { checks: "all" }), null, "a context reported again stands as its newest report says");
+});
+
+test("failedOn: a status and a check run wait for each other in a named list, and one of each under one name is one check", () => {
+  const failedOn = { checks: ["test", "ci/jenkins"] };
+  const run = ran("test", false);
+  assert.equal(refusalOf([run], failedOn), null, "the status has not reported");
+  assert.deepEqual(refusalOf([run, status("ci/jenkins", true)], failedOn)?.facts, ids([run]));
+  assert.equal(refusalOf([ran("test", false), status("test", true)], { checks: ["test"] }), null, "the newer report of the name stands, whichever kind it is");
+});
+
+test("failedOn: facts stand in the order the forge says they happened, not the order they arrived in", () => {
+  const failedOn = { checks: ["test"] };
+  // The check failed at 10:00, was run again and passed at 10:05. The failure's delivery was missed and sent again later.
+  const passed = at(ran("test", true), "2027-01-01T10:05:00Z");
+  const failedLate = at(ran("test", false), "2027-01-01T10:00:00Z");
+  assert.equal(refusalOf([passed, failedLate], failedOn), null, "the failure arrived last and is still the older run");
+  assert.equal(refusalOf([passed, failedLate], { checks: "all" }), null);
+  // And the other way: the pass is the one that was missed, and the failure is the newer run.
+  const failed = at(ran("test", false), "2027-01-01T10:05:00Z");
+  const passedLate = at(ran("test", true), "2027-01-01T10:00:00Z");
+  assert.deepEqual(refusalOf([failed, passedLate], failedOn)?.facts, ids([failed]));
+  // A fact written before the service kept the forge's time is ordered by when it was recorded.
+  assert.equal(refusalOf([ran("test", false), ran("test", true)], failedOn), null);
+  // Statuses too.
+  assert.equal(refusalOf([status("ci", true, H1, "2027-01-01T10:05:00Z"), status("ci", false, H1, "2027-01-01T10:00:00Z")], { checks: ["ci"] }), null);
+});
+
+test("failedOn: a late delivery about an earlier commit does not move the head", () => {
+  const failedOn = { checks: ["test"] };
+  const moved = at(headIs(H2, "head-moved"), "2027-01-01T10:05:00Z");
+  const oldFailure = at(ran("test", false, H1), "2027-01-01T10:00:00Z");
+  assert.equal(refusalOf([moved, oldFailure], failedOn), null, "the pull request is on the newer commit, and nothing has reported on it");
+  assert.ok(refusalOf([moved, oldFailure, at(ran("test", false, H2), "2027-01-01T10:06:00Z")], failedOn));
+});
+
+test("failedOn, reviews: a dismissal counts whichever of it and its review arrived first, and reviews are ordered by when they were handed in", () => {
+  const failedOn = { reviews: "changes-requested" as const };
+  const dismissal = reviewed("review-dismissed", "ann", "11");
+  const asked = reviewed("changes-requested", "ann", "11");
+  assert.equal(refusalOf([dismissal, asked], failedOn), null, "the request was delivered late, after its own dismissal");
+  const approved = at(reviewed("approved", "ann", "12"), "2027-01-01T10:05:00Z");
+  const askedBefore = at(reviewed("changes-requested", "ann", "13"), "2027-01-01T10:00:00Z");
+  assert.equal(refusalOf([approved, askedBefore], failedOn), null, "the approval is the newer review");
+  assert.ok(refusalOf([at(reviewed("approved", "ann", "14"), "2027-01-01T10:00:00Z"), at(reviewed("changes-requested", "ann", "15"), "2027-01-01T10:05:00Z")], failedOn));
+});
+
+test("failedOn: a delivery found under two subjects is one fact", () => {
+  const run = ran("test", false);
+  const r = refusalOf([run, run], { checks: "all" });
+  assert.deepEqual(r?.facts, ids([run]));
+  assert.equal(r?.evidence.length, 1);
+});
+
+test("pr-merged: a pull request from a fork is refused by the checks of its head commit", async () => {
+  // GitHub names no pull request and no branch on a fork's check run, so the service files it under the commit alone.
+  const refusing = { ...gate(URL7), failedOn: { checks: ["test"] } };
+  const forkRun = ran("test", false);
+  const s = source({ [PR]: [headIs(H1, "opened", { fork: "true" })], [COMMIT1]: [forkRun] });
+  const got = await new PrMergedObserver(s).check(refusing);
+  assert.deepEqual(s.asked, [PR, COMMIT1], "the pull request says which commit it is on, and that commit is asked about");
+  assert.deepEqual(got.refused?.facts, ids([forkRun]));
+  assert.match(got.refused!.summary, /: test failed on aaaaaaaaaaaa$/);
+
+  // The controller knows the head: no fact about the pull request is needed.
+  const known = source({ [COMMIT1]: [forkRun] });
+  assert.deepEqual((await new PrMergedObserver(known).check({ ...refusing, head: H1 })).refused?.facts, ids([forkRun]));
+  assert.deepEqual(known.asked, [PR, COMMIT1]);
+
+  // Nothing says which commit: the gate waits, as a named check that never reports leaves it waiting.
+  const unknown = source({ [COMMIT1]: [forkRun] });
+  assert.deepEqual(await new PrMergedObserver(unknown).check(refusing), { satisfied: false, evidence: [] });
+  assert.deepEqual(unknown.asked, [PR]);
+
+  // The pull request was pushed to: the old commit's failure no longer counts.
+  const pushed = source({ [PR]: [headIs(H1, "opened"), headIs(H2, "head-moved")], [COMMIT1]: [forkRun] });
+  assert.equal((await new PrMergedObserver(pushed).check(refusing)).refused, undefined);
+  assert.deepEqual(pushed.asked, [PR, `github/acme/widgets/commit/${H2}`]);
+});
+
+test("pr-merged: a commit status reaches the gate by the head commit, for a branch candidate too", async () => {
+  const refusing = { ...gate(URL7), failedOn: { checks: ["test", "ci/jenkins"] } };
+  const run = ran("test", true);
+  const jenkins = status("ci/jenkins", false);
+  // The check run names the pull request and is found both ways; the status is found by the commit only.
+  const got = await new PrMergedObserver(source({ [PR]: [run], [COMMIT1]: [run, jenkins] })).check(refusing);
+  assert.deepEqual(got.refused?.facts, ids([jenkins]));
+  assert.equal(got.refused?.evidence.length, 1);
+
+  const branch = "github/acme/widgets/branch/work/add-thing";
+  const byBranch = source({ [branch]: [run], [COMMIT1]: [run, jenkins] });
+  const viaBranch = await new PrMergedObserver(byBranch, { repo: "acme/widgets" }).check({ ...refusing, candidate: "work/add-thing" });
+  assert.deepEqual(viaBranch.refused?.facts, ids([jenkins]));
+  assert.deepEqual(byBranch.asked, [branch, COMMIT1]);
+});
+
+test("pr-merged: the head commit is asked about only by a gate that counts checks", async () => {
+  const facts = [headIs(H1), ran("test", false)];
+  const plain = source({ [PR]: facts, [COMMIT1]: [ran("test", false)] });
+  assert.deepEqual(await new PrMergedObserver(plain).check({ ...gate(URL7), head: H1 }), { satisfied: false, evidence: [] }, "without `failedOn` a gate behaves as in 0.0.7");
+  assert.deepEqual(plain.asked, [PR]);
+  const reviewsOnly = source({ [PR]: facts, [COMMIT1]: [ran("test", false)] });
+  assert.equal((await new PrMergedObserver(reviewsOnly).check({ ...gate(URL7), head: H1, failedOn: { reviews: "changes-requested" } })).refused, undefined);
+  assert.deepEqual(reviewsOnly.asked, [PR]);
+  const merged = source({ [PR]: [...facts, fact("merged", "2027-01-02T00:00:00Z")], [COMMIT1]: [ran("test", false)] });
+  assert.equal((await new PrMergedObserver(merged).check({ ...gate(URL7), head: H1, failedOn: { checks: "all" } })).satisfied, true);
+  assert.deepEqual(merged.asked, [PR], "a merge outranks a failure, and nothing more is asked");
+});
+
+test("failedOn: a report recorded a second time under another delivery id sends nobody back again", () => {
+  // The delivery id is not under the signature: a body sent again under a new id is a second fact about the same run.
+  const failedOn = { checks: ["test"], reviews: "changes-requested" as const };
+  const run = at(ran("test", false, H1, "777"), "2027-01-01T10:00:00Z");
+  const asked = at(reviewed("changes-requested", "ann", "11"), "2027-01-01T10:01:00Z");
+  const first = refusalOf([run, asked], failedOn)!;
+  assert.deepEqual(first.facts, ids([run, asked]));
+  const copy = (r: LedgerEventRecord, id: string): LedgerEventRecord =>
+    r.event.kind === "fact-observed" ? { ...r, at: "2027-01-03T00:00:00Z", event: { ...r.event, source: { ...r.event.source, ref: { kind: "source", id } } } } : r;
+  const replayed = [run, asked, copy(run, "github/delivery/replay-1"), copy(asked, "github/delivery/replay-2")];
+  assert.equal(refusalOf(replayed, failedOn, { actedOn: first.facts }), null, "the first report of each stands, and the node was sent back on those");
+  assert.deepEqual(refusalOf(replayed, failedOn)?.facts, first.facts);
+  // The same run reported again with another result or at another time is a new report (an app may update its check run).
+  const updated = at(ran("test", false, H1, "777"), "2027-01-01T10:30:00Z");
+  assert.deepEqual(refusalOf([run, updated], { checks: ["test"] }, { actedOn: first.facts })?.facts, ids([updated]));
+});

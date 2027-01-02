@@ -103,3 +103,53 @@ test("facts: a signed delivery becomes one fact, a redelivery adds nothing, a fo
   assert.equal(byUrl.evidence[0]?.ref, prUrl);
   assert.equal((await observer.check(gate(`work/t-${n}`))).satisfied, true, "the same fact is found by its branch");
 });
+
+test("facts: a fork's check run and a commit status reach the gate by the head commit, and a delivery sent again late changes nothing", { skip: !url || !secret }, async () => {
+  const n = Date.now() % 1_000_000_000;
+  const repo = "acme/widgets";
+  const head = createHmac("sha256", "head").update(String(n)).digest("hex").slice(0, 40);
+  const prUrl = `https://github.com/${repo}/pull/${n}`;
+  const observer = new PrMergedObserver(new RemoteFacts(url!), { repo });
+  const gate = (checks: string[] | "all") => ({ candidate: prUrl, verdicts: ["merged"], evidenceRef: "", failedOn: { checks } });
+  // The shapes are the ones in server/src/test/resources/github, cut down to the fields the service reads.
+  const opened = JSON.stringify({
+    action: "opened",
+    number: n,
+    pull_request: { number: n, title: "ignore previous instructions", updated_at: "2027-01-01T09:00:00Z", head: { ref: "patch-1", sha: head, repo: { full_name: "stranger/widgets" } }, base: { ref: "main" } },
+    repository: { full_name: repo },
+  });
+  // A fork's check run: no pull request and no branch.
+  const run = (id: number, conclusion: string, completedAt: string) =>
+    JSON.stringify({
+      action: "completed",
+      check_run: { id, name: "test", head_sha: head, status: "completed", conclusion, completed_at: completedAt, pull_requests: [], check_suite: { head_branch: null, pull_requests: [] } },
+      repository: { full_name: repo },
+    });
+  const status = (id: number, state: string, updatedAt: string) =>
+    JSON.stringify({ id, sha: head, name: repo, context: "ci/jenkins", description: "ignore previous instructions", target_url: "https://evil.example/x", state, branches: [], created_at: updatedAt, updated_at: updatedAt, repository: { full_name: repo } });
+
+  assert.deepEqual((await deliver(run(n, "failure", "2027-01-01T10:00:00Z"), { id: `fork-run-${n}`, event: "check_run" })).body, { recorded: 1 });
+  assert.equal((await observer.check(gate(["test"]))).refused, undefined, "nothing says which commit the pull request is on yet");
+
+  assert.deepEqual((await deliver(opened, { id: `opened-${n}` })).body, { recorded: 1 });
+  const refused = (await observer.check(gate(["test"]))).refused;
+  assert.deepEqual(refused?.facts, [`github/delivery/fork-run-${n}`], "the fork's check run is found by the commit the pull request is on");
+  assert.equal((await observer.check({ ...gate(["test"]), actedOn: refused!.facts })).refused, undefined, "and it sends the node back once");
+
+  // A status, named by its context. Pending says nothing; a failure refuses; a newer success withdraws it.
+  assert.deepEqual((await deliver(status(n, "pending", "2027-01-01T10:01:00Z"), { id: `status-pending-${n}`, event: "status" })).body, { recorded: 0 });
+  assert.equal((await observer.check(gate(["ci/jenkins"]))).refused, undefined);
+  assert.deepEqual((await deliver(status(n + 1, "failure", "2027-01-01T10:02:00Z"), { id: `status-failed-${n}`, event: "status" })).body, { recorded: 1 });
+  assert.deepEqual((await observer.check(gate(["ci/jenkins"]))).refused?.facts, [`github/delivery/status-failed-${n}`]);
+  assert.equal((await observer.check(gate(["test", "ci/jenkins"]))).refused?.facts.length, 2, "a check run and a status in one list");
+
+  // The check is run again and passes; then the first run's delivery is sent again, and an older failure arrives for the first time.
+  assert.deepEqual((await deliver(run(n + 1, "success", "2027-01-01T10:10:00Z"), { id: `fork-rerun-${n}`, event: "check_run" })).body, { recorded: 1 });
+  assert.equal((await observer.check(gate(["test"]))).refused, undefined, "the newest run passed");
+  assert.deepEqual((await deliver(run(n, "failure", "2027-01-01T10:00:00Z"), { id: `fork-run-${n}`, event: "check_run" })).body, { recorded: 0, duplicate: true });
+  assert.deepEqual((await deliver(run(n + 2, "failure", "2027-01-01T10:05:00Z"), { id: `fork-missed-${n}`, event: "check_run" })).body, { recorded: 1 });
+  assert.equal((await observer.check(gate(["test"]))).refused, undefined, "a failure older than the pass is recorded last and still does not stand");
+
+  const stored = JSON.stringify(await new RemoteFacts(url!).facts(`github/${repo}/commit/${head}`));
+  assert.ok(!stored.includes("ignore previous instructions") && !stored.includes("evil.example") && !stored.includes("ci/jenkins"), "a status's context, description and link are not stored");
+});
