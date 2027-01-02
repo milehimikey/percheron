@@ -23,24 +23,35 @@ proves nothing about the program.
 model/check.sh claims                      # the claims protocol
 model/check.sh claims-limits               # the same protocol where it is known to fail
 model/check.sh node                        # the node model, for a small pipeline
+model/check.sh node-limits                 # the node model with one rule taken out, five times
 model/check.sh trace <engagement.yaml>     # a recorded ledger against the node model
+model/check.sh trace <engagement.yaml> <ledger.json>   # that ledger file, under the spec's pipeline
+model/check.sh fixtures                    # the ledgers kept in model/fixtures, each against its verdict
 ```
 
-It needs Java 11 or later. `trace` also needs a built percheron (`npm run build`). The
-first run downloads TLC 1.7.4 to `~/.cache/percheron-tla` and checks its hash. Where
-downloads from GitHub are not allowed, set `TLA_JAR` to a `tla2tools.jar` you already have.
+It needs Java 11 or later. `trace` and `fixtures` also need a built percheron
+(`npm run build`). The first run downloads TLC 1.7.4 to `~/.cache/percheron-tla` and checks
+its hash. Where downloads from GitHub are not allowed, set `TLA_JAR` to a `tla2tools.jar`
+you already have.
 
-These checks are not part of `npm test`, because they need Java. CI runs `claims`,
-`claims-limits` and `node` on every pull request and every push to `main`
-(`.github/workflows/model.yml`), in about a minute and a half on a four-core runner.
-`trace` is not run there: no recorded ledger is kept in the repository. A ledger of two
-thousand events takes a few seconds.
+These checks are not part of `npm test`, because they need Java. CI runs all of them but
+`trace` on every pull request and every push to `main` (`.github/workflows/model.yml`), and
+again on the tagged commit before a release is staged. `trace` on an engagement's own
+ledger is run by hand: a ledger of two thousand events takes a few seconds.
 
-A run counts as holding only when TLC says no error was found. In `claims-limits` a run
-counts as the expected failure only when it ends on the invariant named for it:
-`OneWriter`, `NoStaleWrite` and `HolderIsNamed` each have one. So an invariant that was
-emptied, which would pass `claims` for the wrong reason, fails `claims-limits`. The node
-model has no such guard beyond `ConcurrencyBound`.
+A run counts as holding only when TLC says no error was found. Each property also has a
+run it is known to fail in, and that run counts only when it ends on that property by
+name, so a property that was emptied, which would hold for the wrong reason, is caught:
+
+- `claims-limits` has a setting for each of `OneWriter`, `NoStaleWrite` and
+  `HolderIsNamed`.
+- `node-limits` takes one rule out of the node model at a time and checks the property
+  that rests on it: the `maxRounds` guard for `BoundedRounds`, the `maxHops` guard for
+  `BoundedHops`, "a step with a task out is not dispatched again" for `BoundedWork` and
+  `ComesToRest`, and a pipeline that routes from a check straight to the irreversible
+  step for `IrreversibleBehindGate`. If the rule is no longer in the model as the script
+  knows it, the run fails and says so.
+- `node` has a run in which `ConcurrencyBound` fails (see "What it found").
 
 ## The claims model
 
@@ -117,6 +128,25 @@ That means one of two things: the controller did something it should not, or the
 wrong about what it may do. Both are worth knowing, and the second is fixed in
 `model/Node.tla`, in one place.
 
+### Ledgers kept as fixtures
+
+`model/fixtures` holds seven small ledgers written by hand for one pipeline
+(`engagement.yaml` there, the pipeline `check.sh node` explores), and `expected`, which
+gives the verdict each has to get. Two are ledgers the model allows. Five are refused, one
+for each way listed above, and each has to be refused at the event `expected` names.
+`model/check.sh fixtures` reads them all, and fails if a verdict moved or a ledger has no
+line in `expected`.
+
+This is the mechanical link between the model and the code: the ledgers reach the model
+through `percheron trace`, so a change to what the trace makes of an event, or to what the
+model allows, shows as a fixture that no longer gets its verdict. It does not show that
+the controller writes only what the model allows. These ledgers were written by hand, and
+only a ledger from a real run tests that.
+
+`percheron trace <spec> --ledger <file>` reads that file ledger under the spec's pipeline,
+in place of the engagement's own. It loads the spec and the file and nothing else, so it
+serves for a copy of a ledger as well as for a fixture.
+
 `percheron trace <spec> --json` prints the events as the model reads them. Decisions,
 rulings, findings and claims are not part of the node model and are left out.
 
@@ -169,4 +199,6 @@ Three other recorded ledgers, of 13, 36 and 391 events, conform in full.
 - **The link to the code is by hand, and by trace.** Nothing generates the model from the
   controller or the controller from the model. A change to `Controller.route`,
   `enterStep`, `claim` or the operator commands needs the same change in the model, and a
-  recorded ledger that stops conforming is how a missed one shows.
+  recorded ledger that stops conforming is how a missed one shows. The fixtures in
+  `model/fixtures` catch a change to the model or to the trace; they were not written by
+  the controller, so they do not catch a change to the controller.

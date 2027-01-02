@@ -1,0 +1,12 @@
+{
+  "ledgerVersion": 1,
+  "nodes": {},
+  "events": [
+    {"at": "2027-01-01T00:00:00.000Z", "event": {"kind": "graph-derived", "derivedFrom": {"id": "workplan", "version": "0.1"}, "hash": "fixture", "nodes": [{"key": "first", "dependsOn": []}]}},
+    {"at": "2027-01-01T00:00:01.000Z", "event": {"kind": "configured", "hash": "fixture", "roles": [], "steps": []}},
+    {"at": "2027-01-01T00:00:02.000Z", "event": {"kind": "dispatched", "nodeKey": "first", "stepId": "implement", "task": {"adapterId": "local-subagent", "id": "t"}}},
+    {"at": "2027-01-01T00:00:03.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "implement", "exit": "done", "artifacts": []}},
+    {"at": "2027-01-01T00:00:04.000Z", "event": {"kind": "check", "nodeKey": "first", "stepId": "validate", "pass": true, "detail": "true -> 0"}},
+    {"at": "2027-01-01T00:00:05.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "review", "exit": "done", "artifacts": []}}
+  ]
+}

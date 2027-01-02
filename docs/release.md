@@ -9,17 +9,18 @@ token exists for this package.
 1. On a branch, set the version: `npm version <x.y.z> --no-git-tag-version`, and the three
    version lines (`README.md` status, `docs/README.md`, `docs/extending.md`). Commit as
    `<x.y.z>: <what ships>` and merge it.
-   Before merging, see that the `Model` check is green on the pull request. It runs the
-   formal model (`model/check.sh claims`, `claims-limits` and `node`); see
-   [The formal model](model.md). It is a separate workflow and the release workflow does
-   not wait for it, so a tag pushed on a commit where it failed would still be staged.
-   It also cannot tell whether the code still matches the model: if anything since the
-   last release touched routing, the guards, claims or the ledger, a person checks that
-   the model was changed with it.
+   Before merging, see that the `Test` and `Model` checks are green on the pull request.
+   `Test` runs both suites (`npm test`, and the ledger service's). `Model` runs the formal
+   model and reads the ledgers in `model/fixtures` against it; see
+   [The formal model](model.md). Neither can tell whether the controller still matches
+   the model: if anything since the last release touched routing, the guards, claims or
+   the ledger, a person checks that the model was changed with it.
 2. Tag the version commit and push the tag: `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
-3. The push runs `.github/workflows/release.yml`. It checks the tag against
+3. The push runs `.github/workflows/release.yml`, in two jobs. The first runs the formal
+   model on the tagged commit. The second waits for it, then checks the tag against
    `package.json`, installs with no dependency scripts, builds, runs the suite, and runs
-   `npm stage publish`. The version is now staged: uploaded, and not public.
+   `npm stage publish`. The version is now staged: uploaded, and not public. If the model
+   fails, nothing is staged.
 4. A maintainer reviews the staged version on npmjs.com (the package's **Staged Packages**
    tab, or `npm stage view <stage-id>` and `npm stage download <stage-id>`) and approves it
    there or with `npm stage approve <stage-id>`. Either way npm asks for 2FA. Approval is
@@ -68,7 +69,7 @@ npm no longer lets a token change them.
 | Actions pinned to a commit | A moved action tag changing what builds the release. |
 | No cache, pinned npm, `--ignore-scripts` | A poisoned cache, an unexpected npm, or a dependency's install script running in the job that holds the OIDC permission. |
 | Tag checked against `package.json`, version tags only | Staging a branch, or a tag that does not say what it contains. |
-| The `Model` check on the version's pull request | A change to the model that breaks a property it holds. A separate workflow (`model.yml`), so the job that can stage on npm does not download and run a jar. |
+| The `model` job before `stage` | Staging a commit on which a property of the formal model broke. It is a job of its own, with no permission but to read, so the job that can stage on npm does not download and run a jar. Only `stage` is given the OIDC permission. |
 | Provenance | Automatic under trusted publishing: each version carries an attestation of the commit and workflow that built it. |
 
 npm's own notes: the [July 2026 changelog](https://github.blog/changelog/2026-07-08-npm-install-time-security-and-gat-bypass2fa-deprecation/),

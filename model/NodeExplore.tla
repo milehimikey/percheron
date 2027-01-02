@@ -49,4 +49,7 @@ XSpec ==
     /\ [][XNext]_vars
 
 Bounded == \A n \in Nodes : node[n].gen <= MaxGen
+\* For `check.sh node-limits`, which takes a rule out of the model: a count that
+\* rule kept small may then grow without end, and the search has to stop anyway.
+Finite == \A n \in Nodes : node[n].work <= 2 * RunLimit /\ run[n] <= 2 * RunLimit
 =============================================================================

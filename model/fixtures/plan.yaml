@@ -1,0 +1,9 @@
+# The work the ledgers beside this file are about: two nodes, the second waiting on the first.
+# Nothing plans from it; `percheron trace --ledger` reads the spec and a ledger and no more.
+workplanVersion: "0.1"
+nodes:
+  - key: first
+    title: The first node
+  - key: second
+    title: The second node, which waits for the first
+    dependsOn: [first]

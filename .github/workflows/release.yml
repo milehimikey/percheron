@@ -9,6 +9,10 @@ name: Release
 # Auth is npm trusted publishing (OIDC): no token, no secret. The workflow can
 # stage and nothing else; it cannot publish, change dist-tags, or change the
 # package's settings.
+#
+# Two jobs. `model` runs the formal model on the tagged commit (model.yml, called
+# from here) and `stage` waits for it, so a tag on a commit where a property broke
+# is not staged. Only `stage` is given the OIDC permission.
 
 on:
   push:
@@ -21,15 +25,26 @@ on:
 
 permissions:
   contents: read
-  id-token: write # the OIDC token npm exchanges for a short-lived publish credential
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
+  # The formal model, on the tagged commit. A job of its own, on its own runner and
+  # with no permission but to read: it downloads a jar and runs it, and the job that
+  # can stage on npm does neither. Staging waits for it.
+  model:
+    uses: ./.github/workflows/model.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
   stage:
+    needs: model
     runs-on: ubuntu-latest # trusted publishing needs a GitHub-hosted runner
+    permissions:
+      contents: read
+      id-token: write # the OIDC token npm exchanges for a short-lived publish credential
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:

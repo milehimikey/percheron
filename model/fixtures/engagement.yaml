@@ -1,0 +1,85 @@
+# The pipeline the ledgers beside this file were written for. It is the one
+# model/NodeExplore.tla explores:
+#
+#   implement -> validate -> review || critique -> merge -> publish
+#   (agent)      (check)     (agents, together)    (gate)   (a check that cannot be taken back)
+#
+# Nothing runs it. `model/check.sh fixtures` reads each ledger in this directory
+# under it (`percheron trace engagement.yaml --ledger <file>`) and holds the
+# model checker to the verdict `expected` gives for that ledger.
+specVersion: "0.2"
+
+engagement:
+  name: fixtures
+  mode: build
+
+work:
+  provider: workplan
+  config:
+    file: plan.yaml
+
+policy:
+  ratifiers: [owner]
+  mergeAuthority: human
+  exceptionRouting: human_only
+  budgets:
+    perNode: { usd: 1, dispatchFloorUsd: 0.1 }
+    perTask: { usd: 1, maxTurns: 10, wallClock: 5m }
+
+scheduling:
+  dispatchWhen: upstreamsMerged && ready
+  maxConcurrent: 1
+  levels: orderingHintOnly
+
+roles:
+  implementer: { adapter: local-subagent, model: sonnet }
+  reviewer:    { adapter: local-subagent, model: sonnet }
+  critic:      { adapter: local-subagent, model: opus }
+
+adapters:
+  local-subagent: {}
+
+pipeline:
+  entry: implement
+  exits: [done, handoff, blocked, failed]
+  guards: { maxRounds: 2, maxHops: 12 }
+  steps:
+    - id: implement
+      kind: agent
+      role: implementer
+      contract: ../../roles/implementer.md
+      produces: [evidenceMap, continuationNote]
+      on: { done: validate, handoff: validate, blocked: escalate, failed: escalate }
+    - id: validate
+      kind: check
+      run:
+        - ["true"]
+      on: { done: review, failed: implement }
+    - id: review
+      kind: agent
+      role: reviewer
+      contract: ../../roles/reviewer.md
+      readOnly: true
+      parallelWith: [critique]
+      produces: [findings]
+      on: { done: merge, failed: implement, blocked: escalate }
+    - id: critique
+      kind: agent
+      role: critic
+      contract: ../../roles/critic.md
+      readOnly: true
+      parallelWith: [review]
+      produces: [findings]
+      on: { done: merge, failed: implement, blocked: escalate }
+    - id: merge
+      kind: human
+      gate: { summary: "validate passed, review and critique done" }
+      acceptance: { observer: git-merged, candidateRef: branch, verdicts: [merged] }
+      whenBaseMoves: { recheck: validate, conflicts: implement }
+      on: { done: publish, failed: implement }
+    - id: publish
+      kind: check
+      irreversible: true
+      run:
+        - ["true"]
+      on: { done: node-done, failed: escalate }
