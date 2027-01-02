@@ -21,7 +21,7 @@ name: Model
 #
 # What this does not do:
 #  - Check that the controller still writes what the model allows. The fixtures
-#    are recorded: seven written by hand and one from a real run. A ledger the
+#    are recorded: eight written by hand and two the controller wrote. A ledger the
 #    controller writes today is the test of today's controller, and is read by
 #    hand (`model/check.sh trace <engagement.yaml>`).
 #

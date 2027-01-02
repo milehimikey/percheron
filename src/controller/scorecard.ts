@@ -260,7 +260,8 @@ export function scorecard(input: ScorecardInput): Scorecard {
         const since = parkedAt.get(key);
         if (since) s.gateWaitMs += ms(since, at);
         parkedAt.delete(key);
-        if (event.kind === "gate-rejected") s.touches.rejects += 1;
+        // A gate the forge refused (`failedOn`) is the controller's doing, recorded with `by`; a ledger older than `by` names nobody, and only a person could refuse then.
+        if (event.kind === "gate-rejected") s.touches.rejects += event.by && !event.by.id.startsWith("human/") ? 0 : 1;
         else if (!selfClearing.has(event.stepId)) s.touches.gates += 1;
         lastVerdict.set(s.node, at);
         break;

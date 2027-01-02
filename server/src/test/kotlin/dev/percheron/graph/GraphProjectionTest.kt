@@ -103,6 +103,24 @@ class GraphProjectionTest {
     private fun count(cypher: String): Long = one(cypher) { it[0].asLong() }
 
     @Test
+    fun `a review and a check run are events about the pull request and the commit, and neither changes what state the pull request is in`() {
+        val source = """"source":{"ref":{"kind":"source","id":"github/delivery/d7"},"system":"github","uri":"$pr","sha256":"00","retrievedAt":"2026-01-01T03:00:00Z"}"""
+        project(
+            story +
+                listOf(
+                    FACT to """{"kind":"fact-observed","subject":{"kind":"pullRequest","id":"github/acme/shed/pull/7","version":"abc"},"fact":"changes-requested",$source,"attributes":{"repo":"acme/shed","number":"7","branch":"b/my-account","base":"main","headSha":"0ld","reviewId":"11","reviewer":"ann"}}""",
+                    FACT to """{"kind":"fact-observed","subject":{"kind":"commit","id":"github/acme/shed/commit/abc","version":"abc"},"fact":"checks-failed",$source,"attributes":{"repo":"acme/shed","headSha":"abc","conclusion":"failure","runId":"5","pulls":"7"}}""",
+                ),
+        )
+        val prNode = one("MATCH (pr:PullRequest {key: 'github/acme/shed/pull/7'}) RETURN pr") { it["pr"].asNode().asMap() }
+        assertEquals("merged", prNode["state"], "a review that arrives after the merge does not undo it")
+        assertEquals("abc", prNode["headSha"], "nor does it rewrite what the merge recorded")
+        assertEquals("changes-requested", prNode["review"])
+        assertEquals(1, count("MATCH (:Event {fact: 'changes-requested'})-[:about]->(:PullRequest {key: 'github/acme/shed/pull/7'}) RETURN count(*)"))
+        assertEquals(1, count("MATCH (:Event {fact: 'checks-failed'})-[:about]->(c:Commit {key: 'github/acme/shed/commit/abc'}) WHERE c.state IS NULL AND c.conclusion IS NULL RETURN count(*)"))
+    }
+
+    @Test
     fun `the chain from pull request to work to run to decision to ruling can be walked`() {
         project()
         val row =

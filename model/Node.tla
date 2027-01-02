@@ -34,6 +34,7 @@ CONSTANTS
     Irreversible,   \* check steps whose commands cannot be taken back
     BaseMoves,      \* BaseMoves[s], for a gate with `whenBaseMoves`: [recheck |-> the checks run again,
                     \*   conflicts |-> the step a conflict is sent to, as a set]; both empty otherwise
+    Refusable,      \* the gates an observed fact may refuse (`acceptance.failedOn`); at any other, only a person can
     Entry,          \* the first step
     MaxRounds,      \* guards.maxRounds: loop-backs allowed along one edge
     MaxHops,        \* guards.maxHops: steps entered in one generation
@@ -208,10 +209,16 @@ Cleared(e) ==
         /\ node' = [node EXCEPT ![e.n] = Route(r, e.s, On[e.s].done, "gate")]
         /\ UNCHANGED deps
 
-\* A person refused the work at the gate.
+\* The work was refused at the gate: by a person, or, at a gate whose spec
+\* allows it, by the controller on a fact the forge reported (checks that
+\* failed, a review that asks for changes).  Either way the gate's `failed`
+\* route is taken, so the rounds along it are bounded as any loop-back is.
+\* Like a cleared gate, it is the world acting and not the controller keeping
+\* itself busy: each refusal needs a fact that has not refused the node before.
 Rejected(e) ==
     LET r == node[e.n]
     IN  /\ r.phase = "parked" /\ r.step = e.s
+        /\ e.x = "human" \/ (e.x = "controller" /\ e.s \in Refusable)
         /\ node' = [node EXCEPT ![e.n] = Route(r, e.s, On[e.s].failed, "route")]
         /\ UNCHANGED deps
 

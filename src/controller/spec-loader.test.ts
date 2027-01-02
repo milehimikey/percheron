@@ -460,3 +460,20 @@ test("notify: a webhook is named by the variable that holds its URL, never by th
   assert.deepEqual(bad({ webhook: { urlEnv: "HOOK" }, on: ["done"] }), ["notify.on"]);
   assert.deepEqual(bad({ webhook: { urlEnv: "HOOK" }, on: [] }), ["notify.on"]);
 });
+
+test("failedOn: what the forge can say that refuses a gate, for the pr-merged observer only", () => {
+  const gate = (d: Record<string, unknown>) => ((d["pipeline"] as Record<string, unknown>)["steps"] as Record<string, unknown>[])[2]!;
+  const withFailedOn = (failedOn: unknown, observer = "pr-merged") => check((d) => { gate(d)["acceptance"] = { observer, candidateRef: "branch", verdicts: ["merged"], failedOn }; });
+  const ok = withFailedOn({ checks: ["test", "lint (ubuntu-latest)"], reviews: "changes-requested" });
+  assert.deepEqual(errors(ok.issues), []);
+  assert.deepEqual((ok.spec!.pipeline.steps[2] as { acceptance: { failedOn?: unknown } }).acceptance.failedOn, { checks: ["test", "lint (ubuntu-latest)"], reviews: "changes-requested" });
+  assert.deepEqual((withFailedOn({ checks: "all" }).spec!.pipeline.steps[2] as { acceptance: { failedOn?: unknown } }).acceptance.failedOn, { checks: "all" });
+  assert.equal((check(() => {}).spec!.pipeline.steps[2] as { acceptance: { failedOn?: unknown } }).acceptance.failedOn, undefined, "a spec that does not ask is not given it");
+  assert.deepEqual(paths(withFailedOn({ checks: ["test"] }, "git-merged")), ["pipeline.steps[2].acceptance.failedOn"]);
+  assert.deepEqual(paths(withFailedOn({})), ["pipeline.steps[2].acceptance.failedOn"]);
+  assert.deepEqual(paths(withFailedOn({ checks: [] })), ["pipeline.steps[2].acceptance.failedOn.checks"]);
+  assert.deepEqual(paths(withFailedOn({ checks: ["test", "test"] })), ["pipeline.steps[2].acceptance.failedOn.checks"]);
+  assert.deepEqual(paths(withFailedOn({ checks: "some" })), ["pipeline.steps[2].acceptance.failedOn.checks"]);
+  assert.deepEqual(paths(withFailedOn({ reviews: "approved" })), ["pipeline.steps[2].acceptance.failedOn.reviews"]);
+  assert.deepEqual(paths(withFailedOn({ checks: "all", comments: true })), ["pipeline.steps[2].acceptance.failedOn.comments"]);
+});

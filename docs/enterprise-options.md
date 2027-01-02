@@ -91,6 +91,41 @@ Not chosen as a starting point:
 - **Docker on one virtual machine.** This is what the personal setup uses. Containers share
   a kernel and the machine is a single point of failure.
 
+## Deliveries from the forge
+
+Today a repository webhook with a shared secret delivers three events: "Pull requests",
+and, for a gate the forge can refuse (`failedOn`), "Check runs" and "Pull request
+reviews". What changes for an organisation:
+
+- **A GitHub App in place of the webhook.** Its subscription list needs `pull_request`,
+  `check_run` and `pull_request_review`, and its permissions `pull_requests: read` and
+  `checks: read`. `check_suite` is not needed. The App's deliveries are signed the same
+  way, with the App's webhook secret, so the service's check does not change.
+- **Required checks are defined twice.** An organisation names its required checks in
+  branch protection or a ruleset. `failedOn.checks` is a second list in the spec and can
+  drift from the first. Reading the first from the forge would need a credential the
+  controller does not hold today (an App with `administration: read`, or
+  `metadata: read` and the rulesets API), and is not built.
+- **Commit statuses are not read.** Older CI (Jenkins, some hosted services) reports
+  through the `status` event and not as a check run. A gate would not see those. Reading
+  them is a new translation and `statuses: read`.
+- **Pull requests from forks are not covered.** GitHub sends a fork's check runs with no
+  pull request and no branch. Inner-source work through forks would need the fact to be
+  joined to the pull request by commit.
+- **A check is named by a hash.** The service keeps a check name's SHA-256, since anyone
+  who can edit a workflow words the name. An auditor reading facts sees a run id and a
+  link, and needs the forge to see the name.
+- **The agent reads the forge itself.** What failed is not copied to it, so its sandbox
+  needs a credential that can read check logs and review comments (`checks: read`,
+  `pull_requests: read`, `actions: read` for logs). That is one more scope on the
+  short-lived repository token the App issues.
+- **The run stays up.** A controller waits while a node is parked at such a gate. Under a
+  process manager or as a long-lived task that is the normal shape; as a scheduled job
+  that runs and exits it is not, and the schedule has to be frequent enough instead.
+- **One delivery path.** Deliveries reach one ledger service. If that service is down
+  GitHub retries for a limited time and then stops; a missed `check_run` leaves the gate
+  waiting for a person, which is safe, and "Recent Deliveries" can send it again.
+
 ## Controllers on more than one machine
 
 Three things in percheron hold on one machine and need a decision before a second machine

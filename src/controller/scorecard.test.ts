@@ -235,3 +235,23 @@ test("scorecard: what checks measured is kept per node at its latest value and s
   ]);
   assert.deepEqual(card.measures, [], "an engagement whose checks measure nothing has no table");
 });
+
+test("scorecard: a gate the forge refused is not a person's act; one a person refused is", () => {
+  const t0 = Date.parse("2027-01-01T00:00:00.000Z");
+  const rec = (minute: number, event: LedgerEvent): LedgerEventRecord => ({ at: new Date(t0 + minute * 60_000).toISOString(), event });
+  const parked = (m: number) => rec(m, { kind: "gate-parked", nodeKey: "n", stepId: "merge" });
+  const c = scorecard({
+    events: [
+      parked(0),
+      rec(5, { kind: "gate-rejected", nodeKey: "n", stepId: "merge", summary: "test failed on aaaaaaaaaaaa", by: { kind: "actor", id: "controller/c1" }, evidence: [] }),
+      parked(10),
+      rec(12, { kind: "gate-rejected", nodeKey: "n", stepId: "merge", summary: "not this", by: { kind: "actor", id: "human/operator" } }),
+      parked(20),
+      rec(21, { kind: "gate-rejected", nodeKey: "n", stepId: "merge", summary: "from a ledger older than `by`" }),
+    ],
+    states: [],
+    nodes: [{ key: "n" }],
+  });
+  assert.equal(c.nodes[0]!.touches.rejects, 2);
+  assert.equal(c.nodes[0]!.gateWaitMs, 8 * 60_000, "the wait at the gate is counted whoever ended it");
+});

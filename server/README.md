@@ -72,12 +72,33 @@ order, and read only if all three pass:
    "nothing tagged with this delivery exists", so the store refuses a second copy even
    when two arrive together.
 
-Today one kind of delivery becomes a fact: a pull request closed, as `merged` or `closed`.
-Everything else is answered with `{"recorded":0}`. The fact carries the repository, the
-number, the branch and the commits. It does not carry the title or the description.
+These deliveries become facts. Everything else is answered with `{"recorded":0}`.
 
-A fact is found by `github/<owner>/<repo>/pull/<n>` and by
-`github/<owner>/<repo>/branch/<branch>`.
+| Delivery | Fact | About |
+|---|---|---|
+| `pull_request`, closed | `merged` or `closed` | the pull request |
+| `check_run`, completed | `checks-passed` (concluded `success`, `neutral`, `skipped`) or `checks-failed` (`failure`, `timed_out`, `startup_failure`); nothing for `cancelled`, `stale`, `action_required` | the commit |
+| `pull_request_review`, submitted | `changes-requested` or `approved`; nothing for a review that only comments | the pull request |
+| `pull_request_review`, dismissed | `review-dismissed`, with the id of the review it dismisses | the pull request |
+
+A fact carries typed fields only: the repository, numbers, the branch, commits, a
+conclusion, an app's slug, a reviewer's account name. It does not carry a title, a
+description, a review's words or a check's output. A check's name is worded by whoever
+wrote the workflow, so the fact carries its SHA-256 (`checkSha256`) and not the name.
+
+Nothing is added up here. Each fact is one observation; whether every check of a commit
+passed, or whether a request for changes still stands, is worked out by whoever reads the
+facts, because it depends on which checks an engagement counts.
+
+A fact about a pull request is found by `github/<owner>/<repo>/pull/<n>` and by
+`github/<owner>/<repo>/branch/<branch>`. A check run's fact is found by
+`github/<owner>/<repo>/commit/<sha>`, and also by the pull requests and the branch that
+commit is the head of. A run that finishes after its branch has moved on, and any run of
+a push to a fork, is found by its commit only. A review of a pull request from a fork is
+found by its number only.
+
+`check_suite` and `status` deliveries are not read: a suite names no check, and commit
+statuses are a different, older report that nothing here translates yet.
 
 ## The graph
 

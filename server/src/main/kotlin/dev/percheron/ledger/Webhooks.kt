@@ -56,10 +56,48 @@ fun githubSignatureMatches(secret: String, body: ByteArray, header: String?): Bo
 private val REPO = Regex("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 private val SHA = Regex("^[0-9a-f]{40,64}$")
 
+/** An account name as GitHub forms them, with the suffix it gives an app's account. */
+private val LOGIN = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\\[bot])?$")
+
+/** An app's slug, such as `github-actions`. */
+private val SLUG = Regex("^[a-z0-9][a-z0-9-]{0,99}$")
+
+/** Longer than any job's name; a name beyond it is not hashed, and the check is then one no spec can name. */
+private const val MAX_CHECK_NAME = 255
+
+/** What a finished check run concluded, as the fact it becomes. Anything else (cancelled, stale, action_required) says nothing about the work. */
+private val CONCLUSIONS =
+    mapOf(
+        "success" to "checks-passed",
+        "neutral" to "checks-passed",
+        "skipped" to "checks-passed",
+        "failure" to "checks-failed",
+        "timed_out" to "checks-failed",
+        "startup_failure" to "checks-failed",
+    )
+
+/** What a review says, as the fact it becomes. A review that only comments is not a verdict. */
+private val REVIEWS = mapOf("changes_requested" to "changes-requested", "approved" to "approved")
+
+/** More pull requests than this on one commit is not a shape percheron makes; the rest are left out. */
+private const val MAX_PULLS = 10
+
 /**
- * GitHub. Today one fact: a pull request was closed, merged or not. The
- * subject is the pull request, and the fact can also be found by its head
- * branch, since that is the name a percheron node knows its work by.
+ * GitHub. What a delivery can become:
+ *
+ *   pull_request, closed            `merged` or `closed`
+ *   check_run, completed            `checks-passed` or `checks-failed`, one per check run
+ *   pull_request_review, submitted  `changes-requested` or `approved`
+ *   pull_request_review, dismissed  `review-dismissed`
+ *
+ * A fact can be found by its pull request and by the head branch, since the
+ * branch is the name a percheron node knows its work by. A check run belongs
+ * to a commit, so its fact is found by the commit as well.
+ *
+ * Each fact is one observation and nothing is added up here: whether every
+ * check of a commit has passed, or whether a request for changes still
+ * stands, is for the reader of the facts to work out, because it depends on
+ * which checks an engagement counts.
  */
 @Component
 class GithubTranslator(
@@ -74,35 +112,139 @@ class GithubTranslator(
     override fun deliveryId(headers: HttpHeaders): String? = headers.getFirst("X-GitHub-Delivery")?.takeIf { it.isNotBlank() && it.length <= 100 }
 
     override fun translate(headers: HttpHeaders, body: ByteArray, deliveryId: String, at: Instant): List<TranslatedFact> {
-        if (headers.getFirst("X-GitHub-Event") != "pull_request") return emptyList()
+        val translate: (JsonNode, String, Delivery) -> List<TranslatedFact> =
+            when (headers.getFirst("X-GitHub-Event")) {
+                "pull_request" -> ::pullRequestClosed
+                "check_run" -> ::checkRunCompleted
+                "pull_request_review" -> ::reviewed
+                else -> return emptyList()
+            }
         val payload = json.readTree(body)
+        val repo = payload["repository"]?.get("full_name")?.asText()?.takeIf { REPO.matches(it) } ?: return emptyList()
+        return translate(payload, repo, Delivery(deliveryId, at, sha256(body)))
+    }
+
+    private class Delivery(val id: String, val at: Instant, val bodySha256: String)
+
+    private fun pullRequestClosed(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> {
         if (payload["action"]?.asText() != "closed") return emptyList()
         val pr = payload["pull_request"] ?: return emptyList()
-        val repo = payload["repository"]?.get("full_name")?.asText()?.takeIf { REPO.matches(it) } ?: return emptyList()
         val number = pr["number"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
-        val branch = pr["head"]?.get("ref")?.asText()?.takeIf { it.isNotEmpty() && it.length <= 255 } ?: return emptyList()
-        val headSha = pr["head"]?.get("sha")?.asText()?.takeIf { SHA.matches(it) } ?: return emptyList()
+        val branch = branchName(pr["head"]?.get("ref")) ?: return emptyList()
+        val headSha = sha(pr["head"]?.get("sha")) ?: return emptyList()
         val base = pr["base"]?.get("ref")?.asText()?.takeIf { it.length <= 255 } ?: ""
         val merged = pr["merged"]?.asBoolean() == true
-        val mergeCommit = pr["merge_commit_sha"]?.asText()?.takeIf { merged && SHA.matches(it) }
+        val mergeCommit = sha(pr["merge_commit_sha"]).takeIf { merged }
 
         val id = "github/$repo/pull/$number"
-        val event = json.createObjectNode()
-        event.put("kind", "fact-observed")
-        event.putObject("subject").put("kind", "pullRequest").put("id", id).put("version", headSha)
-        event.put("fact", if (merged) "merged" else "closed")
-        val source = event.putObject("source")
-        source.putObject("ref").put("kind", "source").put("id", "github/delivery/$deliveryId")
-        source.put("system", "github")
-        source.put("uri", "https://github.com/$repo/pull/$number") // built here, not read from the payload
-        source.put("sha256", sha256(body))
-        mergeCommit?.let { source.put("versionMarker", it) }
-        source.put("retrievedAt", at.toString())
+        val event = fact(if (merged) "merged" else "closed", "pullRequest", id, headSha, "https://github.com/$repo/pull/$number", delivery, mergeCommit)
         val attributes = event.putObject("attributes")
         attributes.put("repo", repo).put("number", number.toString()).put("branch", branch).put("base", base).put("headSha", headSha)
         mergeCommit?.let { attributes.put("mergeCommit", it) }
         return listOf(TranslatedFact(listOf(id, "github/$repo/branch/$branch"), event))
     }
+
+    /**
+     * A check run finished. Repository webhooks are sent `created` and
+     * `completed` only, so a check that is run again arrives as a second
+     * `completed` for the same name and commit, and the newer one is the
+     * check's standing.
+     *
+     * GitHub lists the pull requests of the run's branch, and only those in
+     * the repository itself: for a push to a fork the list is empty and the
+     * branch is null, and then the fact is found by its commit alone. A run
+     * that finishes after its branch has moved on is found by its commit
+     * alone too, so whoever asks about the pull request or the branch is
+     * told only about the commit it is on.
+     */
+    private fun checkRunCompleted(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> {
+        if (payload["action"]?.asText() != "completed") return emptyList()
+        val run = payload["check_run"] ?: return emptyList()
+        if (run["status"]?.asText() != "completed") return emptyList()
+        val conclusion = run["conclusion"]?.asText() ?: return emptyList()
+        val what = CONCLUSIONS[conclusion] ?: return emptyList()
+        val runId = run["id"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
+        val headSha = sha(run["head_sha"]) ?: return emptyList()
+        val branch = branchName(run["check_suite"]?.get("head_branch"))
+        val listed = run["pull_requests"]?.takeIf { it.isArray }?.toList() ?: emptyList()
+        val pulls =
+            listed
+                .filter { sha(it["head"]?.get("sha")) == headSha }
+                .mapNotNull { it["number"]?.takeIf { n -> n.isIntegralNumber }?.asLong() }
+                .distinct()
+                .take(MAX_PULLS)
+
+        val id = "github/$repo/commit/$headSha"
+        val event = fact(what, "commit", id, headSha, "https://github.com/$repo/runs/$runId", delivery)
+        val attributes = event.putObject("attributes")
+        attributes.put("repo", repo).put("headSha", headSha).put("conclusion", conclusion).put("runId", runId.toString())
+        // A check's name is worded by whoever wrote the workflow, and any words fit in one. So the name is not
+        // carried: its hash is, and a spec that names the checks it counts is compared by hash.
+        run["name"]?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= MAX_CHECK_NAME }?.let { attributes.put("checkSha256", sha256(it.toByteArray())) }
+        run["app"]?.get("slug")?.asText()?.takeIf { SLUG.matches(it) }?.let { attributes.put("app", it) }
+        branch?.let { attributes.put("branch", it) }
+        if (pulls.isNotEmpty()) attributes.put("pulls", pulls.joinToString(","))
+        // Pull requests are listed and none is on this commit: the branch has moved on, and this run is about what it was.
+        val current = listed.isEmpty() || pulls.isNotEmpty()
+        val subjects = listOf(id) + pulls.map { "github/$repo/pull/$it" } + listOfNotNull(branch?.takeIf { current }?.let { "github/$repo/branch/$it" })
+        return listOf(TranslatedFact(subjects, event))
+    }
+
+    /**
+     * A review was handed in or dismissed. The review's words are not read.
+     * `reviewId` is the same on the review and on its dismissal, which is how
+     * a reader tells that a request for changes no longer stands.
+     *
+     * A pull request from a fork has a head branch in another repository: the
+     * fact is then found by its number only, so that it cannot be taken for a
+     * branch of the same name here.
+     */
+    private fun reviewed(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> {
+        val action = payload["action"]?.asText()
+        val review = payload["review"] ?: return emptyList()
+        val what =
+            when (action) {
+                "submitted" -> REVIEWS[review["state"]?.asText()?.lowercase()]
+                "dismissed" -> "review-dismissed"
+                else -> null
+            } ?: return emptyList()
+        val pr = payload["pull_request"] ?: return emptyList()
+        val number = pr["number"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
+        val reviewId = review["id"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
+        val headSha = sha(pr["head"]?.get("sha")) ?: return emptyList()
+        val branch = branchName(pr["head"]?.get("ref")) ?: return emptyList()
+        val sameRepo = pr["head"]?.get("repo")?.get("full_name")?.asText() == repo
+        val base = pr["base"]?.get("ref")?.asText()?.takeIf { it.length <= 255 } ?: ""
+        val reviewedSha = sha(review["commit_id"])
+
+        val id = "github/$repo/pull/$number"
+        val event = fact(what, "pullRequest", id, headSha, "https://github.com/$repo/pull/$number#pullrequestreview-$reviewId", delivery)
+        val attributes = event.putObject("attributes")
+        attributes.put("repo", repo).put("number", number.toString()).put("branch", branch).put("base", base).put("headSha", headSha).put("reviewId", reviewId.toString())
+        reviewedSha?.let { attributes.put("reviewedSha", it) }
+        review["user"]?.get("login")?.asText()?.takeIf { LOGIN.matches(it) }?.let { attributes.put("reviewer", it) }
+        return listOf(TranslatedFact(listOfNotNull(id, "github/$repo/branch/$branch".takeIf { sameRepo }), event))
+    }
+
+    private fun sha(node: JsonNode?): String? = node?.takeIf { it.isTextual }?.asText()?.takeIf { SHA.matches(it) }
+
+    private fun branchName(node: JsonNode?): String? = node?.takeIf { it.isTextual }?.asText()?.takeIf { it.isNotEmpty() && it.length <= 255 }
+
+    /** The part every fact has. `uri` is built here, never read from the payload. */
+    private fun fact(what: String, subjectKind: String, subjectId: String, version: String, uri: String, delivery: Delivery, versionMarker: String? = null) =
+        json.createObjectNode().apply {
+            put("kind", "fact-observed")
+            putObject("subject").put("kind", subjectKind).put("id", subjectId).put("version", version)
+            put("fact", what)
+            putObject("source").apply {
+                putObject("ref").put("kind", "source").put("id", "github/delivery/${delivery.id}")
+                put("system", "github")
+                put("uri", uri)
+                put("sha256", delivery.bodySha256)
+                versionMarker?.let { put("versionMarker", it) }
+                put("retrievedAt", delivery.at.toString())
+            }
+        }
 }
 
 /**

@@ -1,0 +1,79 @@
+# The pipeline of the forge-refusal proof, run on 2027-01-01 on one machine: one node, and a
+# merge gate that the forge can refuse (`acceptance.failedOn`). `ledger.json` beside this
+# file is that run's ledger, written by the controller and not by hand.
+#
+# What was real: the controller (`percheron run`), the local-subagent adapter, a git
+# repository with a branch and commits, the ledger service and its store, and the signature
+# on every delivery. What was not: the agent was a script that commits a change and reports
+# `done`, so nothing was spent; and the deliveries were GitHub's example payloads with the
+# repository, branch and commit changed, signed by hand with the service's secret, since no
+# repository on GitHub was involved.
+#
+# What the ledger shows, in order: the node parks; `test` fails on its commit and, once
+# `lint` has reported too, the controller refuses the gate and the work is redone; it parks
+# again and is not refused by the same failure; a review asks for changes and the
+# controller refuses the gate again; the pull request is merged and the gate clears. No
+# person acted but to merge.
+#
+# It is cut down to what the trace reads. Kept: every event but the controllers' `claimed`
+# heartbeats, in order. Taken out: task ids, and paths on the machine it ran on.
+#
+# Nothing runs this. `model/check.sh fixtures` reads the ledger under it.
+specVersion: "0.2"
+
+engagement:
+  name: forge-refusal
+  mode: build
+
+work:
+  provider: workplan
+  config:
+    file: plan.yaml
+
+policy:
+  ratifiers: [owner]
+  mergeAuthority: human
+  exceptionRouting: human_only
+  budgets:
+    perNode: { usd: 1, dispatchFloorUsd: 0.1 }
+    perTask: { usd: 1, maxTurns: 10, wallClock: 5m }
+
+scheduling:
+  dispatchWhen: upstreamsMerged && ready
+  maxConcurrent: 1
+  levels: orderingHintOnly
+
+roles:
+  implementer: { adapter: local-subagent, model: sonnet }
+
+adapters:
+  local-subagent: {}
+
+observers:
+  pr-merged: { repo: percheron-proof/local-20270101210113 }
+
+pipeline:
+  entry: implement
+  exits: [done, handoff, blocked, failed]
+  guards: { maxRounds: 3, maxHops: 12 }
+  steps:
+    - id: implement
+      kind: agent
+      role: implementer
+      contract: ../../../roles/implementer.md
+      produces: [report]
+      on: { done: validate, handoff: validate, blocked: escalate, failed: escalate }
+    - id: validate
+      kind: check
+      run:
+        - ["true"]
+      on: { done: merge, failed: implement }
+    - id: merge
+      kind: human
+      gate: { summary: "validate passed; merge the pull request" }
+      acceptance:
+        observer: pr-merged
+        candidateRef: branch
+        verdicts: [merged]
+        failedOn: { checks: [test, lint], reviews: changes-requested }
+      on: { done: node-done, failed: implement }

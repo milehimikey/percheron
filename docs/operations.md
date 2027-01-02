@@ -21,6 +21,8 @@ a node usually meets them:
 | `parked at <gate>: <summary>` | The node is waiting on a human |
 | `gate <gate> cleared by observed fact` | The observer saw the fact the gate waited for; the evidence is in the `gate-cleared` event |
 | `gate <gate> REJECTED by human: <reason>` | `percheron reject` was run |
+| `gate <gate> refused by observed fact: <what>` | The gate sets `failedOn`, and the forge reported checks that failed or a review that asks for changes. The gate's `failed` route is taken |
+| `waiting: <nodes> parked at a gate the forge can refuse; ...` | The run is staying up for a gate with `failedOn`. See "A gate the forge can refuse" |
 | `could not send the <kind> notice: <why>` | The spec sets `notify` and the webhook failed. The stop is on the ledger; nobody was told. It is not sent again |
 | `notify: <VAR> is not set, ...` | The spec sets `notify` and the variable that holds the webhook's URL is empty in this process |
 | `DONE` | The node routed to `node-done` |
@@ -322,7 +324,7 @@ node, and `--json` gives everything, with times in milliseconds.
 | lead time | First dispatch to done, per node. The line gives the median. |
 | agents, checks, gates | Time agents ran (the members of a parallel group both count), time check commands ran, and time parked at gates since cleared or refused. |
 | rework | Spend on every run dispatched after a node's first pass: in a later round, or after a rerun. |
-| a person acted | As the pipeline asks: gates cleared and decisions confirmed. Besides: reopens, retries, refusals and overrules. A gate the controller clears itself (`decisions-ruled`) is nobody's act, and neither is a reopen the controller made. |
+| a person acted | As the pipeline asks: gates cleared and decisions confirmed. Besides: reopens, retries, refusals and overrules. A gate the controller clears itself (`decisions-ruled`) is nobody's act, and neither is a reopen the controller made, nor a gate the forge refused (`failedOn`). |
 | done per gate | Nodes taken to done for each gate a person cleared. With one merge per node this is 1.0. |
 | overruled | The overrule rate over every decision class; `percheron precedents` has it per class. |
 
@@ -452,7 +454,9 @@ symbols cannot be read, the log says why and the node is done all the same.
 cleared. The provider's state is whatever `onGateCleared` names.
 
 **Parked.** Waiting for a human. The run settles with parked nodes still parked and exits
-0. Start it again after merging; the observer picks the merge up within one poll.
+0. Start it again after merging; the observer picks the merge up within one poll. The
+exception is a node parked at a gate the forge can refuse (`failedOn`): the run stays up
+for it. See "A gate the forge can refuse".
 
 **ESCALATED.** Terminal until a person acts. Three causes: a guard tripped, a step routed
 to `escalate`, or a human rejected a gate. The reason is in the log, the `escalated` event
@@ -932,7 +936,8 @@ was merged. Set it up once per repository.
 2. In the repository's settings on GitHub, add a webhook. The payload URL is
    `https://<where the service is reachable>/v1/webhooks/github`, the content type is
    `application/json`, the secret is the one from step 1, and the only event needed is
-   "Pull requests".
+   "Pull requests". A gate that the forge can also refuse (below) needs "Check runs" and
+   "Pull request reviews" as well.
 3. In the spec, name the observer on the gate and say which repository it is:
 
    ```yaml
@@ -952,7 +957,8 @@ What to expect:
 - The gate's evidence on the ledger names the pull request, the merge commit, the head
   commit and the delivery that reported it.
 - A pull request closed without a merge is recorded as `closed` and does not clear the
-  gate. Use `percheron reject` to send the node back.
+  gate. Use `percheron reject` to send the node back. Closing is not one of the things
+  `failedOn` acts on.
 - With `candidateRef: branch`, only a merge seen after the node began its work counts. An
   older merge of a branch with the same name is ignored. With `candidateRef: pr` the
   pull request is named by number and no such rule is needed.
@@ -961,6 +967,82 @@ What to expect:
   was received is not recorded twice.
 - The service must be reachable from GitHub over HTTPS. Expose only `/v1/webhooks/`. The
   rest of the service is for controllers, and should ask for `PERCHERON_LEDGER_TOKEN`.
+
+### A gate the forge can refuse
+
+Without more, a `pr-merged` gate whose pull request fails its checks, or gets a review that
+asks for changes, waits until a person runs `percheron reject`. `failedOn` on the gate lets
+what the forge reported take the gate's `failed` route by itself:
+
+```yaml
+- id: merge
+  kind: human
+  gate: { summary: "merge the pull request" }
+  acceptance:
+    observer: pr-merged
+    candidateRef: pr
+    verdicts: [merged]
+    failedOn: { checks: [test, lint], reviews: changes-requested }
+  on: { done: node-done, failed: implement }
+```
+
+A gate without `failedOn` behaves as it did before the key existed. The rules, which are
+the owner's rulings of 2027-01-01:
+
+- **Which checks count.** The ones named, by the name the forge shows on the pull request
+  (for GitHub Actions, the job's name). `checks: all` counts every check run of the
+  commit. Only check runs are read; a CI system that reports through commit statuses is
+  not seen.
+- **When a named list decides.** Not until every named check has reported on the head
+  commit. Then, if any failed, the node is sent back once and is told all of them, so one
+  round of work answers every failure. A named check that never reports (a workflow
+  limited to some paths, a misspelt name) leaves the gate waiting for a merge or a person,
+  as a gate without `failedOn` waits.
+- **When `all` decides.** At the first check that fails. There is no knowing when the
+  last check of a commit has reported: on a repository with apps installed, some check
+  suites stay queued for ever.
+- **Which result of a check.** A check run concluded `failure`, `timed_out` or
+  `startup_failure` failed. `success`, `neutral` and `skipped` passed. `cancelled`,
+  `stale` and `action_required` say nothing about the work and are ignored.
+- **A check that is run again.** It stands as its newest run on the head commit says. One
+  that failed, was run again and passed before the controller looked does nothing. Once
+  the node has been sent back it stays sent back; a pass that arrives later does not call
+  the agent off.
+- **Which commit.** Only checks of the commit the branch is on. After the agent pushes,
+  checks of the earlier commit no longer count.
+- **A review.** A request for changes stands until its reviewer approves or the review is
+  dismissed, whatever has been pushed since. One that was withdrawn before the controller
+  looked does nothing.
+- **Once per fact.** A delivery sends a node back at most once. A node that is parked
+  again with the same failure standing waits; a new failure, or a new request for
+  changes, sends it back again. `guards.maxRounds` bounds the loop, and the no-progress
+  guard stops a node whose workspace did not change between two refusals.
+- **A merge outranks both.** A pull request that was merged clears the gate whatever its
+  checks said.
+
+What the agent is told is written by the controller: which named checks failed, on which
+commit, that a review asks for changes, and a link to each. Nothing a person or a check
+wrote on the forge is in it. The agent reads the logs and the comments itself, so it
+needs a credential that can (`gh` in its workspace). A check's name is the one thing the
+service would have had to copy that anyone with a workflow can word, so the service keeps
+its SHA-256 and compares the spec's names by hash; a fact shows the run's id and link,
+not its name.
+
+What to expect:
+
+- **The run stays up.** `percheron run` normally ends when every node is done, escalated
+  or parked. While a node is parked at a gate with `failedOn`, it keeps polling instead,
+  because only a controller that is running can send the node back. It logs
+  `waiting: <nodes> parked at a gate the forge can refuse` once, and ends when those
+  nodes are merged or stopped, at `--max-ticks`, or on `percheron stop`. Each poll asks
+  the service for the facts about each such node's pull request.
+- **On the ledger** the refusal is a `gate-rejected` event whose `by` names the
+  controller and whose evidence names each delivery. `percheron reject` writes the same
+  event with a person in `by`. `percheron report` counts the second as a person's act and
+  not the first; both show in "sent back".
+- **In the log:** `gate <gate> refused by observed fact: <what>`.
+- **A pull request from a fork** is not covered: GitHub sends its check runs with no pull
+  request and no branch, so they are found by commit only.
 
 ## Workspace confinement
 

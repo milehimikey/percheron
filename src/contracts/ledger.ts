@@ -162,7 +162,14 @@ export type LedgerEvent =
   | { kind: "judged"; nodeKey: string; stepId: string; rubrics: string[]; verdict: JudgeVerdict | null; detail: string }
   | { kind: "gate-parked"; nodeKey: string; stepId: string }
   | { kind: "gate-cleared"; nodeKey: string; stepId: string; evidence: Artifact[] }
-  | { kind: "gate-rejected"; nodeKey: string; stepId: string; summary: string }
+  /**
+   * The work was refused at a gate and the gate's `failed` route taken. `by`
+   * says who refused: a person (`percheron reject`), or the controller, on a
+   * fact the gate's `failedOn` names, and then `evidence` is the deliveries
+   * that said so. A ledger written before `by` existed names nobody, and
+   * only a person could refuse then.
+   */
+  | { kind: "gate-rejected"; nodeKey: string; stepId: string; summary: string; by?: Ref; evidence?: Artifact[] }
   | { kind: "guard-exceeded"; nodeKey: string; exceeded: GuardExceeded }
   | { kind: "escalated"; nodeKey: string; summary: string }
   /**
@@ -378,6 +385,37 @@ export interface AcceptanceSpec {
   notBefore?: string;
   /** The branch the node's work is merged into, when the node names one. An observer that looks for a merge looks there. */
   base?: string;
+  /** What the gate's spec says refuses the work. Absent: nothing the observer sees does, and only a person can. */
+  failedOn?: GateFailedOn;
+  /** The commit the node's branch is on, when the controller knows it. Checks of any other commit say nothing about the work as it stands. */
+  head?: string;
+  /** The facts this node has already been sent back on, by the id of each one's source. None of them refuses it again. */
+  actedOn?: string[];
+}
+
+/**
+ * What an outside system can say that refuses the work at a gate, as the
+ * spec's `acceptance.failedOn` gives it. See the spec reference.
+ */
+export interface GateFailedOn {
+  /** The names of the checks that count, or `all`: any check of the head commit. */
+  checks?: string[] | "all";
+  reviews?: "changes-requested";
+}
+
+/**
+ * An observer's finding that the work was refused. Every word of `summary`
+ * and `feedback` is the observer's own or the spec's: nothing an outside
+ * system's users wrote is in them, because `feedback` is handed to an agent.
+ */
+export interface GateRefusal {
+  /** One line for the ledger and the log. */
+  summary: string;
+  /** What the agent sent back is told: what refused it, and where to read the rest for itself. */
+  feedback: string;
+  evidence: Artifact[];
+  /** The source id of each fact acted on, to be given back as `actedOn`. */
+  facts: string[];
 }
 
 export interface AcceptanceObserver {
@@ -385,6 +423,8 @@ export interface AcceptanceObserver {
   check(acceptance: AcceptanceSpec): Promise<{
     satisfied: boolean;
     evidence: Artifact[];
+    /** Set only when `acceptance.failedOn` is, and never with `satisfied`: the gate takes its `failed` route. */
+    refused?: GateRefusal;
   }>;
 }
 

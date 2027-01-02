@@ -9,7 +9,8 @@
 (*                                                            taken back)  *)
 (*                                                                         *)
 (* A failure at validate, review or critique goes back to implement.       *)
-(* A person who refuses the merge sends it back to implement too.  When    *)
+(* A refusal of the merge, by a person or by what the forge reported,      *)
+(* sends it back to implement too.  When                                   *)
 (* the base moves under a node parked at merge, validate runs again, and a *)
 (* conflict goes to implement.                                             *)
 (***************************************************************************)
@@ -36,8 +37,9 @@ X_Deps == [n \in Nodes |-> IF n = "second" THEN {"first"} ELSE {}]
 
 Exits == {"done", "handoff", "blocked", "failed"}
 Events ==
-    [k : {"dispatched", "judged", "gate-parked", "gate-cleared", "gate-rejected", "guard-exceeded", "escalated", "reopened"},
+    [k : {"dispatched", "judged", "gate-parked", "gate-cleared", "guard-exceeded", "escalated", "reopened"},
      n : Nodes, s : S, x : {"-"}, g : {<<>>}]
+    \cup [k : {"gate-rejected"}, n : Nodes, s : S, x : {"human", "controller"}, g : {<<>>}]
     \cup [k : {"exited"}, n : Nodes, s : S, x : Exits, g : {<<>>}]
     \cup [k : {"check"}, n : Nodes, s : S, x : {"done", "failed"}, g : {<<>>}]
     \cup [k : {"put-back"}, n : Nodes, s : S, x : {"human", "controller"}, g : {<<>>}]

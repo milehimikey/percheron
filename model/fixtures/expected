@@ -7,13 +7,18 @@
 # that moved under a parked node, an escalation, a reopen and a retry at the same step.
 legal-one-node.json|conforms: all 14 events
 legal-two-nodes.json|conforms: all 47 events
-# Five it refuses, one for each way docs/model.md says a ledger fails to conform.
+# Six it refuses, one for each way docs/model.md says a ledger fails to conform.
 dispatched-after-done.json|DOES NOT CONFORM: the model does not allow ledger event 15 
 exited-without-dispatch.json|DOES NOT CONFORM: the model does not allow ledger event 6 
 gate-cleared-twice.json|DOES NOT CONFORM: the model does not allow ledger event 14 
 started-before-dependency.json|DOES NOT CONFORM: the model does not allow ledger event 4 
 retry-past-gate.json|DOES NOT CONFORM: the model does not allow ledger event 6 
+refused-by-a-fact-unasked.json|DOES NOT CONFORM: the model does not allow ledger event 13 
 # One written by the controller: the ledger of a real engagement, two nodes, each sent back
 # once (a failed check, a failed review), cut down to what the trace reads. See the
 # engagement.yaml beside it.
 exercise-2027-01/ledger.json|conforms: all 32 events
+# One more written by the controller: a gate the forge can refuse (`failedOn`), refused twice
+# by the controller on signed deliveries (a failed check, a review that asks for changes)
+# and then cleared by the merge. The agent was a script. See the engagement.yaml beside it.
+forge-refusal/ledger.json|conforms: all 16 events
