@@ -195,29 +195,62 @@ It costs cases × bindings × repeats agent runs, each capped by its case's own 
 Before the first run the log says the worst case: every run at its case's task limit in
 dollars.
 
-`--max-usd <n>` puts a ceiling over all of it:
+`--max-usd <n>` puts a ceiling over all of it, and it fails closed. Before anything is
+started it refuses, with the reason:
 
-- If the first run's own task limit is over the ceiling, nothing is started and the
-  command says so.
-- Before each later run, what is counted so far plus that run's task limit is compared
-  with the ceiling. The first run that could pass it is not started, and neither is any
-  run after it. Each is a `not run` row that says the ceiling stopped it, and the command
-  exits 1.
-- What is counted is the spend each run reported. A run that reported none is counted at
-  its task limit, the most it was allowed, and the output names the binding as one the
-  ceiling could not be kept for. A zero is never assumed.
-- A case with no dollar limit of its own cannot be run under a ceiling: nothing bounds
-  one run of it. Give the engagement `policy.budgets.perTask.usd` before recording cases
-  you mean to compare.
+- a case whose dollar limit is missing, zero, or not a number. Nothing would bound one
+  run of it. Give the engagement `policy.budgets.perTask.usd` before recording cases you
+  mean to compare;
+- a binding whose adapter does not declare `budgetUsd` as `harness` (see
+  [Guarantees](spec-reference.md#guarantees)). The ceiling rests on no run spending more
+  than its task limit, so it is only offered where the adapter stops a task at that
+  limit. An adapter that checks the limit after the task has ended, or not at all,
+  cannot be run under a ceiling;
+- a first run whose own task limit is over the ceiling.
 
-The ceiling is as good as each adapter's hold on a task's own limit: see `budgetUsd`
-under [Guarantees](spec-reference.md#guarantees). It counts agent spend only. Without
-`--max-usd` there is no ceiling over the comparison.
+Then, before each run, what is counted so far plus that run's task limit is compared
+with the ceiling. The first run that could pass it is not started, and neither is any
+run after it. Each is a `not run` row that says the ceiling stopped it, and the command
+exits 1.
+
+What is counted is the spend each run reported, in tenths of a cent, each figure rounded
+up. When what a run spent is not known, it is counted at its task limit, the most it was
+allowed, and the output names the binding as one the ceiling could not be kept for. That
+covers a run that reported no spend, one that reported something that is not a number of
+dollars (negative, `NaN`), and one that went wrong while its agent was running. A zero is
+never assumed.
+
+If what is counted still goes past the ceiling, a run spent more than its task limit:
+the adapter's hold on the limit failed. The output says `THE CEILING WAS PASSED` and by
+how much, the comparison file carries `ceiling.exceededByUsd`, no further run is
+started, and the command exits 1.
+
+The ceiling counts agent spend only: what the checks cost to run is not in it. Without
+`--max-usd` there is no ceiling over the comparison, and a case's limit is only checked
+for being a number.
 
 Every binding is resolved to an adapter before the first run, and a binding whose adapter
-cannot replay stops the comparison there, before anything is spent. A replay refused once
-under way (the case's commit is gone, its patch no longer applies) is a row that says so
-and the rest go on; the command then exits 1.
+cannot replay stops the comparison there, before anything is spent. Two things can go
+wrong once runs are under way, and the rest go on after either; the command then exits 1:
+
+- A replay **refused** before its agent was dispatched (the case's commit is gone, its
+  patch no longer applies) is a `not run` row that says why. It spent nothing.
+- A run that went wrong **after** its agent was dispatched (the adapter lost the task, a
+  check could not be run) is an `errored` row with the first line of the error. A task
+  still running is cancelled. The workspace is kept, and the log and the row say where.
+  It may have spent: its spend reads `not reported` unless the agent had already exited
+  and said.
+
+### The command line is read strictly
+
+Replay refuses a command line it cannot read, with exit 2, before anything is built or
+run: a flag that is not one of its own, a flag that takes a value and has none (`--max-usd`
+as the last word, or `--model --json`), a value given twice to a flag that takes one, a
+value given to `--keep` or `--json`, and a number that is not one. A value is written
+`--flag value` or `--flag=value`; both work for every flag that takes one. `--seed` is a
+whole number from 0 to 2147483647. A name given both to `--model` and to `--binding` is
+refused, since the two rows could not be told apart: write the adapter's model too,
+`--binding <adapter>/<model>`.
 
 When it is done it prints a table per case, in the order run:
 
@@ -232,9 +265,12 @@ order run: 1: opus, sonnet, ollama/qwen
 seconds are the agent's run, without the checks. seed 1804289383. comparison /repo/.percheron/replays/comparison-20261220101500.json
 ```
 
-- **passed** is `passed`, `FAILED`, `no verdict` (nothing to check) or `not run` (refused).
+- **passed** is `passed`, `FAILED`, `no verdict` (nothing to check), `not run` (refused
+  before its agent was dispatched, or stopped by the ceiling) or `errored` (went wrong
+  after its agent was dispatched).
 - **spend** and **turns** are what the adapter reported. `not reported` means the adapter
-  did not say; it is never printed as 0. A `$0.00` is a reported zero.
+  did not say, or said something that is not a number of dollars; it is never printed as
+  0. A `$0.00` is a reported zero.
 - **seconds** is the agent's run alone: the adapter's own figure, or replay's clock from
   dispatch to exit (to the nearest poll, five seconds) when it gives none.
 - **first failure** is the first check command that failed, or how the agent exited when
@@ -243,10 +279,16 @@ seconds are the agent's run, without the checks. seed 1804289383. comparison /re
 `--json` prints the same thing as data, and `<stateDir>/replays/comparison-<stamp>.json`
 keeps it: the seed, the bindings, and per case the order run and one row per run with
 `passed`, `usd`, `turns`, `seconds` (`null` where not reported), `failed`, `why` and the
-path of the run's own report. With `--max-usd` it also has `ceiling`: the ceiling, the
-worst case, what was counted, the bindings that reported no spend and how many runs were
-not started. A plain replay (one binding, once) prints and returns what
-it always did: the list of reports.
+path of the run's own report. A row that did not run to its end says which way:
+`refused`, `stopped` (the ceiling) or `errored`, the last with `workspace`. With
+`--max-usd` it also has `ceiling`: the ceiling, the worst case, what was counted, the
+bindings whose spend was not known, how many runs were not started, and `exceededByUsd`
+when the ceiling was passed.
+
+A run of a comparison adds `binding`, `repeat`, `agent.turns` and `agent.seconds` to its
+`report.json`. A plain replay (one binding, once) prints and returns what it always did:
+`--json` is the list of reports, and each report has the keys it had before comparisons
+existed, with or without `--max-usd`.
 
 Replay runs only on an adapter that declares `detachedWorkspaces`, which today is
 `local-subagent`. What that asks of an adapter, and why `sandbox` and `t3` do not meet

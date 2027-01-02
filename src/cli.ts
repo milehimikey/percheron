@@ -53,7 +53,8 @@ import { checkBasis, isStale, type BasisCheck } from "./controller/basis.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { filedCases, type DispatchCase } from "./controller/cases.js";
-import { bindingsNamed, comparisonRows, replayCompare, replayLine, type ReplayBinding } from "./controller/replay.js";
+import { comparisonRows, replayCompare, replayLine, type ReplayBinding } from "./controller/replay.js";
+import { replayArgs, ReplayUsage, type ReplayArgs } from "./controller/replay-args.js";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -93,7 +94,7 @@ const USAGE = [
   "  percheron selftest <engagement.yaml> [--nodes <n>] [--base <branch>]   (a trivial node through every step kind this spec uses, on its adapters and roles; real agents, small spend)",
   "  percheron graph    <engagement.yaml> [<question>] [--node <key>] [--class <class>] [--json]   (ask the graph the ledger service keeps; no question lists them)",
   "  percheron cases    <engagement.yaml> [--escalated] [--node <key>] [--paths] [--json]   (the dispatches on record, each with the file that says what the agent was given; --escalated keeps those of nodes that escalated afterwards)",
-  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; --max-usd is a ceiling over all of them: a run that could pass it, and every run after, is not started; only an adapter that declares detachedWorkspaces, today local-subagent)",
+  "  percheron replay   <engagement.yaml> <case.json>... [--contract <file>] [--model <model>[,<model>...]] [--binding <adapter>[/<model>]]... [--repeat <n>] [--seed <n>] [--max-usd <n>] [--keep] [--json]   (run a recorded dispatch again, with another contract or model if named, then the checks that follow its step; several models or bindings, or --repeat, give a table per case: passed, spend, turns, seconds, first failing check; every run is a real agent run, off the ledger; --max-usd is a ceiling over all of them: a run that could pass it, and every run after, is not started, and it is refused for a case without a dollar limit or an adapter that does not stop a task at its limit; a flag replay cannot read is refused with exit 2 before anything runs; only an adapter that declares detachedWorkspaces, today local-subagent)",
   "",
 ].join("\n");
 
@@ -627,40 +628,28 @@ async function cases(file: string, args: string[]): Promise<number> {
   return 0;
 }
 
-/** Every value a flag was given, in order: `--model a --model b`. */
-function flags(args: string[], name: string): string[] {
-  return args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]!] : []));
-}
-
 /**
  * Run recorded dispatches again, one after another: each case under each
  * binding named, `--repeat` times. Exit 0 when none failed (a replay with
- * nothing to check is not a failure), 1 when one did or was refused.
+ * nothing to check is not a failure); 1 when one failed, was refused, went
+ * wrong or was stopped by the ceiling, or the ceiling was passed; 2 when the
+ * command line cannot be read, before anything is built or run.
  */
-async function replay(file: string, args: string[]): Promise<number> {
-  const files = positional(file, args, ["--contract", "--model", "--binding", "--repeat", "--seed", "--max-usd"]);
-  if (files.length === 0) {
-    process.stderr.write(USAGE);
+async function replay(args: string[]): Promise<number> {
+  let parsed: ReplayArgs;
+  try {
+    parsed = replayArgs(args);
+  } catch (err) {
+    if (!(err instanceof ReplayUsage)) throw err;
+    process.stderr.write(`percheron: replay: ${err.message}\n${USAGE.split("\n").filter((l) => l.includes("percheron replay")).join("\n")}\n`);
     return 2;
   }
+  const { bindings, repeat, maxUsd, json } = parsed;
   // Settled before the runtime is built: building it changes directory.
-  const caseFiles = files.map((f) => resolve(f));
-  const contract = flag(args, "--contract");
-  const contractFile = contract ? resolve(contract) : undefined;
-  const bindings = bindingsNamed(flags(args, "--model"), flags(args, "--binding"));
-  const whole = (name: string, least: number): number | undefined => {
-    const text = flag(args, name);
-    if (text === undefined) return undefined;
-    if (!/^\d+$/.test(text) || Number(text) < least) throw new Error(`replay: ${name} takes a whole number${least ? `, ${least} or more` : ""}, not "${text}"`);
-    return Number(text);
-  };
-  const repeat = whole("--repeat", 1) ?? 1;
-  const seed = whole("--seed", 0) ?? Math.floor(Math.random() * 2 ** 31);
-  const ceilingText = flag(args, "--max-usd");
-  if (ceilingText !== undefined && !(/^\d+(\.\d+)?$/.test(ceilingText) && Number(ceilingText) > 0)) throw new Error(`replay: --max-usd takes a number of dollars above zero, not "${ceilingText}"`);
-  const maxUsd = ceilingText === undefined ? undefined : Number(ceilingText);
-  const json = args.includes("--json");
-  const rt = await buildRuntime(file, { log: () => {}, alsoAdapters: bindings.flatMap((b) => (b.adapter ? [b.adapter] : [])) });
+  const caseFiles = parsed.cases.map((f) => resolve(f));
+  const contractFile = parsed.contract ? resolve(parsed.contract) : undefined;
+  const seed = parsed.seed ?? Math.floor(Math.random() * 2 ** 31);
+  const rt = await buildRuntime(parsed.spec, { log: () => {}, alsoAdapters: bindings.flatMap((b) => (b.adapter ? [b.adapter] : [])) });
   const cases: Array<{ c: DispatchCase; file: string; sha256: string }> = [];
   for (const caseFile of caseFiles) {
     const text = await readFile(caseFile, "utf8");
@@ -686,7 +675,7 @@ async function replay(file: string, args: string[]): Promise<number> {
     seed,
     ...(maxUsd !== undefined ? { maxUsd } : {}),
     ...(contractFile ? { contract: contractFile } : {}),
-    ...(args.includes("--keep") ? { keep: true } : {}),
+    ...(parsed.keep ? { keep: true } : {}),
     log: (l) => process.stderr.write(`[percheron] replay ${l}\n`),
     onReport: (report, dir) => {
       if (json) return;
@@ -698,12 +687,13 @@ async function replay(file: string, args: string[]): Promise<number> {
       out(`  report ${join(dir, "report.json")}\n  branch ${report.workspace.branch}${report.workspace.location ? `, workspace kept at ${report.workspace.location}` : ", workspace removed"}`);
     },
   });
-  const failed = comparison.cases.some((c) => c.rows.some((r) => r.passed === false || r.refused));
   const kept = comparison.ceiling;
+  const failed = comparison.cases.some((c) => c.rows.some((r) => r.passed === false || r.refused || r.stopped || r.errored)) || kept?.exceededByUsd !== undefined;
   const ceilingLines = kept
     ? [
         `ceiling $${kept.maxUsd.toFixed(2)}: $${kept.countedUsd.toFixed(2)} counted, worst case was $${kept.worstCaseUsd.toFixed(2)}${kept.notStarted ? `; ${kept.notStarted} run(s) NOT STARTED` : ""}`,
-        ...(kept.unreported.length ? [`the ceiling could not be kept for ${kept.unreported.join(", ")}: spend was not reported, so each such run was counted at its task limit`] : []),
+        ...(kept.exceededByUsd !== undefined ? [`THE CEILING WAS PASSED by $${kept.exceededByUsd.toFixed(2)}: a run spent more than its task limit. No run was started after it`] : []),
+        ...(kept.unreported.length ? [`the ceiling could not be kept for ${kept.unreported.join(", ")}: what a run spent was not known, so each such run was counted at its task limit`] : []),
       ]
     : [];
   // One case as recorded, or under one other model, once: what it always printed.
@@ -1094,7 +1084,7 @@ async function main(argv: string[]): Promise<number> {
     case "cases":
       return cases(file, rest);
     case "replay":
-      return replay(file, rest);
+      return replay(rest);
     default:
       process.stderr.write(USAGE);
       return 2;

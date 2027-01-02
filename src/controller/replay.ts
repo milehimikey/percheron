@@ -34,7 +34,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-import type { Adapter, TaskRequest, TaskResult, WorkspaceRef } from "../contracts/adapter.js";
+import type { Adapter, TaskRef, TaskRequest, TaskResult, WorkspaceRef } from "../contracts/adapter.js";
 import { readAt } from "./cases.js";
 import type { DispatchCase } from "./cases.js";
 import { failureExcerpt } from "./controller.js";
@@ -58,10 +58,6 @@ export interface ReplayOptions {
    * adapter means when it names no model.
    */
   model?: string | null;
-  /** What this run is called in a comparison, and which adapter it is on. Set by `replayCompare`. */
-  binding?: { name: string; adapter: string };
-  /** Which run of the same case and binding this is, from 1. */
-  repeat?: number;
   /** Keep the workspace whatever the outcome. Otherwise it is kept only when the replay did not pass. */
   keep?: boolean;
   pollMs?: number;
@@ -80,7 +76,7 @@ export interface ReplayCheck {
 export interface ReplayReport {
   replay: string;
   at: string;
-  /** The binding this ran under, and which repeat of it, when it is one run of a comparison. */
+  /** The binding this ran under, and which repeat of it. Only on a run of a comparison: a plain replay's report has neither. */
   binding?: { name: string; adapter: string };
   repeat?: number;
   case: { file?: string; sha256?: string; engagement: string; node: string; step: string; run: string; at: string };
@@ -89,8 +85,13 @@ export interface ReplayReport {
   model: { used?: string; recorded?: string; changed: boolean };
   /** What could not be put back as it was. Empty: the agent met what the original met. */
   drift: string[];
-  /** `usd` and `turns` are absent when the adapter did not report them. `seconds` is the adapter's figure, or the replay's own clock from dispatch to exit. */
-  agent: { exit: TaskResult["exit"]; usd?: number; turns?: number; seconds: number; summary?: string; violations?: string[]; transcript?: string };
+  /**
+   * `usd` is absent when the adapter did not report it, or reported something
+   * that is not a number of dollars. `turns` and `seconds` are only on a run
+   * of a comparison; `seconds` is the adapter's figure, or the replay's own
+   * clock from dispatch to exit.
+   */
+  agent: { exit: TaskResult["exit"]; usd?: number; turns?: number; seconds?: number; summary?: string; violations?: string[]; transcript?: string };
   /** The check steps the pipeline runs after this step, as far as they were run. */
   checks: ReplayCheck[];
   /** Check steps that were not run, and why. */
@@ -133,6 +134,26 @@ async function git(adapter: Adapter, ws: WorkspaceRef, args: string[]): Promise<
   return res && res.exitCode === 0 ? res.stdout : null;
 }
 
+/** A figure an adapter reported, when it is one: a finite number, zero or more. Anything else is "not reported". */
+const figure = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+
+/**
+ * A replay that went wrong once its agent had been dispatched. What the agent
+ * spent is known only when it had exited (`usd`); a task still running was
+ * cancelled. The workspace is kept, for whoever looks into it.
+ */
+export class ReplayRunError extends Error {
+  constructor(
+    /** The first line of what went wrong. */
+    readonly what: string,
+    readonly agentExited: boolean,
+    readonly usd: number | undefined,
+    readonly workspace: string,
+  ) {
+    super(`replay: the run went wrong after its agent was dispatched: ${what} (${agentExited ? "the agent had exited" : "the task was cancelled"}; the workspace is kept at ${workspace})`);
+  }
+}
+
 export async function replayCase(
   adapter: Adapter,
   steps: readonly StepSpec[],
@@ -140,6 +161,25 @@ export async function replayCase(
   opts: ReplayOptions,
   source: { file?: string; sha256?: string } = {},
 ): Promise<ReplayReport> {
+  return (await runReplay(adapter, steps, c, opts, source)).report;
+}
+
+/** A replay's report, and what a comparison reads beside it. */
+interface ReplayRun {
+  report: ReplayReport;
+  turns?: number;
+  seconds: number;
+  /** What the adapter gave as spend when it was not a number of dollars. */
+  unreadableSpend?: string;
+}
+
+async function runReplay(
+  adapter: Adapter,
+  steps: readonly StepSpec[],
+  c: DispatchCase,
+  opts: ReplayOptions,
+  source: { file?: string; sha256?: string } = {},
+): Promise<ReplayRun> {
   const log = opts.log ?? (() => {});
   if (!steps.some((s) => s.id === c.step)) throw new Error(`replay: the pipeline has no step "${c.step}" any more, so there is nothing to say which checks follow it`);
   if (!c.workspace.head) throw new Error("replay: the case does not say which commit the workspace stood at");
@@ -210,102 +250,115 @@ export async function replayCase(
       ...(c.limits ? { limits: c.limits } : {}),
     };
     log(`${c.node}/${c.step}: replaying as ${c.role}${model ? ` on ${model}` : ""} at ${head.slice(0, 12)}`);
-    const dispatched = Date.now();
-    const task = await adapter.createTask(request);
-    const deadline = Date.now() + (c.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS) + 60_000;
+    // From here an agent may be running and spending: what goes wrong is no longer a refusal.
+    let task: TaskRef | undefined;
     let result: TaskResult | undefined;
-    for (;;) {
-      const status = await adapter.status(task);
-      if (status.state === "exited") {
-        result = status.result;
-        break;
-      }
-      if (Date.now() > deadline) {
-        await adapter.cancel(task).catch(() => {});
-        result = { exit: "failed", artifacts: [], spend: {}, violations: ["timeout: the replay stopped waiting for the task"] };
-        break;
-      }
-      await new Promise((r) => setTimeout(r, opts.pollMs ?? 5000));
-    }
-    const seconds = Math.round((result.spend.wallClockMs ?? Date.now() - dispatched) / 1000);
-    log(`${c.node}/${c.step}: the agent exited ${result.exit}`);
-
-    const ran: ReplayCheck[] = [];
-    const notRun: string[] = [];
-    let passed: boolean | null;
-    let why: string;
-    if (result.exit !== "done") {
-      passed = false;
-      why = `the agent exited ${result.exit}${result.violations?.length ? ` (${result.violations.join("; ")})` : ""}`;
-      notRun.push(...checks.map((s) => `${s.id}: the agent did not exit done`));
-    } else if (c.readOnly) {
-      passed = null;
-      why = "the step is read-only: it changes nothing a check could pass or fail";
-    } else if (checks.length === 0) {
-      passed = null;
-      why = `no check step follows ${c.step} before ${stoppedAt}`;
-    } else {
-      const base = c.workspace.baseRevision ?? c.workspace.base ?? "main";
-      let failed: ReplayCheck | undefined;
-      for (const step of checks) {
-        if (failed) {
-          notRun.push(`${step.id}: ${failed.step} failed first`);
-          continue;
+    try {
+      const dispatched = Date.now();
+      task = await adapter.createTask(request);
+      const deadline = Date.now() + (c.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS) + 60_000;
+      for (;;) {
+        const status = await adapter.status(task);
+        if (status.state === "exited") {
+          result = status.result;
+          break;
         }
-        for (const argv of step.run) {
-          if (argv.some((a) => a.includes("{signedBy}"))) {
-            notRun.push(`${step.id}: \`${argv.join(" ")}\` needs a sign-off, and a replay has none`);
+        if (Date.now() > deadline) {
+          await adapter.cancel(task).catch(() => {});
+          result = { exit: "failed", artifacts: [], spend: {}, violations: ["timeout: the replay stopped waiting for the task"] };
+          break;
+        }
+        await new Promise((r) => setTimeout(r, opts.pollMs ?? 5000));
+      }
+      const seconds = Math.round((figure(result.spend.wallClockMs) ?? Date.now() - dispatched) / 1000);
+      const spent = figure(result.spend.usd);
+      const turns = figure(result.turns);
+      log(`${c.node}/${c.step}: the agent exited ${result.exit}`);
+
+      const ran: ReplayCheck[] = [];
+      const notRun: string[] = [];
+      let passed: boolean | null;
+      let why: string;
+      if (result.exit !== "done") {
+        passed = false;
+        why = `the agent exited ${result.exit}${result.violations?.length ? ` (${result.violations.join("; ")})` : ""}`;
+        notRun.push(...checks.map((s) => `${s.id}: the agent did not exit done`));
+      } else if (c.readOnly) {
+        passed = null;
+        why = "the step is read-only: it changes nothing a check could pass or fail";
+      } else if (checks.length === 0) {
+        passed = null;
+        why = `no check step follows ${c.step} before ${stoppedAt}`;
+      } else {
+        const base = c.workspace.baseRevision ?? c.workspace.base ?? "main";
+        let failed: ReplayCheck | undefined;
+        for (const step of checks) {
+          if (failed) {
+            notRun.push(`${step.id}: ${failed.step} failed first`);
             continue;
           }
-          const cmd = argv.map((a) => a.replaceAll("{key}", c.node).replaceAll("{base}", base));
-          const started = Date.now();
-          const res = await adapter.exec(ws, cmd);
-          const check: ReplayCheck = { step: step.id, command: cmd.join(" "), exitCode: res.exitCode, seconds: Math.round((Date.now() - started) / 1000) };
-          log(`${c.node}/${c.step}: ${check.command} -> ${res.exitCode} (${check.seconds}s)`);
-          if (res.exitCode !== 0) {
-            const raw = `${res.stdout}\n${res.stderr}`;
-            check.excerpt = failureExcerpt(raw);
-            await writeFile(join(opts.dir, `check-${step.id.replace(/[^\w.-]/g, "_")}.txt`), `$ ${check.command}\nexit ${res.exitCode}\n\n${raw}`);
-            failed = check;
+          for (const argv of step.run) {
+            if (argv.some((a) => a.includes("{signedBy}"))) {
+              notRun.push(`${step.id}: \`${argv.join(" ")}\` needs a sign-off, and a replay has none`);
+              continue;
+            }
+            const cmd = argv.map((a) => a.replaceAll("{key}", c.node).replaceAll("{base}", base));
+            const started = Date.now();
+            const res = await adapter.exec(ws, cmd);
+            const check: ReplayCheck = { step: step.id, command: cmd.join(" "), exitCode: res.exitCode, seconds: Math.round((Date.now() - started) / 1000) };
+            log(`${c.node}/${c.step}: ${check.command} -> ${res.exitCode} (${check.seconds}s)`);
+            if (res.exitCode !== 0) {
+              const raw = `${res.stdout}\n${res.stderr}`;
+              check.excerpt = failureExcerpt(raw);
+              await writeFile(join(opts.dir, `check-${step.id.replace(/[^\w.-]/g, "_")}.txt`), `$ ${check.command}\nexit ${res.exitCode}\n\n${raw}`);
+              failed = check;
+            }
+            ran.push(check);
+            if (failed) break;
           }
-          ran.push(check);
-          if (failed) break;
         }
+        passed = !failed;
+        why = failed ? `${failed.command} exited ${failed.exitCode} at step ${failed.step}` : `${ran.length} check command(s) passed, up to ${stoppedAt}`;
       }
-      passed = !failed;
-      why = failed ? `${failed.command} exited ${failed.exitCode} at step ${failed.step}` : `${ran.length} check command(s) passed, up to ${stoppedAt}`;
-    }
 
-    const left = (await git(adapter, ws, ["rev-parse", "HEAD"]))?.trim();
-    const names = new Set<string>();
-    for (const out of [await git(adapter, ws, ["diff", "--name-only", head]), await git(adapter, ws, ["ls-files", "--others", "--exclude-standard"])]) {
-      for (const f of (out ?? "").split("\n")) if (f.trim()) names.add(f.trim());
-    }
-    kept = !!opts.keep || passed !== true;
-    return {
-      replay: opts.id,
-      at: new Date().toISOString(),
-      ...(opts.binding ? { binding: opts.binding } : {}),
-      ...(opts.repeat !== undefined ? { repeat: opts.repeat } : {}),
-      case: { ...source, engagement: c.engagement, node: c.node, step: c.step, run: c.run, at: c.at },
-      contract: { ref: contractRef, sha256: sha256(contractText), changed: sha256(contractText) !== c.contract.sha256 },
-      model: { ...(model ? { used: model } : {}), ...(c.model ? { recorded: c.model } : {}), changed: model !== c.model },
-      drift,
-      agent: {
-        exit: result.exit,
-        ...(result.spend.usd !== undefined ? { usd: result.spend.usd } : {}),
-        ...(result.turns !== undefined ? { turns: result.turns } : {}),
+      const left = (await git(adapter, ws, ["rev-parse", "HEAD"]))?.trim();
+      const names = new Set<string>();
+      for (const out of [await git(adapter, ws, ["diff", "--name-only", head]), await git(adapter, ws, ["ls-files", "--others", "--exclude-standard"])]) {
+        for (const f of (out ?? "").split("\n")) if (f.trim()) names.add(f.trim());
+      }
+      kept = !!opts.keep || passed !== true;
+      const report: ReplayReport = {
+        replay: opts.id,
+        at: new Date().toISOString(),
+        case: { ...source, engagement: c.engagement, node: c.node, step: c.step, run: c.run, at: c.at },
+        contract: { ref: contractRef, sha256: sha256(contractText), changed: sha256(contractText) !== c.contract.sha256 },
+        model: { ...(model ? { used: model } : {}), ...(c.model ? { recorded: c.model } : {}), changed: model !== c.model },
+        drift,
+        agent: {
+          exit: result.exit,
+          ...(spent !== undefined ? { usd: spent } : {}),
+          ...(result.summary ? { summary: result.summary } : {}),
+          ...(result.violations?.length ? { violations: result.violations } : {}),
+          ...(result.transcriptRef ? { transcript: result.transcriptRef } : {}),
+        },
+        checks: ran,
+        notRun,
+        passed,
+        why,
+        workspace: { branch, ...(kept ? { location: ws.location } : {}), kept, from: head, ...(left ? { left } : {}), files: [...names].sort() },
+      };
+      return {
+        report,
+        ...(turns !== undefined ? { turns } : {}),
         seconds,
-        ...(result.summary ? { summary: result.summary } : {}),
-        ...(result.violations?.length ? { violations: result.violations } : {}),
-        ...(result.transcriptRef ? { transcript: result.transcriptRef } : {}),
-      },
-      checks: ran,
-      notRun,
-      passed,
-      why,
-      workspace: { branch, ...(kept ? { location: ws.location } : {}), kept, from: head, ...(left ? { left } : {}), files: [...names].sort() },
-    };
+        ...(result.spend.usd !== undefined && spent === undefined ? { unreadableSpend: String(result.spend.usd) } : {}),
+      };
+    } catch (err) {
+      kept = true;
+      if (task && !result) await adapter.cancel(task).catch(() => {});
+      const what = ((err as Error).message ?? String(err)).split("\n")[0]!.slice(0, 300);
+      throw new ReplayRunError(what, !!result, result ? figure(result.spend.usd) : undefined, ws.location);
+    }
   } finally {
     if (!kept) await adapter.releaseWorkspace(ws).catch(() => {});
   }
@@ -354,8 +407,13 @@ export function bindingsNamed(models: readonly string[], bindings: readonly stri
     if (!adapter || (cut >= 0 && !model)) throw new Error(`replay: --binding takes <adapter> or <adapter>/<model>, and "${b}" is neither`);
     out.push({ name: b, adapter, ...(model ? { model } : {}) });
   }
-  const twice = out.find((b, i) => out.findIndex((o) => o.name === b.name) !== i);
-  if (twice) throw new Error(`replay: "${twice.name}" is named twice; to run a binding more than once use --repeat`);
+  for (const [i, b] of out.entries()) {
+    const earlier = out.slice(0, i).find((o) => o.name === b.name);
+    if (!earlier) continue;
+    if (earlier.adapter === b.adapter && earlier.model === b.model) throw new Error(`replay: "${b.name}" is named twice; to run a binding more than once use --repeat`);
+    // `--model a --binding a`: a model on the role's adapter, and the adapter "a" on its default model.
+    throw new Error(`replay: "${b.name}" is named both as a model (--model) and as an adapter (--binding), and their rows could not be told apart; name the adapter's model too: --binding ${b.name}/<model>`);
+  }
   return out.length ? out : [{ name: "as recorded" }];
 }
 
@@ -397,8 +455,18 @@ export interface ReplayRow {
   why: string;
   /** The run's own report. Absent when the replay was refused before it began. */
   report?: string;
-  /** Set when the replay was refused (a commit that is gone, a patch that does not apply) or not started (the ceiling): `why` says which. */
+  /** The replay was refused before an agent was dispatched (a commit that is gone, a patch that does not apply): `why` is the refusal. Nothing was spent. */
   refused?: true;
+  /** The run was not started because of the ceiling: `why` says how it stood. */
+  stopped?: true;
+  /**
+   * The run went wrong after its agent was dispatched: `why` is the first
+   * line of the error. It may have spent; `usd` is set only when the agent
+   * had exited and said. The workspace is kept.
+   */
+  errored?: true;
+  /** Where an errored run's workspace was left. */
+  workspace?: string;
 }
 
 /** What a comparison run under `--max-usd` did about it. */
@@ -406,12 +474,21 @@ export interface ReplayCeiling {
   maxUsd: number;
   /** Every run at its case's own task limit. */
   worstCaseUsd: number;
-  /** Spend as reported, with the task limit in place of a figure a run did not report. The ceiling is held against this. */
+  /**
+   * Spend as reported, with the task limit in place of a figure a run did not
+   * report. The ceiling is held against this. Counted in tenths of a cent,
+   * each figure rounded up.
+   */
   countedUsd: number;
-  /** Bindings with a run that reported no spend: the ceiling cannot be kept for them, only the pessimistic reading of it. */
+  /** Bindings with a run whose spend is not known: the ceiling cannot be kept for them, only the pessimistic reading of it. */
   unreported: string[];
-  /** How many runs were not started because the next one could have passed the ceiling. */
+  /** How many runs were not started because of the ceiling. */
   notStarted: number;
+  /**
+   * Present when what is counted went past the ceiling, and by how much. It
+   * takes a run that spent more than its task limit; no run is started after it.
+   */
+  exceededByUsd?: number;
 }
 
 export interface ReplayComparison {
@@ -469,6 +546,18 @@ export function cannotReplay(id: string, adapter: Adapter): string | null {
 
 const slug = (text: string) => text.replace(/[^A-Za-z0-9_]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "binding";
 
+/** The largest seed taken: above it two seeds can give one order. */
+export const MAX_SEED = 2 ** 31 - 1;
+
+/**
+ * Dollars in tenths of a cent, as a whole number, so that sums are exact
+ * (0.1 + 0.1 + 0.1 is not 0.3 in floating point). What is spent or may be
+ * spent rounds up; the ceiling rounds down.
+ */
+const millsUp = (dollars: number) => Math.ceil(Number((dollars * 1000).toFixed(6)));
+const millsDown = (dollars: number) => Math.floor(Number((dollars * 1000).toFixed(6)));
+const usd = (n: number) => `$${n.toFixed(2)}`;
+
 /**
  * Every case under every binding, `repeat` times. One run at a time, each in
  * its own workspace and branch. With more than one binding the order within
@@ -479,16 +568,21 @@ const slug = (text: string) => text.replace(/[^A-Za-z0-9_]+/g, "-").replace(/^-+
  * Every (case, binding) pair is resolved to an adapter before anything runs:
  * a binding that cannot be replayed stops the comparison before it spends.
  * A replay refused once under way (a commit that is gone) is a row that says
- * so, and the rest go on; a single plain replay throws, as it always did.
+ * so, and one that goes wrong after its agent was dispatched is a row that
+ * says that; the rest go on. A single plain replay throws, as it always did.
  *
- * With `maxUsd` the worst case is said first, and a first run whose own task
- * limit is over the ceiling is refused before anything starts. After that a
- * run starts only if what is counted so far plus its task limit stays within
- * the ceiling; the first that would not, and every run after it, is a row
- * that says the ceiling stopped it. What is counted is spend as reported. A
- * run that reports none is counted at its task limit, and the binding is
- * named as one the ceiling cannot be kept for. A case with no dollar limit
- * cannot be run under a ceiling at all.
+ * With `maxUsd` the ceiling fails closed. Refused before anything starts: a
+ * case whose dollar limit is not a number above zero, a binding whose adapter
+ * does not stop a task at its dollar limit (`guarantees.budgetUsd` below
+ * "harness"), and a first run whose own limit is over the ceiling. After
+ * that a run starts only if what is counted so far plus its task limit stays
+ * within the ceiling; the first that would not, and every run after it, is a
+ * row that says the ceiling stopped it. What is counted is spend as
+ * reported. A run whose spend is not known (not reported, not a number, or
+ * an error while the agent ran) is counted at its task limit, and the
+ * binding is named as one the ceiling cannot be kept for. If what is counted
+ * still passes the ceiling, which takes a run that spent more than its
+ * limit, that is said and nothing more is started.
  */
 export async function replayCompare(
   steps: readonly StepSpec[],
@@ -499,13 +593,35 @@ export async function replayCompare(
 ): Promise<{ comparison: ReplayComparison; reports: ReplayReport[] }> {
   const repeat = opts.repeat ?? 1;
   if (!Number.isInteger(repeat) || repeat < 1) throw new Error("replay: --repeat takes a whole number, 1 or more");
+  if (!Number.isInteger(opts.seed) || opts.seed < 0 || opts.seed > MAX_SEED) throw new Error(`replay: --seed takes a whole number from 0 to ${MAX_SEED}`);
   if (bindings.length === 0) throw new Error("replay: no binding to run under");
+  if (opts.maxUsd !== undefined && !(Number.isFinite(opts.maxUsd) && opts.maxUsd > 0)) throw new Error("replay: --max-usd takes a number of dollars above zero");
+
+  // A case's own dollar limit, read as written: a case is a file, and a file can say anything.
+  const limits: Array<number | undefined> = [];
+  for (const { c } of cases) {
+    const raw = (c.limits as { usd?: unknown } | null | undefined)?.usd;
+    const where = `the case of ${c.node}/${c.step}`;
+    if (raw !== undefined && !(typeof raw === "number" && Number.isFinite(raw) && raw >= 0)) throw new Error(`replay: ${where} gives its dollar limit as ${JSON.stringify(raw) ?? String(raw)}, which is not a number of dollars`);
+    if (opts.maxUsd !== undefined && raw === undefined) throw new Error(`replay: ${where} has no dollar limit of its own, so nothing bounds what one run of it spends and a ceiling of ${usd(opts.maxUsd)} cannot be kept`);
+    if (opts.maxUsd !== undefined && raw === 0) throw new Error(`replay: ${where} has a dollar limit of zero, which bounds nothing an agent could do; a ceiling of ${usd(opts.maxUsd)} needs a limit above zero on every case`);
+    limits.push(raw as number | undefined);
+  }
+
   const on = new Map<string, { id: string; adapter: Adapter }>();
   for (const [i, { c }] of cases.entries()) {
     for (const [j, b] of bindings.entries()) {
       const got = adapterFor(b, c);
+      const who = b.name === "as recorded" ? `the role "${c.role}"` : `the binding "${b.name}"`;
       const no = cannotReplay(got.id, got.adapter);
-      if (no) throw new Error(`replay: ${b.name === "as recorded" ? `the role "${c.role}"` : `the binding "${b.name}"`} cannot be replayed: ${no}`);
+      if (no) throw new Error(`replay: ${who} cannot be replayed: ${no}`);
+      const held = got.adapter.info().guarantees.budgetUsd;
+      if (opts.maxUsd !== undefined && held !== "harness") {
+        throw new Error(
+          `replay: --max-usd cannot be kept for ${who}: the ${got.id} adapter ${held === "sweep" ? "checks a task's dollar limit only after the task has ended" : "does not keep a task's dollar limit at all"}, ` +
+            `and the ceiling rests on no run spending more than its task limit. Nothing was started`,
+        );
+      }
       on.set(`${i}:${j}`, got);
     }
   }
@@ -526,28 +642,23 @@ export async function replayCompare(
     }
   }
 
-  const usd = (n: number) => `$${n.toFixed(2)}`;
-  const limitOf = (i: number) => cases[i]!.c.limits?.usd;
+  const worst = limits.every((l) => l !== undefined) ? plan.reduce((sum, r) => sum + millsUp(limits[r.i]!), 0) / 1000 : undefined;
   let ceiling: ReplayCeiling | undefined;
+  const max = opts.maxUsd === undefined ? 0 : millsDown(opts.maxUsd);
+  let counted = 0;
   if (opts.maxUsd !== undefined) {
-    if (!(opts.maxUsd > 0)) throw new Error("replay: --max-usd takes a number of dollars above zero");
-    const open = cases.find(({ c }) => c.limits?.usd === undefined);
-    if (open) throw new Error(`replay: the case of ${open.c.node}/${open.c.step} has no dollar limit of its own, so nothing bounds what one run of it spends and a ceiling of ${usd(opts.maxUsd)} cannot be kept`);
-    const worstCaseUsd = plan.reduce((sum, r) => sum + limitOf(r.i)!, 0);
-    ceiling = { maxUsd: opts.maxUsd, worstCaseUsd, countedUsd: 0, unreported: [], notStarted: 0 };
+    ceiling = { maxUsd: opts.maxUsd, worstCaseUsd: worst!, countedUsd: 0, unreported: [], notStarted: 0 };
     comparison.ceiling = ceiling;
-    opts.log?.(`worst case ${usd(worstCaseUsd)}: ${plan.length} run(s), each up to its case's task limit; ceiling ${usd(opts.maxUsd)}`);
+    opts.log?.(`worst case ${usd(worst!)}: ${plan.length} run(s), each up to its case's task limit; ceiling ${usd(opts.maxUsd)}`);
     const first = plan[0]!;
-    if (limitOf(first.i)! > opts.maxUsd) {
+    if (millsUp(limits[first.i]!) > max) {
       const c = cases[first.i]!.c;
-      throw new Error(`replay: the first run (${c.node}/${c.step}) may spend up to its task limit of ${usd(limitOf(first.i)!)}, which is over the ceiling of ${usd(opts.maxUsd)}; nothing was started`);
+      throw new Error(`replay: the first run (${c.node}/${c.step}) may spend up to its task limit of ${usd(limits[first.i]!)}, which is over the ceiling of ${usd(opts.maxUsd)}; nothing was started`);
     }
   } else if (!plain) {
-    const limits = plan.map((r) => limitOf(r.i));
-    const known = limits.every((l) => l !== undefined);
     opts.log?.(
-      known
-        ? `worst case ${usd(limits.reduce<number>((sum, l) => sum + l!, 0))}: ${plan.length} run(s), each up to its case's task limit; no ceiling set (--max-usd)`
+      worst !== undefined
+        ? `worst case ${usd(worst)}: ${plan.length} run(s), each up to its case's task limit; no ceiling set (--max-usd)`
         : `${plan.length} run(s), and not every case has a dollar limit, so the worst case is not known; no ceiling set (--max-usd)`,
     );
   }
@@ -565,36 +676,46 @@ export async function replayCompare(
     const row: ReplayRow = { binding: b.name, adapter: adapterId, ...(asked ? { model: asked } : {}), repeat: n, passed: null, usd: null, turns: null, seconds: null, why: "" };
     entry.rows.push(row);
     const tag = `[${b.name}${repeat > 1 ? ` #${n}` : ""}]`;
+    const limit = ceiling ? millsUp(limits[i]!) : 0;
     if (ceiling) {
-      const limit = limitOf(i)!;
-      if (!stopped && ceiling.countedUsd + limit > ceiling.maxUsd) {
-        stopped = `the ceiling of ${usd(ceiling.maxUsd)} stopped it: ${usd(ceiling.countedUsd)} is counted so far and this run may spend up to ${usd(limit)}`;
+      if (!stopped && counted + limit > max) {
+        stopped = `the ceiling of ${usd(ceiling.maxUsd)} stopped it: ${usd(counted / 1000)} is counted so far and this run may spend up to ${usd(limit / 1000)}`;
         opts.log?.(`${tag} ${c.node}/${c.step}: not run: ${stopped}; no run after it is started`);
       }
       if (stopped) {
-        Object.assign(row, { why: stopped, refused: true });
+        Object.assign(row, { why: stopped, stopped: true });
         ceiling.notStarted++;
         continue;
       }
     }
-    // Not reported is not zero: the most the run was allowed is what it is taken to have spent.
-    const countAtLimit = (what: string) => {
+    /** What a run is taken to have spent, known or not, and whether that took the total past the ceiling. */
+    const count = (spent: number | undefined, unknown: string) => {
       if (!ceiling) return;
-      ceiling.countedUsd += limitOf(i)!;
-      if (ceiling.unreported.includes(b.name)) return;
-      ceiling.unreported.push(b.name);
-      opts.log?.(`${tag} ${what}, so the ceiling cannot be kept for this binding: each such run is counted at its task limit (${usd(limitOf(i)!)} here)`);
+      if (spent !== undefined) {
+        counted += millsUp(spent);
+      } else {
+        // Not known is not zero: the most the run was allowed is what it is taken to have spent.
+        counted += limit;
+        if (!ceiling.unreported.includes(b.name)) {
+          ceiling.unreported.push(b.name);
+          opts.log?.(`${tag} ${unknown}, so the ceiling cannot be kept for this binding: each such run is counted at its task limit (${usd(limit / 1000)} here)`);
+        }
+      }
+      ceiling.countedUsd = counted / 1000;
+      if (counted > max && !stopped) {
+        ceiling.exceededByUsd = (counted - max) / 1000;
+        stopped = `the ceiling of ${usd(ceiling.maxUsd)} was passed: ${usd(counted / 1000)} is counted, after a run that spent more than its task limit of ${usd(limit / 1000)}`;
+        opts.log?.(`${tag} THE CEILING WAS PASSED: ${usd(counted / 1000)} is counted against a ceiling of ${usd(ceiling.maxUsd)}. This run spent more than its task limit of ${usd(limit / 1000)}. No further run is started`);
+      }
     };
     try {
-      const report = await replayCase(
+      const ran = await runReplay(
         adapter,
         steps,
         c,
         {
           id,
           dir,
-          binding: { name: b.name, adapter: adapterId },
-          repeat: n,
           ...(model !== undefined ? { model } : {}),
           ...(opts.contract ? { contract: opts.contract } : {}),
           ...(opts.keep ? { keep: true } : {}),
@@ -603,6 +724,15 @@ export async function replayCompare(
         },
         source,
       );
+      // A plain replay's report is what it always was. A run of a comparison also says what it ran under and what it took.
+      const report: ReplayReport = plain
+        ? ran.report
+        : {
+            ...ran.report,
+            binding: { name: b.name, adapter: adapterId },
+            repeat: n,
+            agent: { ...ran.report.agent, ...(ran.turns !== undefined ? { turns: ran.turns } : {}), seconds: ran.seconds },
+          };
       const file = join(dir, "report.json");
       await mkdir(dir, { recursive: true });
       await writeFile(file, `${JSON.stringify(report, null, 2)}\n`);
@@ -611,22 +741,28 @@ export async function replayCompare(
       Object.assign(row, {
         passed: report.passed,
         usd: report.agent.usd ?? null,
-        turns: report.agent.turns ?? null,
-        seconds: report.agent.seconds,
+        turns: ran.turns ?? null,
+        seconds: ran.seconds,
         ...(failing ? { failed: `${failing.step}: ${failing.command}` } : report.passed === false ? { failed: report.why } : {}),
         why: report.why,
         report: file,
       });
-      if (ceiling && report.agent.usd !== undefined) ceiling.countedUsd += report.agent.usd;
-      else countAtLimit(`the ${adapterId} adapter reported no spend`);
+      if (ran.unreadableSpend !== undefined) opts.log?.(`${tag} the ${adapterId} adapter gave its spend as ${ran.unreadableSpend}, which is not a number of dollars: it is read as not reported`);
+      count(report.agent.usd, ran.unreadableSpend !== undefined ? `the ${adapterId} adapter's spend could not be read` : `the ${adapterId} adapter reported no spend`);
       await opts.onReport?.(report, dir);
     } catch (err) {
-      const message = (err as Error).message;
-      // Replay's own refusals all come before an agent is started and cost nothing. Anything else may have come after.
-      if (!message.startsWith("replay:")) countAtLimit(`the run ended in an error the ${adapterId} adapter raised, and what it spent is not known`);
+      if (err instanceof ReplayRunError) {
+        // The agent was dispatched: it may have spent, whatever came after.
+        count(err.usd, `the run went wrong while its agent was running, and what it spent is not known`);
+        Object.assign(row, { why: err.what, errored: true, usd: err.usd ?? null, workspace: err.workspace });
+        opts.log?.(`${tag} ${c.node}/${c.step}: ERRORED after the agent was dispatched: ${err.what} (${err.agentExited ? "the agent had exited" : "the task was cancelled"}; workspace kept at ${err.workspace})`);
+        if (plain) throw err;
+        continue;
+      }
       if (plain) throw err;
-      Object.assign(row, { why: message, refused: true });
-      opts.log?.(`${tag} ${c.node}/${c.step}: not run: ${message}`);
+      // Refused before an agent was dispatched: nothing was spent.
+      Object.assign(row, { why: (err as Error).message, refused: true });
+      opts.log?.(`${tag} ${c.node}/${c.step}: not run: ${(err as Error).message}`);
     }
   }
   return { comparison, reports };
@@ -634,17 +770,20 @@ export async function replayCompare(
 
 /**
  * A case's runs as the rows of a table, in the order run. A figure the
- * adapter did not give reads "not reported", never 0.
+ * adapter did not give reads "not reported", never 0. A run that was refused
+ * or that the ceiling stopped is "not run"; one that went wrong after its
+ * agent was dispatched is "errored", and may have spent.
  */
 export function comparisonRows(rows: readonly ReplayRow[], repeat: number): Array<Record<string, string>> {
-  const known = (v: number | null, show: (n: number) => string, r: ReplayRow) => (r.refused ? "" : v === null ? "not reported" : show(v));
+  const unrun = (r: ReplayRow) => !!(r.refused || r.stopped);
+  const known = (v: number | null, show: (n: number) => string, r: ReplayRow) => (unrun(r) ? "" : v === null ? "not reported" : show(v));
   return rows.map((r) => ({
     binding: r.binding,
     ...(repeat > 1 ? { run: String(r.repeat) } : {}),
-    passed: r.refused ? "not run" : r.passed === true ? "passed" : r.passed === false ? "FAILED" : "no verdict",
+    passed: unrun(r) ? "not run" : r.errored ? "errored" : r.passed === true ? "passed" : r.passed === false ? "FAILED" : "no verdict",
     spend: known(r.usd, (n) => `$${n.toFixed(2)}`, r),
     turns: known(r.turns, String, r),
     seconds: known(r.seconds, String, r),
-    "first failure": r.refused ? r.why : (r.failed ?? ""),
+    "first failure": unrun(r) || r.errored ? r.why : (r.failed ?? ""),
   }));
 }

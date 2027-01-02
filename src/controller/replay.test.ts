@@ -17,7 +17,7 @@ import type { Adapter, AdapterGuarantees, ExecResult, TaskRef, TaskRequest, Task
 import type { LedgerEventRecord } from "../contracts/ledger.js";
 import { CASE_VERSION, filedCases } from "./cases.js";
 import type { DispatchCase } from "./cases.js";
-import { bindingsNamed, checksAfter, comparisonRows, replayCase, replayCompare, replayLine, seeded, shuffled } from "./replay.js";
+import { bindingsNamed, checksAfter, comparisonRows, MAX_SEED, replayCase, replayCompare, replayLine, ReplayRunError, seeded, shuffled } from "./replay.js";
 import type { ReplayBinding } from "./replay.js";
 import type { StepSpec } from "./spec.js";
 
@@ -31,10 +31,12 @@ class WorktreeAdapter implements Adapter {
   requests: TaskRequest[] = [];
   released: string[] = [];
   provisioned: Array<{ key: string; branch?: string; base?: string }> = [];
+  cancelled: string[] = [];
+  guarantees: AdapterGuarantees = HARNESS;
   constructor(private readonly repo: string, private readonly work: (dir: string, request: TaskRequest) => Promise<TaskResult>, private readonly detached = true) {}
   private results = new Map<string, TaskResult>();
   info() {
-    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const], guarantees: HARNESS, ...(this.detached ? { detachedWorkspaces: true } : {}) };
+    return { id: "fake", version: "0", observation: ["poll" as const], workspaceKinds: ["worktree" as const], guarantees: this.guarantees, ...(this.detached ? { detachedWorkspaces: true } : {}) };
   }
   async provisionWorkspace(nodeKey: string, opts?: { branch?: string; base?: string }): Promise<WorkspaceRef> {
     this.provisioned.push({ key: nodeKey, ...opts });
@@ -55,7 +57,9 @@ class WorktreeAdapter implements Adapter {
   async status(ref: TaskRef): Promise<TaskStatus> {
     return { state: "exited", result: this.results.get(ref.id)! };
   }
-  async cancel() {}
+  async cancel(ref: TaskRef) {
+    this.cancelled.push(ref.id);
+  }
   async exec(ws: WorkspaceRef, command: string[]): Promise<ExecResult> {
     const started = Date.now();
     const [bin, ...args] = command;
@@ -450,7 +454,7 @@ test("ceiling: the worst case is said first; a run that could pass the ceiling i
     assert.match(log[0]!, /^worst case \$8\.00: 4 run\(s\), each up to its case's task limit; ceiling \$2\.50$/);
     const rows = comparison.cases[0]!.rows;
     // 0 + 2 fits, 0.40 + 2 fits, 0.80 + 2 does not.
-    assert.deepEqual(rows.map((row) => [row.repeat, row.passed, row.usd, row.refused]), [[1, true, 0.4, undefined], [2, true, 0.4, undefined], [3, null, null, true], [4, null, null, true]]);
+    assert.deepEqual(rows.map((row) => [row.repeat, row.passed, row.usd, row.stopped, row.refused]), [[1, true, 0.4, undefined, undefined], [2, true, 0.4, undefined, undefined], [3, null, null, true, undefined], [4, null, null, true, undefined]]);
     assert.match(rows[2]!.why, /^the ceiling of \$2\.50 stopped it: \$0\.80 is counted so far and this run may spend up to \$2\.00$/);
     assert.equal(rows[3]!.why, rows[2]!.why);
     assert.equal(adapter.requests.length, 2);
@@ -475,7 +479,7 @@ test("ceiling: a run that reports no spend is counted at its task limit, and the
     const { comparison } = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "haiku", model: "haiku" }], () => ({ id: "fake", adapter }), {
       stamp: "c2", dirFor: (_c, id) => join(r.root, "replays", id), repeat: 3, seed: 1, maxUsd: 5, pollMs: 1, log: (l) => log.push(l),
     });
-    assert.deepEqual(comparison.cases[0]!.rows.map((row) => [row.usd, row.refused]), [[null, undefined], [null, undefined], [null, true]]);
+    assert.deepEqual(comparison.cases[0]!.rows.map((row) => [row.usd, row.stopped]), [[null, undefined], [null, undefined], [null, true]]);
     assert.deepEqual(comparison.ceiling, { maxUsd: 5, worstCaseUsd: 6, countedUsd: 4, unreported: ["haiku"], notStarted: 1 });
     assert.equal(adapter.requests.length, 2);
     const said = log.filter((l) => /reported no spend, so the ceiling cannot be kept for this binding: each such run is counted at its task limit \(\$2\.00 here\)/.test(l));
@@ -506,6 +510,212 @@ test("ceiling: a first run that alone could pass it, and a case with no dollar l
     log.length = 0;
     await replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, on, { stamp: "c4", dirFor: (_c, id) => join(r.root, "replays", id), seed: 1, pollMs: 1, log: (l) => log.push(l) });
     assert.match(log[0]!, /^worst case \$4\.00: 2 run\(s\), each up to its case's task limit; no ceiling set \(--max-usd\)$/);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+const KEYS_ON_MAIN = ["at", "case", "checks", "contract", "drift", "model", "notRun", "passed", "replay", "why", "workspace"];
+const at = (r: { root: string }, stamp: string, more: Partial<Parameters<typeof replayCompare>[4]> = {}) => ({ stamp, dirFor: (_c: DispatchCase, id: string) => join(r.root, "replays", id), seed: 1, pollMs: 1, ...more });
+
+test("a plain replay's report, returned and filed, has the keys it had before comparisons, and no others", async () => {
+  const r = await repo();
+  try {
+    // The adapter reports turns and a duration: neither may leak into the plain report.
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const { reports } = await replayCompare(STEPS, [{ c: caseAt(r), file: "/cases/n1.json", sha256: "abc" }], [{ name: "as recorded" }], () => ({ id: "fake", adapter }), at(r, "k1"));
+    const filed = JSON.parse(await readFile(join(r.root, "replays", "k1", "report.json"), "utf8"));
+    for (const report of [reports[0]!, filed]) {
+      assert.deepEqual(Object.keys(report).sort(), [...KEYS_ON_MAIN, "agent"].sort());
+      assert.deepEqual(Object.keys(report.agent).sort(), ["exit", "usd"]);
+      assert.deepEqual(report.agent, { exit: "done", usd: 0.4 });
+    }
+    assert.deepEqual(Object.keys(await replayCase(adapter, STEPS, caseAt(r), { id: "k2", dir: join(r.root, "replays", "k2"), pollMs: 1 })).sort(), [...KEYS_ON_MAIN, "agent"].sort());
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("ceiling: a reported spend that is not a number of dollars is read as not reported and counted at the task limit", async () => {
+  const r = await repo();
+  try {
+    const given: unknown[] = [Number.NaN, -10, Number.POSITIVE_INFINITY, "3"];
+    const adapter = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return { exit: "done", artifacts: [], spend: { usd: given[adapter.requests.length - 1] as number } };
+    });
+    const log: string[] = [];
+    const { comparison, reports } = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "odd", model: "odd" }], () => ({ id: "fake", adapter }), at(r, "n1", { repeat: 6, maxUsd: 9, log: (l) => log.push(l) }));
+    const rows = comparison.cases[0]!.rows;
+    // Four runs at $2 each is $8; a fifth could reach $10.
+    assert.deepEqual(rows.map((row) => [row.usd, row.stopped]), [[null, undefined], [null, undefined], [null, undefined], [null, undefined], [null, true], [null, true]]);
+    assert.deepEqual(comparison.ceiling, { maxUsd: 9, worstCaseUsd: 12, countedUsd: 8, unreported: ["odd"], notStarted: 2 });
+    assert.equal(adapter.requests.length, 4);
+    assert.ok(reports.every((report) => !("usd" in report.agent)));
+    assert.deepEqual(comparisonRows(rows, 6).slice(0, 4).map((row) => row["spend"]), ["not reported", "not reported", "not reported", "not reported"]);
+    assert.ok(!JSON.stringify(comparison).includes("NaN") && !log.some((l) => l.includes("$NaN") || l.includes("$-")));
+    assert.ok(log.some((l) => /gave its spend as NaN, which is not a number of dollars: it is read as not reported/.test(l)));
+    assert.ok(log.some((l) => /gave its spend as -10,/.test(l)));
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("ceiling: spend past it is said in plain words, and nothing more is started", async () => {
+  const r = await repo();
+  try {
+    // The limit is $2 and every run reports $3: the adapter's hold on the limit failed.
+    const adapter = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return { exit: "done", artifacts: [], spend: { usd: 3 } };
+    });
+    const log: string[] = [];
+    const { comparison } = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "over", model: "over" }], () => ({ id: "fake", adapter }), at(r, "o1", { repeat: 4, maxUsd: 5, log: (l) => log.push(l) }));
+    const rows = comparison.cases[0]!.rows;
+    // 0 + 2 fits; 3 + 2 fits; then $6 is counted against $5.
+    assert.deepEqual(rows.map((row) => [row.usd, row.stopped]), [[3, undefined], [3, undefined], [null, true], [null, true]]);
+    assert.deepEqual(comparison.ceiling, { maxUsd: 5, worstCaseUsd: 8, countedUsd: 6, unreported: [], notStarted: 2, exceededByUsd: 1 });
+    assert.match(rows[2]!.why, /^the ceiling of \$5\.00 was passed: \$6\.00 is counted, after a run that spent more than its task limit of \$2\.00$/);
+    assert.ok(log.some((l) => /THE CEILING WAS PASSED: \$6\.00 is counted against a ceiling of \$5\.00\. This run spent more than its task limit of \$2\.00\. No further run is started/.test(l)));
+    assert.equal(adapter.requests.length, 2);
+
+    // Passed by the last run, with nothing left to stop: still said.
+    const last = await replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "over", model: "over" }], () => ({ id: "fake", adapter }), at(r, "o2", { repeat: 2, maxUsd: 5 }));
+    assert.deepEqual([last.comparison.ceiling!.exceededByUsd, last.comparison.ceiling!.notStarted], [1, 0]);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("ceiling: a binding whose adapter does not stop a task at its dollar limit is refused before anything runs", async () => {
+  const r = await repo();
+  try {
+    const held = new WorktreeAdapter(r.dir, byModel);
+    const swept = new WorktreeAdapter(r.dir, byModel);
+    swept.guarantees = { ...HARNESS, budgetUsd: "sweep" };
+    const none = new WorktreeAdapter(r.dir, byModel);
+    none.guarantees = { ...HARNESS, budgetUsd: "none" };
+    const bindings = bindingsNamed(["sonnet"], ["loose/sonnet"]);
+    const on = (loose: WorktreeAdapter) => (b: ReplayBinding) => (b.adapter ? { id: "loose", adapter: loose } : { id: "fake", adapter: held });
+    await assert.rejects(
+      replayCompare(STEPS, [{ c: caseAt(r) }], bindings, on(swept), at(r, "g1", { maxUsd: 50 })),
+      /--max-usd cannot be kept for the binding "loose\/sonnet": the loose adapter checks a task's dollar limit only after the task has ended, and the ceiling rests on no run spending more than its task limit\. Nothing was started/,
+    );
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], bindings, on(none), at(r, "g2", { maxUsd: 50 })), /the loose adapter does not keep a task's dollar limit at all/);
+    assert.equal(held.requests.length + swept.requests.length + none.requests.length + held.provisioned.length, 0);
+    // Without a ceiling the same binding runs: nothing rests on it.
+    const free = await replayCompare(STEPS, [{ c: caseAt(r) }], bindings, on(swept), at(r, "g3"));
+    assert.equal(free.comparison.cases[0]!.rows.length, 2);
+    assert.equal(swept.requests.length, 1);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+/** An adapter that fails where it is told to, after its agent was dispatched. */
+class Failing extends WorktreeAdapter {
+  constructor(repoDir: string, private readonly where: "status" | "checks") {
+    super(repoDir, byModel);
+  }
+  override async status(ref: TaskRef): Promise<TaskStatus> {
+    if (this.where === "status") throw new Error("connection to the harness lost\n    at somewhere deep");
+    return super.status(ref);
+  }
+  override async exec(ws: WorkspaceRef, command: string[]): Promise<ExecResult> {
+    if (this.where === "checks" && command[0] === "test") throw new Error("the workspace went away");
+    return super.exec(ws, command);
+  }
+}
+
+test("a run that goes wrong after its agent was dispatched is errored, not unrun: the task is cancelled, the workspace kept, and it is counted at its task limit", async () => {
+  const r = await repo();
+  try {
+    const bad = new Failing(r.dir, "status");
+    const good = new WorktreeAdapter(r.dir, byModel);
+    const log: string[] = [];
+    const bindings = bindingsNamed(["sonnet"], ["bad/sonnet"]);
+    const { comparison } = await replayCompare(STEPS, [{ c: caseAt(r) }], bindings, (b) => (b.adapter ? { id: "bad", adapter: bad } : { id: "fake", adapter: good }), at(r, "e1", { maxUsd: 50, log: (l) => log.push(l) }));
+    const rows = comparison.cases[0]!.rows;
+    const row = rows.find((x) => x.binding === "bad/sonnet")!;
+    assert.deepEqual([row.errored, row.refused, row.stopped, row.passed, row.usd, row.why], [true, undefined, undefined, null, null, "connection to the harness lost"]);
+    assert.ok(row.workspace && (await exists(row.workspace)), "the workspace is kept");
+    assert.deepEqual(bad.released, []);
+    assert.deepEqual(bad.cancelled, ["1"]);
+    // $2 for the run whose spend is unknown, $0.40 for the one that said.
+    assert.ok(Math.abs(comparison.ceiling!.countedUsd - 2.4) < 1e-9);
+    assert.deepEqual(comparison.ceiling!.unreported, ["bad/sonnet"]);
+    assert.deepEqual(comparisonRows([row], 1), [{ binding: "bad/sonnet", passed: "errored", spend: "not reported", turns: "not reported", seconds: "not reported", "first failure": "connection to the harness lost" }]);
+    assert.ok(log.some((l) => /ERRORED after the agent was dispatched: connection to the harness lost \(the task was cancelled; workspace kept at /.test(l)));
+    // The other binding still ran.
+    assert.equal(rows.find((x) => x.binding === "sonnet")!.passed, true);
+
+    // The agent had exited and said what it spent when a check could not be run: that figure is the one counted.
+    const late = new Failing(r.dir, "checks");
+    const after = await replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, () => ({ id: "late", adapter: late }), at(r, "e2", { maxUsd: 50 }));
+    const sonnet = after.comparison.cases[0]!.rows.find((x) => x.binding === "sonnet")!;
+    assert.deepEqual([sonnet.errored, sonnet.usd, sonnet.why], [true, 0.4, "the workspace went away"]);
+    assert.deepEqual(late.cancelled, [], "an agent that has exited is not cancelled");
+    assert.deepEqual(late.released, []);
+
+    // A single plain replay throws, as it did, and leaves the same behind.
+    const alone = new Failing(r.dir, "status");
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], [{ name: "as recorded" }], () => ({ id: "bad", adapter: alone }), at(r, "e3")), (err: Error) => err instanceof ReplayRunError && /connection to the harness lost \(the task was cancelled; the workspace is kept at /.test(err.message));
+    assert.deepEqual([alone.cancelled, alone.released], [["1"], []]);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("a case's dollar limit is not trusted as written: zero bounds nothing under a ceiling, and what is not a number is refused in words", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const on = () => ({ id: "fake", adapter });
+    const limited = (usd: unknown) => [{ c: caseAt(r, { limits: { usd, maxTurns: 40 } as DispatchCase["limits"] }) }];
+    await assert.rejects(replayCompare(STEPS, limited(0), BOTH, on, at(r, "l1", { maxUsd: 8 })), /has a dollar limit of zero, which bounds nothing an agent could do; a ceiling of \$8\.00 needs a limit above zero on every case/);
+    for (const [bad, shown] of [[null, "null"], ["5", '"5"'], [Number.NaN, "null"], [-1, "-1"]] as const) {
+      const message = new RegExp(`the case of n1/implement gives its dollar limit as ${shown.replace(/[-"]/g, "\\$&")}, which is not a number of dollars`);
+      await assert.rejects(replayCompare(STEPS, limited(bad), BOTH, on, at(r, "l2", { maxUsd: 8 })), message);
+      await assert.rejects(replayCompare(STEPS, limited(bad), BOTH, on, at(r, "l3")), message);
+    }
+    await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r, { limits: null as unknown as DispatchCase["limits"] }) }], BOTH, on, at(r, "l4", { maxUsd: 8 })), /has no dollar limit of its own/);
+    assert.equal(adapter.requests.length + adapter.provisioned.length, 0);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("ceiling: sums are exact, so three runs of ten cents fit under thirty", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, async (dir) => {
+      await writeFile(join(dir, "made-n1.txt"), "work\n");
+      return { exit: "done", artifacts: [], spend: { usd: 0.1 } };
+    });
+    const dime = [{ c: caseAt(r, { limits: { usd: 0.1, maxTurns: 40 } }) }];
+    const { comparison } = await replayCompare(STEPS, dime, [{ name: "m", model: "m" }], () => ({ id: "fake", adapter }), at(r, "f1", { repeat: 3, maxUsd: 0.3 }));
+    assert.deepEqual(comparison.cases[0]!.rows.map((row) => [row.passed, row.stopped]), [[true, undefined], [true, undefined], [true, undefined]]);
+    assert.deepEqual(comparison.ceiling, { maxUsd: 0.3, worstCaseUsd: 0.3, countedUsd: 0.3, unreported: [], notStarted: 0 });
+    // A fraction of a tenth of a cent rounds up: what is counted is never less than what was spent.
+    const odd = new WorktreeAdapter(r.dir, async () => ({ exit: "done", artifacts: [], spend: { usd: 0.10001 } }));
+    const up = await replayCompare(STEPS, dime, [{ name: "m", model: "m" }], () => ({ id: "fake", adapter: odd }), at(r, "f2", { repeat: 3, maxUsd: 0.3 }));
+    assert.deepEqual([up.comparison.ceiling!.countedUsd, up.comparison.ceiling!.notStarted], [0.202, 1]);
+  } finally {
+    await rm(r.root, { recursive: true, force: true });
+  }
+});
+
+test("a seed two could be mistaken for is refused, and a model and an adapter of one name are told apart from a binding named twice", async () => {
+  const r = await repo();
+  try {
+    const adapter = new WorktreeAdapter(r.dir, byModel);
+    const on = () => ({ id: "fake", adapter });
+    assert.equal(MAX_SEED, 2 ** 31 - 1);
+    for (const seed of [2 ** 31, 2 ** 32, 2 ** 32 + 5, -1, 1.5]) await assert.rejects(replayCompare(STEPS, [{ c: caseAt(r) }], BOTH, on, at(r, "s", { seed })), /--seed takes a whole number from 0 to 2147483647/);
+    assert.equal(adapter.provisioned.length, 0);
+    assert.throws(() => bindingsNamed(["a"], ["a"]), /"a" is named both as a model \(--model\) and as an adapter \(--binding\).*--binding a\/<model>/);
+    assert.throws(() => bindingsNamed([], ["a/m", "a/m"]), /"a\/m" is named twice; to run a binding more than once use --repeat/);
+    assert.throws(() => bindingsNamed(["m,m"], []), /"m" is named twice/);
   } finally {
     await rm(r.root, { recursive: true, force: true });
   }
