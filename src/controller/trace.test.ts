@@ -114,3 +114,20 @@ test("traceModule: a TLA+ module TLC can read, with the events in order and the 
   assert.match(cfg, /SPECIFICATION TSpec/);
   assert.match(cfg, / {4}Trace <- T_Trace\nINVARIANTS TypeOK BoundedRounds\nCHECK_DEADLOCK TRUE/);
 });
+
+test("traceOf: a gate refused says who refused it, and the gates a fact may refuse are a constant of the model", () => {
+  const refusing = structuredClone(spec) as EngagementSpec;
+  const merge = refusing.pipeline.steps.find((s) => s.id === "merge")!;
+  if (merge.kind === "human") merge.acceptance = { observer: "pr-merged", candidateRef: "pr", verdicts: ["merged"], failedOn: { checks: "all" } };
+  const t = traceOf(refusing, [
+    at(graph([["a", []]])),
+    at({ kind: "gate-rejected", nodeKey: "a", stepId: "merge", summary: "checks failed", by: { kind: "actor", id: "controller/c1" }, evidence: [] }),
+    at({ kind: "gate-rejected", nodeKey: "a", stepId: "merge", summary: "no", by: { kind: "actor", id: "human/operator" } }),
+    at({ kind: "gate-rejected", nodeKey: "a", stepId: "merge", summary: "written before `by` existed" }),
+  ]);
+  assert.deepEqual(t.events.slice(1).map((e) => [e.k, e.x]), [["gate-rejected", "controller"], ["gate-rejected", "human"], ["gate-rejected", "human"]]);
+  assert.deepEqual(t.refusable, ["merge"]);
+  assert.deepEqual(traceOf(spec, []).refusable, [], "a gate that does not set failedOn is refused by a person only");
+  assert.match(traceModule(t), /T_Refusable == \{"merge"\}/);
+  assert.match(traceConfig(["TypeOK"]), /Refusable <- T_Refusable/);
+});

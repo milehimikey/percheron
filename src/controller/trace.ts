@@ -23,7 +23,7 @@ export interface TraceEvent {
   k: "dispatched" | "exited" | "judged" | "check" | "gate-parked" | "gate-cleared" | "gate-rejected" | "guard-exceeded" | "escalated" | "adopted" | "reopened" | "put-back" | "graph" | "lost";
   n: string;
   s: string;
-  /** An exit, a check's outcome (`done`, `failed`), or who put a node back (`human`, `controller`). */
+  /** An exit, a check's outcome (`done`, `failed`), or who put a node back or refused it at a gate (`human`, `controller`). */
   x: string;
   /** For `graph`: what each node waits for. */
   deps?: Record<string, string[]>;
@@ -41,6 +41,8 @@ export interface Trace {
   group: Record<string, string[]>;
   irreversible: string[];
   baseMoves: Record<string, { recheck: string[]; conflicts: string[] }>;
+  /** The gates an observed fact may refuse (`acceptance.failedOn`). At any other, only a person can. */
+  refusable: string[];
   entry: string;
   maxRounds: number;
   maxHops: number;
@@ -59,7 +61,7 @@ export interface Trace {
 }
 
 /** The pipeline as the model's constants. A route the spec leaves out is the one the controller takes. */
-function pipelineOf(spec: EngagementSpec): Pick<Trace, "steps" | "kind" | "on" | "group" | "irreversible" | "baseMoves" | "entry" | "maxRounds" | "maxHops" | "maxConcurrent"> {
+function pipelineOf(spec: EngagementSpec): Pick<Trace, "steps" | "kind" | "on" | "group" | "irreversible" | "baseMoves" | "refusable" | "entry" | "maxRounds" | "maxHops" | "maxConcurrent"> {
   const steps = spec.pipeline.steps;
   const on: Trace["on"] = {};
   const group: Trace["group"] = {};
@@ -84,6 +86,7 @@ function pipelineOf(spec: EngagementSpec): Pick<Trace, "steps" | "kind" | "on" |
     group,
     irreversible: steps.filter((s) => s.kind === "check" && s.irreversible).map((s) => s.id),
     baseMoves,
+    refusable: steps.filter((s) => s.kind === "human" && s.acceptance.failedOn).map((s) => s.id),
     entry: spec.pipeline.entry,
     maxRounds: spec.pipeline.guards.maxRounds,
     maxHops: spec.pipeline.guards.maxHops,
@@ -145,8 +148,10 @@ export function traceOf(spec: EngagementSpec, records: readonly LedgerEventRecor
         return put("check", event.nodeKey, event.stepId, event.pass ? "done" : "failed");
       case "gate-parked":
       case "gate-cleared":
-      case "gate-rejected":
         return put(event.kind, event.nodeKey, event.stepId);
+      case "gate-rejected":
+        // Who refused: a person, unless the event names the controller (a fact the gate's `failedOn` lets refuse it).
+        return put(event.kind, event.nodeKey, event.stepId, event.by?.id.startsWith("controller/") ? "controller" : "human");
       case "guard-exceeded":
       case "escalated":
         return put(event.kind, event.nodeKey);
@@ -196,6 +201,7 @@ export function traceModule(trace: Trace, name = "TraceRun"): string {
     `T_Group == ${fn(trace.steps.map((s) => [s, set(trace.group[s]!)] as const))}`,
     `T_Irreversible == ${set(trace.irreversible)}`,
     `T_BaseMoves == ${fn(trace.steps.map((s) => [s, `[recheck |-> ${set(trace.baseMoves[s]!.recheck)}, conflicts |-> ${set(trace.baseMoves[s]!.conflicts)}]`] as const))}`,
+    `T_Refusable == ${set(trace.refusable)}`,
     `T_Entry == ${str(trace.entry)}`,
     `T_MaxRounds == ${trace.maxRounds}`,
     `T_MaxHops == ${trace.maxHops}`,
@@ -210,6 +216,6 @@ export function traceModule(trace: Trace, name = "TraceRun"): string {
 
 /** The TLC configuration that goes with `traceModule`. `properties` are the invariants of Node.tla to hold the ledger to. */
 export function traceConfig(properties: readonly string[]): string {
-  const constants = ["Nodes", "Steps", "Kind", "On", "Group", "Irreversible", "BaseMoves", "Entry", "MaxRounds", "MaxHops", "MaxConcurrent", "Trace"];
+  const constants = ["Nodes", "Steps", "Kind", "On", "Group", "Irreversible", "BaseMoves", "Refusable", "Entry", "MaxRounds", "MaxHops", "MaxConcurrent", "Trace"];
   return ["SPECIFICATION TSpec", "CONSTANTS", ...constants.map((c) => `    ${c} <- T_${c}`), `INVARIANTS ${properties.join(" ")}`, "CHECK_DEADLOCK TRUE", ""].join("\n");
 }

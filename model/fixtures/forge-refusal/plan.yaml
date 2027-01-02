@@ -1,0 +1,7 @@
+# The one node of the forge-refusal proof. Nothing plans from it.
+workplanVersion: "0.1"
+defaults:
+  branchPrefix: work/
+nodes:
+  - key: thing
+    title: The thing

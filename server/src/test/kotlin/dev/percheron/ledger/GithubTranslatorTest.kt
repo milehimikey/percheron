@@ -144,9 +144,9 @@ class GithubTranslatorTest {
     }
 
     @Test
-    fun `a pull request whose head is another commit is not named by the check's fact`() {
+    fun `a check that finishes after its branch moved on is found by its commit only`() {
         val fact = facts("check_run", delivery("check_run.completed") { (it.child("check_run")["pull_requests"][0]["head"] as ObjectNode).put("sha", "0".repeat(40)) }).single()
-        assertFalse(fact.subjects.any { it.contains("/pull/") })
+        assertEquals(listOf("github/Codertocat/Hello-World/commit/$exampleHead"), fact.subjects, "the branch has moved on: the run is about what it was")
         assertNull(fact.event["attributes"]["pulls"])
     }
 

@@ -64,6 +64,7 @@ import { parseFindings } from "./findings.js";
 import { pinBasis } from "./basis.js";
 import type {
   AcceptanceObserver,
+  AcceptanceSpec,
   Ledger,
   LedgerEvent,
   LedgerEventRecord,
@@ -88,6 +89,10 @@ import { SYMBOL_LANGUAGES, changedLines, kotlinDeclarations, touchedDeclarations
 import type { Notice, NoticeKind, Notifier } from "./notify.js";
 import { buildCase, serializeCase } from "./cases.js";
 
+/** The node ref that keeps which facts a gate has already sent the node back on, one source id to a line. */
+const GATE_FACTS_ACTED = "gateFactsActed";
+/** More than any node is sent back in its life; older ones are let go. */
+const GATE_FACTS_KEPT = 200;
 /** The acceptance a person gives by name with `percheron accept`; see `HumanStepSpec`. */
 const SIGN_OFF = "sign-off";
 /** The acceptance the ledger gives: every decision the node made has a ruling. */
@@ -599,6 +604,12 @@ export class Controller {
    * remain and a full tick makes no progress. Parked nodes wake on later
    * runs — the controller is resumable by design, so returning while gates
    * wait is the normal exit, not a failure.
+   *
+   * The exception is a gate the forge can refuse (`acceptance.failedOn`):
+   * while a node is parked at one, the run keeps polling, because a check
+   * that fails has to send the node back with nobody there to run this again.
+   * It ends when those nodes are done or stopped, at `maxTicks`, or on
+   * `percheron stop`.
    */
   async runUntilSettled(opts?: {
     pollMs?: number;
@@ -606,12 +617,20 @@ export class Controller {
   }): Promise<SettleSummary> {
     const pollMs = opts?.pollMs ?? 2000;
     const maxTicks = opts?.maxTicks ?? 1000;
+    let toldWaiting = "";
     try {
       for (let i = 0; i < maxTicks; i++) {
         const progressed = await this.tick();
         const summary = await this.summary();
         if (summary.pending.length === 0 && summary.parked.length === 0) return summary;
-        if (!progressed && !(await this.anyRunning())) {
+        // A node parked at a gate the forge can refuse (`failedOn`) may be sent back with nobody
+        // acting, and only a controller that is still running can do it. So the run stays up.
+        const forge = await this.parkedWhereForgeRefuses(summary);
+        if (forge.length && !progressed && !(await this.anyRunning())) {
+          const waiting = forge.join(", ");
+          if (waiting !== toldWaiting) this.log(`waiting: ${waiting} ${forge.length === 1 ? "is" : "are"} parked at a gate the forge can refuse; this run stays up to act on what it reports (\`percheron stop\` ends it)`);
+          toldWaiting = waiting;
+        } else if (!progressed && !(await this.anyRunning())) {
           if (summary.pending.length === 0) return summary; // only parked left
           // Every pending node waits behind one a person has to move: polling changes nothing.
           const behind = await this.blockedBehind(summary);
@@ -627,6 +646,17 @@ export class Controller {
     } finally {
       await this.releaseClaims();
     }
+  }
+
+  /** The parked nodes whose gate sets `failedOn`: what the forge reports can move them, with no person. */
+  private async parkedWhereForgeRefuses(summary: SettleSummary): Promise<string[]> {
+    if (summary.parked.length === 0) return [];
+    const states = await this.nodeStates();
+    return summary.parked.filter((key) => {
+      const at = states.get(key)?.parked?.gateStepId;
+      const step = at ? this.steps.get(at) : undefined;
+      return step?.kind === "human" && !!step.acceptance.failedOn;
+    });
   }
 
   /**
@@ -986,7 +1016,7 @@ export class Controller {
       state.refs["lastCheckFailure"] = `human note: ${opts.feedback}`;
       state.refs["humanNote"] = opts.feedback;
     }
-    await this.deps.ledger.append({ kind: "gate-rejected", nodeKey, stepId: gateStepId, summary: reason });
+    await this.deps.ledger.append({ kind: "gate-rejected", nodeKey, stepId: gateStepId, summary: reason, by: this.human() });
     this.log(`${nodeKey}: gate ${gateStepId} REJECTED by human: ${reason}`);
     await this.route(node, state, gateStepId, step.on["failed"] ?? "escalate");
     await this.deps.ledger.setNodeState(state);
@@ -1109,7 +1139,23 @@ export class Controller {
     const candidate = state.refs[step.acceptance.candidateRef];
     const observer = this.deps.observers[step.acceptance.observer];
     if (!candidate || !observer) return !!candidate;
-    return (await observer.check({ candidate, verdicts: step.acceptance.verdicts, evidenceRef: step.gate.evidenceRef ?? "", ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}), ...(state.refs["base"] ? { base: state.refs["base"] } : {}) })).satisfied;
+    const seen = await observer.check(this.acceptanceOf(step, state, candidate));
+    return seen.satisfied || !!seen.refused; // either way the gate has something to do
+  }
+
+  /** What a gate's observer is asked: the candidate, and what the node knows that bears on it. */
+  private acceptanceOf(step: HumanStepSpec, state: NodePipelineState, candidate: string): AcceptanceSpec {
+    const head = /(?:^|\/)([0-9a-f]{40})$/.exec(state.refs["commit"] ?? "")?.[1];
+    return {
+      candidate,
+      verdicts: step.acceptance.verdicts,
+      evidenceRef: step.gate.evidenceRef ?? "",
+      ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}),
+      ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
+      ...(step.acceptance.failedOn
+        ? { failedOn: step.acceptance.failedOn, actedOn: (state.refs[GATE_FACTS_ACTED] ?? "").split("\n").filter(Boolean), ...(head ? { head } : {}) }
+        : {}),
+    };
   }
 
   /** A done node's workspace is given back where keeping it costs something. Best effort: a failure is logged, never the node's. */
@@ -2492,13 +2538,19 @@ export class Controller {
     if (!observer) throw new Error(`spec: observer "${step.acceptance.observer}" not registered`);
     const candidate = state.refs[step.acceptance.candidateRef];
     if (!candidate) return; // nothing to observe yet
-    const check = await observer.check({
-      candidate,
-      verdicts: step.acceptance.verdicts,
-      evidenceRef: step.gate.evidenceRef ?? "",
-      ...(state.refs["startedAt"] ? { notBefore: state.refs["startedAt"] } : {}),
-      ...(state.refs["base"] ? { base: state.refs["base"] } : {}),
-    });
+    const check = await observer.check(this.acceptanceOf(step, state, candidate));
+    if (!check.satisfied && check.refused && step.acceptance.failedOn) {
+      // The forge said no, and this gate's spec lets it: the `failed` route, as when a person refuses,
+      // but nobody acted. What refused it is remembered, so the same fact does not send the node back twice.
+      const refused = check.refused;
+      delete state.parked;
+      state.refs[GATE_FACTS_ACTED] = [...new Set([...(state.refs[GATE_FACTS_ACTED] ?? "").split("\n").filter(Boolean), ...refused.facts])].slice(-GATE_FACTS_KEPT).join("\n");
+      state.refs["lastCheckFailure"] = refused.feedback;
+      await this.deps.ledger.append({ kind: "gate-rejected", nodeKey: node.key, stepId: step.id, summary: refused.summary, by: this.self(), evidence: refused.evidence });
+      this.log(`${node.key}: gate ${step.id} refused by observed fact: ${refused.summary}`);
+      await this.route(node, state, step.id, step.on["failed"] ?? "escalate");
+      return;
+    }
     if (!check.satisfied) return void (await this.baseMoved(node, state, step, states)); // stay parked
     delete state.parked;
     await this.deps.ledger.append({

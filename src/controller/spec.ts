@@ -9,6 +9,7 @@
 
 import type { AcceptableGuarantee } from "../contracts/adapter.js";
 import type { ArtifactKind, ExitKind, Guards } from "../contracts/core.js";
+import type { GateFailedOn } from "../contracts/ledger.js";
 
 /** Routing target: another step, node completion, or human escalation. */
 export type RouteTarget = string | "node-done" | "escalate";
@@ -89,6 +90,13 @@ export interface HumanStepSpec {
     /** Which node ref is the candidate (e.g. "pr" or "branch"). */
     candidateRef: string;
     verdicts: string[];
+    /**
+     * What the forge can say that refuses the work, so that the gate takes
+     * its `failed` route with nobody running `percheron reject`. With the
+     * `pr-merged` observer only. Absent: the gate waits for its verdict or
+     * for a person, as it always did.
+     */
+    failedOn?: GateFailedOn;
   };
   /**
    * What a node parked here does when its base has moved: the adapter merges

@@ -14,6 +14,8 @@ import type { EngagementSpec } from "./spec.js";
 
 import type { Precedent } from "../contracts/decision.js";
 import { flakyTests } from "./flakes.js";
+import { PrMergedObserver, checkId } from "../observers/pr-merged.js";
+import { scorecard } from "./scorecard.js";
 
 class MemLedger implements Ledger {
   nodes = new Map<string, NodePipelineState>();
@@ -1632,4 +1634,114 @@ test("checks run on the adapter the pipeline's agent steps use, not on whichever
   const only = new Named("only", [done(0.1)]);
   await run({ implementer: { adapter: "only" } }, { only });
   assert.deepEqual(only.execs, [["/only/n1", "true"]]);
+});
+
+test("failedOn: a failed check sends the node back with nobody acting, tells the agent where to look, and does not send it back twice", async () => {
+  const withBranch: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", title: "Node one", dependsOn: [], meta: { branch: "work/n1" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  const adapter = new ScriptedAdapter([done(0.1), done(0.1)]) as ScriptedAdapter & { openPullRequest: NonNullable<Adapter["openPullRequest"]> };
+  adapter.openPullRequest = async () => "https://github.com/acme/widgets/pull/7";
+  const s = spec(undefined);
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "merge", failed: "escalate" } },
+    { id: "merge", kind: "human", gate: { summary: "merge it" }, acceptance: { observer: "pr-merged", candidateRef: "pr", verdicts: ["merged"], failedOn: { checks: ["test"] } }, on: { done: "node-done", failed: "implement" } },
+  ];
+  const facts: LedgerEventRecord[] = [];
+  let n = 0;
+  const ran = (passed: boolean, head: string) => {
+    n += 1;
+    const at = new Date().toISOString();
+    facts.push({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: `github/acme/widgets/commit/${head}` }, fact: passed ? "checks-passed" : "checks-failed", source: { ref: { kind: "source", id: `github/delivery/d${n}` }, system: "github", uri: `https://github.com/acme/widgets/runs/${n}`, sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: head, checkSha256: checkId("test"), runId: String(n) } } });
+  };
+  const ledger = new MemLedger();
+  const observer = new PrMergedObserver({ facts: async () => facts });
+  const c = new Controller(s, { provider: withBranch, adapters: { fake: adapter }, observers: { "pr-merged": observer }, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 4; i++) await c.tick();
+  assert.deepEqual((await c.summary()).parked, ["n1"], "no fact yet: it waits");
+
+  ran(false, "a".repeat(40));
+  for (let i = 0; i < 2; i++) await c.tick();
+  const refusals = () => ledger.events.map((e) => e.event).filter((e) => e.kind === "gate-rejected");
+  assert.equal(refusals().length, 1);
+  const refusal = refusals()[0]!;
+  assert.equal(refusal.kind === "gate-rejected" && refusal.summary, "https://github.com/acme/widgets/pull/7: test failed on aaaaaaaaaaaa");
+  assert.match(refusal.kind === "gate-rejected" ? (refusal.by?.id ?? "") : "", /^controller\//, "the ledger says the controller refused it, not a person");
+  assert.deepEqual(refusal.kind === "gate-rejected" && refusal.evidence?.map((a) => a.ref), ["https://github.com/acme/widgets/runs/1"]);
+  assert.equal(adapter.requests.length, 2, "the gate's failed route: the work is redone");
+  assert.match(adapter.requests[1]!.context.facts["lastValidateFailure"] ?? "", /The check `test` failed on commit aaaaaaaaaaaa[\s\S]*Read it yourself/);
+
+  for (let i = 0; i < 4; i++) await c.tick();
+  assert.deepEqual((await c.summary()).parked, ["n1"], "parked again");
+  assert.equal(refusals().length, 1, "the same failure does not send it back a second time");
+
+  ran(true, "b".repeat(40));
+  facts.push({ at: new Date().toISOString(), event: { kind: "fact-observed", subject: { kind: "pullRequest", id: "github/acme/widgets/pull/7" }, fact: "merged", source: { ref: { kind: "source", id: "github/delivery/m" }, system: "github", uri: "https://github.com/acme/widgets/pull/7", sha256: "0".repeat(64), retrievedAt: "" }, attributes: {} } });
+  for (let i = 0; i < 2; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
+
+  const card = scorecard({ events: ledger.events, states: [...ledger.nodes.values()], nodes: [{ key: "n1" }] });
+  assert.deepEqual(card.nodes[0]!.touches, { gates: 1, rulings: 0, reopens: 0, rejects: 0, overrules: 0 }, "a person merged, and did nothing else");
+  assert.equal(card.nodes[0]!.sentBack, 1);
+});
+
+test("failedOn: a gate whose spec does not set it stays parked whatever the forge reported, and a refusal with no route stops for a person", async () => {
+  const build = (failedOn: boolean, onFailed?: string) => {
+    const s = spec(undefined);
+    s.pipeline.steps = [
+      { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "merge", failed: "escalate" } },
+      { id: "merge", kind: "human", gate: { summary: "merge it" }, acceptance: { observer: "pr-merged", candidateRef: "branch", verdicts: ["merged"], ...(failedOn ? { failedOn: { reviews: "changes-requested" as const } } : {}) }, on: { done: "node-done", ...(onFailed ? { failed: onFailed } : {}) } },
+    ];
+    return s;
+  };
+  const withBranch: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", dependsOn: [], meta: { branch: "work/n1" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  const asked: LedgerEventRecord[] = [{ at: "2999-01-01T00:00:00.000Z", event: { kind: "fact-observed", subject: { kind: "pullRequest", id: "github/acme/widgets/pull/7" }, fact: "changes-requested", source: { ref: { kind: "source", id: "github/delivery/r1" }, system: "github", uri: "https://github.com/acme/widgets/pull/7#pullrequestreview-1", sha256: "0".repeat(64), retrievedAt: "" }, attributes: { reviewer: "ann", reviewId: "1", headSha: "a".repeat(40) } } }];
+  const go = async (s: EngagementSpec) => {
+    const ledger = new MemLedger();
+    const c = new Controller(s, { provider: withBranch, adapters: { fake: new ScriptedAdapter([done(0.1)]) }, observers: { "pr-merged": new PrMergedObserver({ facts: async () => asked }, { repo: "acme/widgets" }) }, ledger, log: () => {} });
+    await c.plan();
+    for (let i = 0; i < 5; i++) await c.tick();
+    return { ledger, summary: await c.summary() };
+  };
+  const plain = await go(build(false, "implement"));
+  assert.deepEqual(plain.summary.parked, ["n1"]);
+  assert.ok(!plain.ledger.kinds().includes("gate-rejected"), "an existing spec behaves as it did");
+  const stops = await go(build(true));
+  assert.deepEqual(stops.summary.escalated, ["n1"], "no `failed` route on the gate: a person looks");
+  assert.ok(stops.ledger.kinds().includes("gate-rejected"));
+});
+
+test("failedOn: a run stays up while a node is parked at a gate the forge can refuse, and returns as before when no gate is", async () => {
+  const withBranch: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", dependsOn: [], meta: { branch: "work/n1" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  const build = (failedOn: boolean) => {
+    const s = spec(undefined);
+    s.pipeline.steps = [
+      { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "merge", failed: "escalate" } },
+      { id: "merge", kind: "human", gate: { summary: "merge it" }, acceptance: { observer: "pr-merged", candidateRef: "branch", verdicts: ["merged"], ...(failedOn ? { failedOn: { checks: "all" as const } } : {}) }, on: { done: "node-done", failed: "implement" } },
+    ];
+    return s;
+  };
+  const at = "2999-01-01T00:00:00.000Z";
+  const fact = (what: string, id: string): LedgerEventRecord => ({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: "c" }, fact: what, source: { ref: { kind: "source", id }, system: "github", uri: "https://github.com/acme/widgets/runs/1", sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: "a".repeat(40), runId: id } } });
+  // The forge says nothing for a while, then a check fails, and later the pull request is merged.
+  const forge = () => {
+    let asked = 0;
+    return { asked: () => asked, facts: async () => ((asked += 1), asked < 6 ? [] : asked < 14 ? [fact("checks-failed", "d1")] : [fact("checks-failed", "d1"), fact("merged", "d2")]) };
+  };
+
+  const quiet = forge();
+  const plain = new Controller(build(false), { provider: withBranch, adapters: { fake: new ScriptedAdapter([done(0.1)]) }, observers: { "pr-merged": new PrMergedObserver(quiet, { repo: "acme/widgets" }) }, ledger: new MemLedger(), log: () => {} });
+  await plain.plan();
+  assert.deepEqual((await plain.runUntilSettled({ pollMs: 1, maxTicks: 60 })).parked, ["n1"], "no failedOn: the run ends with the node parked, as it always did");
+  assert.ok(quiet.asked() < 6, "and it did not wait for the forge");
+
+  const lines: string[] = [];
+  const ledger = new MemLedger();
+  const adapter = new ScriptedAdapter([done(0.1), done(0.1)]);
+  const c = new Controller(build(true), { provider: withBranch, adapters: { fake: adapter }, observers: { "pr-merged": new PrMergedObserver(forge(), { repo: "acme/widgets" }) }, ledger, log: (l) => lines.push(l) });
+  await c.plan();
+  const end = await c.runUntilSettled({ pollMs: 1, maxTicks: 200 });
+  assert.deepEqual(end.done, ["n1"], "it waited, was sent back by the failed check, parked again, and saw the merge");
+  assert.equal(adapter.requests.length, 2);
+  assert.deepEqual(ledger.kinds().filter((k) => k.startsWith("gate-")), ["gate-parked", "gate-rejected", "gate-parked", "gate-cleared"]);
+  assert.equal(lines.filter((l) => l.startsWith("waiting: n1 is parked at a gate the forge can refuse")).length, 1, "said once, not at every poll");
 });

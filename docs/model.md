@@ -100,7 +100,18 @@ What it claims:
 The model also refuses events outright, which is how a ledger fails to conform: a task
 dispatched for a node that is done, an exit with no dispatch before it, a gate cleared
 that the node is not parked at, a node started before its dependencies were done, a retry
-that would pass a gate.
+that would pass a gate, a gate refused by the controller where the spec does not let a
+fact refuse it.
+
+**A gate refused.** A node parked at a gate takes the gate's `failed` route when the work
+is refused there. A person may refuse at any gate. The controller may too, on what the
+forge reported, but only at a gate in `Refusable`: the gates whose spec sets
+`acceptance.failedOn`. So a spec that does not ask for it cannot have a node sent back
+from a gate by anything but a person, and a ledger that shows otherwise does not conform.
+The route is an ordinary loop-back: `BoundedRounds` holds along it. A refusal by a fact is
+the world acting, as a merge is, so it is not among the events `ComesToRest` counts. What
+the model does not say is that each refusal needs a new fact; the code ensures that, and
+`maxRounds` bounds the loop whether or not it does.
 
 `model/check.sh node` checks these for one pipeline (an agent, a check, two agents
 together, a gate, an irreversible check) with one node sent back up to twice, and with two
@@ -134,12 +145,17 @@ wrong about what it may do. Both are worth knowing, and the second is fixed in
 `model/check.sh fixtures` reads them all, each under the `engagement.yaml` in its own
 directory, and fails if a verdict moved or a ledger has no line in `expected`.
 
-- Seven small ledgers written by hand for the pipeline `check.sh node` explores. Two are
-  ledgers the model allows. Five are refused, one for each way listed above, and each has
+- Eight small ledgers written by hand for the pipeline `check.sh node` explores. Two are
+  ledgers the model allows. Six are refused, one for each way listed above, and each has
   to be refused at the event `expected` names.
 - One written by the controller, in `exercise-2027-01/`: the ledger of a real engagement
   of two nodes, each sent back once, through an agent, two checks, two reviewers together
   and a gate. It is cut down to what the trace reads, and it has to conform.
+- One more written by the controller, in `forge-refusal/`: one node at a gate that sets
+  `failedOn`, refused twice by the controller on signed deliveries (a failed check, then
+  a review that asks for changes) and cleared by a merge. The agent was a script and the
+  deliveries were signed by hand; the controller, the adapter, the service and the store
+  were the real ones. It has to conform.
 
 This is the mechanical link between the model and the code: the ledgers reach the model
 through `percheron trace`, so a change to what the trace makes of an event, or to what the

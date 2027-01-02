@@ -1,0 +1,23 @@
+{
+  "ledgerVersion": 1,
+  "nodes": {},
+  "events": [
+    {"at": "2027-01-02T04:01:14.099064903Z", "event": {"kind": "graph-derived", "derivedFrom": {"id": "workplan", "version": "0.1"}, "hash": "c426d7aa38f89b4b", "nodes": [{"key": "thing", "dependsOn": [], "title": "The thing", "orderingHint": 0}]}},
+    {"at": "2027-01-02T04:01:14.121845027Z", "event": {"kind": "configured", "hash": "bcf74c3a5bb7326f", "mode": "build", "roles": [{"role": "implementer", "adapter": "local-subagent", "model": "sonnet"}], "steps": [{"id": "implement", "kind": "agent", "role": "implementer"}, {"id": "validate", "kind": "check"}, {"id": "merge", "kind": "human"}], "guards": {"maxRounds": 3, "maxHops": 12}, "budgets": {"perNodeUsd": 1, "dispatchFloorUsd": 0.1, "perTask": {"usd": 1, "maxTurns": 10, "timeoutMs": 300000}}, "maxConcurrent": 1}},
+    {"at": "2027-01-02T04:02:14.681913534Z", "event": {"kind": "dispatched", "nodeKey": "thing", "stepId": "implement", "task": {"adapterId": "local-subagent", "id": "-"}, "role": "implementer", "model": "sonnet", "round": 0, "generation": 0}},
+    {"at": "2027-01-02T04:02:15.721890812Z", "event": {"kind": "exited", "nodeKey": "thing", "stepId": "implement", "exit": "done", "artifacts": [], "spend": {"wallClockMs": 10}}},
+    {"at": "2027-01-02T04:02:17.800393188Z", "event": {"kind": "check", "nodeKey": "thing", "stepId": "validate", "pass": true, "detail": "true -> 0 (0s)", "ms": 5}},
+    {"at": "2027-01-02T04:02:18.841141712Z", "event": {"kind": "gate-parked", "nodeKey": "thing", "stepId": "merge"}},
+    {"at": "2027-01-02T04:04:25.877894702Z", "event": {"kind": "gate-rejected", "nodeKey": "thing", "stepId": "merge", "summary": "branch work/thing of percheron-proof/local-20270101210113: test failed on ec0832049487", "by": {"kind": "actor", "id": "controller/controller-wppz2jvf"}, "evidence": [{"kind": "report", "ref": "https://github.com/percheron-proof/local-20270101210113/runs/101", "summary": "checks-failed at ec0832049487, seen in github/delivery/d-test-1"}]}},
+    {"at": "2027-01-02T04:04:26.955996695Z", "event": {"kind": "dispatched", "nodeKey": "thing", "stepId": "implement", "task": {"adapterId": "local-subagent", "id": "-"}, "role": "implementer", "model": "sonnet", "round": 1, "generation": 0}},
+    {"at": "2027-01-02T04:04:28.002922495Z", "event": {"kind": "exited", "nodeKey": "thing", "stepId": "implement", "exit": "done", "artifacts": [], "spend": {"wallClockMs": 10}}},
+    {"at": "2027-01-02T04:04:30.076180404Z", "event": {"kind": "check", "nodeKey": "thing", "stepId": "validate", "pass": true, "detail": "true -> 0 (0s)", "ms": 7}},
+    {"at": "2027-01-02T04:04:31.116671116Z", "event": {"kind": "gate-parked", "nodeKey": "thing", "stepId": "merge"}},
+    {"at": "2027-01-02T04:05:06.385596972Z", "event": {"kind": "gate-rejected", "nodeKey": "thing", "stepId": "merge", "summary": "branch work/thing of percheron-proof/local-20270101210113: a review asks for changes", "by": {"kind": "actor", "id": "controller/controller-wppz2jvf"}, "evidence": [{"kind": "report", "ref": "https://github.com/percheron-proof/local-20270101210113/pull/1#pullrequestreview-9001", "summary": "changes-requested at 500b5bda74b5, seen in github/delivery/d-review-1"}]}},
+    {"at": "2027-01-02T04:05:07.451675541Z", "event": {"kind": "dispatched", "nodeKey": "thing", "stepId": "implement", "task": {"adapterId": "local-subagent", "id": "-"}, "role": "implementer", "model": "sonnet", "round": 2, "generation": 0}},
+    {"at": "2027-01-02T04:05:08.494104986Z", "event": {"kind": "exited", "nodeKey": "thing", "stepId": "implement", "exit": "done", "artifacts": [], "spend": {"wallClockMs": 10}}},
+    {"at": "2027-01-02T04:05:10.565233417Z", "event": {"kind": "check", "nodeKey": "thing", "stepId": "validate", "pass": true, "detail": "true -> 0 (0s)", "ms": 7}},
+    {"at": "2027-01-02T04:05:11.603949660Z", "event": {"kind": "gate-parked", "nodeKey": "thing", "stepId": "merge"}},
+    {"at": "2027-01-02T04:05:32.238432970Z", "event": {"kind": "gate-cleared", "nodeKey": "thing", "stepId": "merge", "evidence": [{"kind": "report", "ref": "https://github.com/percheron-proof/local-20270101210113/pull/1", "summary": "percheron-proof/local-20270101210113#1 merged (as cccccccccccc, head 835607a764f3), seen 2027-01-02T04:05:31.815344503Z in github/delivery/d-merge-1"}]}}
+  ]
+}

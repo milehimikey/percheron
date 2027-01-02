@@ -150,9 +150,12 @@ class GithubTranslator(
      * `completed` for the same name and commit, and the newer one is the
      * check's standing.
      *
-     * GitHub lists the pull requests whose head is the commit, and only those
-     * in the repository itself: for a push to a fork the list is empty and
-     * the branch is null, and then the fact is found by its commit alone.
+     * GitHub lists the pull requests of the run's branch, and only those in
+     * the repository itself: for a push to a fork the list is empty and the
+     * branch is null, and then the fact is found by its commit alone. A run
+     * that finishes after its branch has moved on is found by its commit
+     * alone too, so whoever asks about the pull request or the branch is
+     * told only about the commit it is on.
      */
     private fun checkRunCompleted(payload: JsonNode, repo: String, delivery: Delivery): List<TranslatedFact> {
         if (payload["action"]?.asText() != "completed") return emptyList()
@@ -163,8 +166,9 @@ class GithubTranslator(
         val runId = run["id"]?.takeIf { it.isIntegralNumber }?.asLong() ?: return emptyList()
         val headSha = sha(run["head_sha"]) ?: return emptyList()
         val branch = branchName(run["check_suite"]?.get("head_branch"))
+        val listed = run["pull_requests"]?.takeIf { it.isArray }?.toList() ?: emptyList()
         val pulls =
-            (run["pull_requests"]?.takeIf { it.isArray }?.toList() ?: emptyList())
+            listed
                 .filter { sha(it["head"]?.get("sha")) == headSha }
                 .mapNotNull { it["number"]?.takeIf { n -> n.isIntegralNumber }?.asLong() }
                 .distinct()
@@ -180,7 +184,9 @@ class GithubTranslator(
         run["app"]?.get("slug")?.asText()?.takeIf { SLUG.matches(it) }?.let { attributes.put("app", it) }
         branch?.let { attributes.put("branch", it) }
         if (pulls.isNotEmpty()) attributes.put("pulls", pulls.joinToString(","))
-        val subjects = listOf(id) + pulls.map { "github/$repo/pull/$it" } + listOfNotNull(branch?.let { "github/$repo/branch/$it" })
+        // Pull requests are listed and none is on this commit: the branch has moved on, and this run is about what it was.
+        val current = listed.isEmpty() || pulls.isNotEmpty()
+        val subjects = listOf(id) + pulls.map { "github/$repo/pull/$it" } + listOfNotNull(branch?.takeIf { current }?.let { "github/$repo/branch/$it" })
         return listOf(TranslatedFact(subjects, event))
     }
 

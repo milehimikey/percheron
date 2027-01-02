@@ -644,9 +644,18 @@ class GraphTranslator {
         val key = subject.text("id") ?: return
         val fact = ev.text("fact") ?: return
         val attrs = ev["attributes"]
-        val props = mutableMapOf<String, Any?>("state" to fact, "stateAt" to e.at.toString())
-        // Attributes are typed, bounded fields the translator copied out; they become properties as they are.
-        attrs?.properties()?.forEach { (k, v) -> if (ATTRIBUTE.matches(k)) props[k] = v.asText() }
+        // What a thing's state is, is said by the facts that end or settle it: a pull request is merged or closed.
+        // A review and a check run are things that happened to it. A review is kept as the pull request's latest
+        // review; a check run is one of several on a commit, so it is an event about the commit and nothing more.
+        val props =
+            when (fact) {
+                in REVIEW_FACTS -> mutableMapOf<String, Any?>("review" to fact, "reviewAt" to e.at.toString())
+                in CHECK_FACTS -> mutableMapOf()
+                else -> mutableMapOf<String, Any?>("state" to fact, "stateAt" to e.at.toString()).also { state ->
+                    // Attributes are typed, bounded fields the translator copied out; they become properties as they are.
+                    attrs?.properties()?.forEach { (k, v) -> if (ATTRIBUTE.matches(k)) state[k] = v.asText() }
+                }
+            }
         node(label, key, props, out)
         val eventKey = e.position.toString()
         node(Labels.EVENT, eventKey, mapOf("kind" to "fact-observed", "fact" to fact, "at" to e.at.toString(), "position" to e.position, "summary" to "$fact: $key"), out)
@@ -729,6 +738,8 @@ class GraphTranslator {
         /** `slices/my-account.md:101`: a file and a line. */
         private val CITE = Regex("^\\s*([\\w./-]+\\.[A-Za-z0-9]+):(\\d+)")
         private val ATTRIBUTE = Regex("[A-Za-z][A-Za-z0-9]{0,39}")
+        private val REVIEW_FACTS = setOf("changes-requested", "approved", "review-dismissed")
+        private val CHECK_FACTS = setOf("checks-passed", "checks-failed")
         private val PULL_URL = Regex("^https://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\\d+)/?$")
 
         /** The newest run of a step on a work item, open or not. */

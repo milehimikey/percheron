@@ -231,7 +231,8 @@ $ percheron run engagements/percheron-scale-2026-10.yaml 2>&1 | tee -a .perchero
 The controller now loops. On every tick it looks at each node, dispatches the ones that
 may start, collects the tasks and checks that have finished, routes, and sleeps for the
 poll interval, five seconds by default. It stops when every node is terminal or only parked
-gates remain, and exits 1 if any node escalated. Run it in a terminal you can leave open,
+gates remain, and exits 1 if any node escalated. (A gate that sets `failedOn` keeps it
+running while a node is parked there; see [Operations](operations.md).) Run it in a terminal you can leave open,
 or under a process manager. The log goes to standard error with a timestamp per line.
 
 You will see lines like these for one node:

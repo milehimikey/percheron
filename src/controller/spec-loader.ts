@@ -55,6 +55,7 @@ import type {
   StepSpec,
 } from "./spec.js";
 import { isBuiltInGate } from "./spec.js";
+import type { GateFailedOn } from "../contracts/ledger.js";
 import { SYMBOL_LANGUAGES } from "../symbols.js";
 import { ACCEPTABLE_GUARANTEES } from "../contracts/adapter.js";
 import { declaredGuarantees } from "../adapters/declared.js";
@@ -673,6 +674,37 @@ export function validateSpecDocument(doc: unknown, opts: { baseDir: string }): S
   return { ok: true, issues: ctx.issues, spec, ...(guarantees ? { guarantees } : {}) };
 }
 
+/**
+ * `acceptance.failedOn`: what the forge can say that refuses the work at this
+ * gate. Null when it is wrong (reported), so the step is not built.
+ */
+function parseFailedOn(ctx: Ctx, path: string, raw: unknown, observer: unknown): GateFailedOn | null {
+  if (observer !== "pr-merged") {
+    ctx.error(path, `only the \`pr-merged\` observer reads what the forge reports, and this gate's observer is ${JSON.stringify(observer)}`, "Use `observer: pr-merged`, or leave `failedOn` out.");
+    return null;
+  }
+  if (!ctx.only(path, raw, ["checks", "reviews"])) return null;
+  const out: GateFailedOn = {};
+  let ok = true;
+  const checks = raw["checks"];
+  if (checks === "all") out.checks = "all";
+  else if (Array.isArray(checks) && checks.length > 0 && checks.every((c) => isStr(c) && c.trim() === c && c.length > 0 && c.length <= 255) && new Set(checks).size === checks.length) out.checks = checks as string[];
+  else if (checks !== undefined) {
+    ctx.error(`${path}.checks`, "must be `all`, or a list of check names with none repeated", "Name each check as the forge shows it on the pull request, such as `[test, lint]`. With a list the gate waits until every one has reported on the head commit; a name the forge never reports leaves the gate waiting for a person.");
+    ok = false;
+  }
+  if (raw["reviews"] === "changes-requested") out.reviews = "changes-requested";
+  else if (raw["reviews"] !== undefined) {
+    ctx.error(`${path}.reviews`, `${JSON.stringify(raw["reviews"])} is not something a review can say here`, "Write `reviews: changes-requested`, or leave the key out.");
+    ok = false;
+  }
+  if (ok && !out.checks && !out.reviews) {
+    ctx.error(path, "names nothing that refuses the work", "Add `checks` (a list of names, or `all`), `reviews: changes-requested`, or both.");
+    ok = false;
+  }
+  return ok ? out : null;
+}
+
 function parseOn<K extends string>(
   ctx: Ctx,
   path: string,
@@ -837,7 +869,7 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
       if (builtIn) {
         // Answered by the controller: there is no candidate to observe and one verdict.
         if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer"])) acceptance = { observer: builtIn, candidateRef: "", verdicts: [builtIn === "sign-off" ? "signed" : "ruled"] };
-      } else if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer", "candidate", "candidateRef", "verdicts"], ["observer", "verdicts"])) {
+      } else if (ctx.only(`${path}.acceptance`, raw["acceptance"], ["observer", "candidate", "candidateRef", "verdicts", "failedOn"], ["observer", "verdicts"])) {
         const a = raw["acceptance"];
         let candidateRef: string | null = null;
         if (isStr(a["candidateRef"])) candidateRef = a["candidateRef"];
@@ -850,7 +882,8 @@ function parseStep(ctx: Ctx, path: string, raw: unknown, config: unknown, roles:
         if (a["observer"] !== undefined && !isStr(a["observer"])) ctx.error(`${path}.acceptance.observer`, "must name a registered AcceptanceObserver", "e.g. `observer: git-merged` — the wake signal is an observed fact, never a chat reply.");
         const verdictsOk = Array.isArray(a["verdicts"]) && a["verdicts"].length > 0 && a["verdicts"].every(isStr);
         if (!verdictsOk && a["verdicts"] !== undefined) ctx.error(`${path}.acceptance.verdicts`, "must be a non-empty list of accepted verdicts", "e.g. `verdicts: [merged]`.");
-        if (candidateRef && isStr(a["observer"]) && verdictsOk) acceptance = { observer: a["observer"], candidateRef, verdicts: a["verdicts"] as string[] };
+        const failedOn = a["failedOn"] === undefined ? undefined : parseFailedOn(ctx, `${path}.acceptance.failedOn`, a["failedOn"], a["observer"]);
+        if (candidateRef && isStr(a["observer"]) && verdictsOk && failedOn !== null) acceptance = { observer: a["observer"], candidateRef, verdicts: a["verdicts"] as string[], ...(failedOn ? { failedOn } : {}) };
       }
       const on = parseOn(ctx, `${path}.on`, raw["on"], ["done", "failed"] as const, false);
       if (!gate || !acceptance || !on) return null;
