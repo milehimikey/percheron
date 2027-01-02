@@ -485,6 +485,9 @@ async function trace(args: string[]): Promise<number> {
   // `--ledger <file>` reads that file ledger under the spec's pipeline, in place of the engagement's own:
   // a copy of a ledger, or one kept as a fixture. Only the spec is loaded then: no provider, no adapter.
   const path = a.text("--ledger");
+  // Settled before the runtime is built: building it changes directory to the spec's, and `--out` is the caller's path.
+  const out = a.text("--out");
+  const dir = out === undefined ? undefined : resolve(out);
   let spec: EngagementSpec;
   let records: LedgerEventRecord[];
   if (path !== undefined) {
@@ -500,7 +503,6 @@ async function trace(args: string[]): Promise<number> {
     records = (await rt.ledger.load()).events;
   }
   const t = traceOf(spec, records);
-  const dir = a.text("--out");
   if (dir !== undefined) {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "TraceRun.tla"), traceModule(t));
@@ -630,7 +632,7 @@ async function replay(args: string[]): Promise<number> {
     return { id, adapter };
   };
   const plain = bindings.length === 1 && repeat === 1;
-  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const stamp = await replayStamp(join(rt.stateDir, "replays"));
   const { comparison, reports } = await replayCompare(rt.spec.pipeline.steps, cases, bindings, adapterFor, {
     stamp,
     dirFor: (c, id) => join(rt.stateDir, "replays", `${c.node}-${c.step}-${id}`),
@@ -680,6 +682,30 @@ async function replay(args: string[]): Promise<number> {
   process.stdout.write(`\nseconds are the agent's run, without the checks. ${bindings.length > 1 ? `seed ${seed}. ` : ""}comparison ${comparisonFile}\n`);
   for (const l of ceilingLines) process.stdout.write(`${l}\n`);
   return failed ? 1 : 0;
+}
+
+/**
+ * The name of one `replay` invocation: the second it began in, which no other
+ * invocation on this state directory has. Every run's id, branch, workspace
+ * and task key start with it, and an adapter hands back the finished task of
+ * a key it has seen. So two invocations with one name would be one run: the
+ * second would start no agent and judge a workspace nothing had worked in.
+ *
+ * The second is taken by making a directory of that name, which only one
+ * process can do. One that finds it taken waits for the next second.
+ */
+async function replayStamp(replaysDir: string): Promise<string> {
+  const taken = join(replaysDir, ".stamps");
+  await mkdir(taken, { recursive: true });
+  for (;;) {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const mine = await mkdir(join(taken, stamp)).then(() => true, (err: NodeJS.ErrnoException) => {
+      if (err.code === "EEXIST") return false;
+      throw err;
+    });
+    if (mine) return stamp;
+    await new Promise((r) => setTimeout(r, 1000 - (Date.now() % 1000) + 5));
+  }
 }
 
 /** A node named twice on one command line is a slip: the second is another node misnamed, or the first pasted again. */
@@ -761,25 +787,62 @@ async function accept(args: string[]): Promise<number> {
 
 const git = promisify(execFile);
 
+/** What git said when it failed, in one line. */
+function gitSaid(err: unknown): string {
+  const e = err as { stderr?: string; message?: string };
+  return (e.stderr?.trim() || e.message || String(err)).split("\n")[0]!.slice(0, 300);
+}
+
 /**
  * A reader of files as a node's work has them now: on the node's branch while
- * that is ahead of this checkout, and in this checkout once the branch has
- * been merged or is gone. Nothing is checked out; `git show` reads the text.
+ * that is ahead of the checkout, and in the checkout once the branch has been
+ * merged or is gone. Nothing is checked out; `git show` reads the text.
+ *
+ * Git runs in `repoRoot`, the repository the engagement works on, and never in
+ * the directory the command was typed in or the spec's: a spec can sit beside
+ * the clone it names (`adapters.<id>.repoRoot`).
+ *
+ * Null is "the repository has no such file there", and only that. Anything
+ * else git could not do (no repository at `repoRoot`, a ref it cannot read)
+ * is thrown: a file that could not be looked for is not a file that is gone.
  */
-function readerFor(branch: string | undefined): (path: string) => Promise<string | null> {
+function readerFor(repoRoot: string, branch: string | undefined): (path: string) => Promise<string | null> {
+  const run = (args: string[]) => git("git", args, { cwd: repoRoot, maxBuffer: 32 * 1024 * 1024 });
+  /** A question git answers with its exit code: 0 yes, 1 no. Anything else is git failing. */
+  const asks = (args: string[]) =>
+    run(args).then(
+      () => true,
+      (err: { code?: unknown }) => {
+        if (err.code === 1) return false;
+        throw new Error(`git ${args[0]} failed in ${repoRoot}: ${gitSaid(err)}`);
+      },
+    );
   let ref: Promise<string> | undefined;
   const settle = async (): Promise<string> => {
     for (const name of branch ? [branch, `origin/${branch}`] : []) {
-      const known = await git("git", ["rev-parse", "--quiet", "--verify", `${name}^{commit}`]).then(() => true, () => false);
-      if (!known) continue;
-      const merged = await git("git", ["merge-base", "--is-ancestor", name, "HEAD"]).then(() => true, () => false);
-      return merged ? "HEAD" : name;
+      if (!(await asks(["rev-parse", "--quiet", "--verify", `${name}^{commit}`]))) continue;
+      return (await asks(["merge-base", "--is-ancestor", name, "HEAD"])) ? "HEAD" : name;
     }
     return "HEAD";
   };
-  return async (path) => {
-    ref ??= settle();
-    return git("git", ["show", `${await ref}:${path}`], { maxBuffer: 32 * 1024 * 1024 }).then((r) => r.stdout, () => null);
+  const texts = new Map<string, Promise<string | null>>();
+  const read = async (path: string): Promise<string | null> => {
+    const at = await (ref ??= settle());
+    // `ls-tree` lists nothing for a path the commit does not have, and fails only when it could not look.
+    const listed = await run(["ls-tree", "--full-tree", "--name-only", at, "--", path]).catch((err) => {
+      throw new Error(`git ls-tree failed in ${repoRoot}: ${gitSaid(err)}`);
+    });
+    if (!listed.stdout.trim()) return null;
+    return run(["show", `${at}:${path}`]).then(
+      (r) => r.stdout,
+      (err) => {
+        throw new Error(`git show ${at}:${path} failed in ${repoRoot}: ${gitSaid(err)}`);
+      },
+    );
+  };
+  return (path) => {
+    if (!texts.has(path)) texts.set(path, read(path));
+    return texts.get(path)!;
   };
 }
 
@@ -794,16 +857,23 @@ async function decisions(args: string[]): Promise<number> {
   const readers = new Map<string, ReturnType<typeof readerFor>>();
   const all: Array<(typeof listed)[number] & { basisNow: BasisCheck[]; stale: boolean }> = [];
   for (const d of listed) {
-    if (!readers.has(d.originNode)) readers.set(d.originNode, readerFor(branches.get(d.originNode)));
+    if (!readers.has(d.originNode)) readers.set(d.originNode, readerFor(rt.repoRoot, branches.get(d.originNode)));
     const basisNow = d.status === "superseded" ? [] : await checkBasis(d.record, readers.get(d.originNode)!);
     all.push({ ...d, basisNow, stale: isStale(basisNow) });
   }
   const waitingNow = all.filter((d) => d.status === "in-force" && !d.orphaned);
   const staleNow = all.filter((d) => d.stale);
   const shown = a.has("--stale") ? staleNow : a.has("--all") ? all : waitingNow;
+  // A basis that could not be read is an error, said once per cause, and the command does not exit 0 on it.
+  const unread = all.flatMap((d) => d.basisNow.filter((b) => b.standing === "unread"));
+  for (const why of new Set(unread.map((b) => b.error ?? "no reason given"))) {
+    const cites = unread.filter((b) => (b.error ?? "no reason given") === why).length;
+    process.stderr.write(`percheron: decisions: ${cites} cited basis line(s) could not be read, so nothing is said about whether they changed: ${why}\n`);
+  }
+  const code = unread.length ? 1 : 0;
   if (a.has("--json")) {
     process.stdout.write(JSON.stringify(shown, null, 2) + "\n");
-    return 0;
+    return code;
   }
   if (a.has("--template")) {
     process.stdout.write(reviewTemplate(rt.spec.name, waitingNow));
@@ -822,12 +892,12 @@ async function decisions(args: string[]): Promise<number> {
         (r.wrongIf ? `  wrong if: ${r.wrongIf}\n` : "") +
         d.basisNow
           .filter((b) => b.standing !== "holds")
-          .map((b) => `  basis ${b.cite}: ${b.standing === "moved" ? "the line is now elsewhere in the file, unchanged" : b.standing === "gone" ? "the file is no longer there" : "the line no longer reads as it did when this was decided"}\n`)
+          .map((b) => `  basis ${b.cite}: ${b.standing === "moved" ? "the line is now elsewhere in the file, unchanged" : b.standing === "gone" ? "the file is no longer there" : b.standing === "unread" ? `could not be read (${b.error ?? "no reason given"})` : "the line no longer reads as it did when this was decided"}\n`)
           .join("") +
         d.rulings.map((u) => `  ruled ${u.outcome} by ${u.ruledBy.id}${u.reason ? `: ${u.reason}` : ""}\n`).join(""),
     );
   }
-  return 0;
+  return code;
 }
 
 type RuleInputs = Parameters<Runtime["controller"]["ruleMany"]>[0];

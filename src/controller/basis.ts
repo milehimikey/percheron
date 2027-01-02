@@ -18,8 +18,11 @@ import { createHash } from "node:crypto";
 
 import type { Citation, DecisionRecord } from "../contracts/decision.js";
 
-/** `holds`: the line reads as it did. `moved`: it reads as it did, on another line. `changed`: the file no longer has it. `gone`: no such file. */
-export type BasisStanding = "holds" | "moved" | "changed" | "gone";
+/**
+ * `holds`: the line reads as it did. `moved`: it reads as it did, on another line. `changed`: the file no longer has it. `gone`: no such file.
+ * `unread`: the file could not be looked for (the reader threw), so nothing is known about the line. It is an error, not a standing, and never stale.
+ */
+export type BasisStanding = "holds" | "moved" | "changed" | "gone" | "unread";
 
 /**
  * The file and line a citation names, when it names one. A URL, a rule id or a section name is not pinned.
@@ -86,15 +89,25 @@ export async function pinBasis(records: DecisionRecord[], read: (path: string) =
 export interface BasisCheck {
   cite: string;
   standing: BasisStanding;
+  /** With `unread`: why the file could not be read. */
+  error?: string;
 }
 
-/** Every pinned citation of a record against the files as `read` gives them now. Unpinned citations are not judged. */
+/**
+ * Every pinned citation of a record against the files as `read` gives them now. Unpinned citations are not judged.
+ * `read` gives null for a file that is not there and throws when it could not look: the first is `gone`, the
+ * second `unread` with what was thrown.
+ */
 export async function checkBasis(record: DecisionRecord, read: (path: string) => Promise<string | null>): Promise<BasisCheck[]> {
   const out: BasisCheck[] = [];
   for (const b of record.basis) {
     const at = b.pin ? citedLine(b.cite) : null;
     if (!at || !b.pin) continue;
-    out.push({ cite: b.cite, standing: standingOf(b.pin, await read(at.path).catch(() => null)) });
+    try {
+      out.push({ cite: b.cite, standing: standingOf(b.pin, await read(at.path)) });
+    } catch (err) {
+      out.push({ cite: b.cite, standing: "unread", error: ((err as Error).message ?? String(err)).split("\n")[0]!.slice(0, 400) });
+    }
   }
   return out;
 }

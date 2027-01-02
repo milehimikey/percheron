@@ -115,7 +115,8 @@ test("a case holds the contract as it read, each brief by hash, the facts, the l
         briefs: [{ ref: "docs/brief.md", sha256: sha("the brief\n") }, { ref: "docs/missing.md", sha256: null }],
         facts: { lastValidateFailure: "T.one failed" },
       },
-      workspace: { branch: "work/n1", base: "main", head: r.head, dirty: false, untracked: [] },
+      // Where the node's workspace was: a replay keeps that path from its own agent.
+      workspace: { branch: "work/n1", base: "main", location: r.dir, head: r.head, dirty: false, untracked: [] },
     } satisfies Omit<DispatchCase, "at">);
   } finally {
     await r.cleanup();
@@ -149,7 +150,7 @@ test("a case from somewhere that is not a repository, with a contract that canno
   try {
     const c = await buildCase(new RepoAdapter(dir), { id: "n1", kind: "worktree", location: dir }, request(dir, { context: { key: "n1", briefRefs: [], facts: {} } }), about);
     assert.deepEqual(c.contract, { ref: join(dir, "contract.md"), sha256: null, content: null });
-    assert.deepEqual(c.workspace, { branch: "work/n1", base: "main", head: null, dirty: false, untracked: [] });
+    assert.deepEqual(c.workspace, { branch: "work/n1", base: "main", location: dir, head: null, dirty: false, untracked: [] });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
