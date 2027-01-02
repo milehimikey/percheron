@@ -45,6 +45,7 @@ findings:                           # the kinds of finding reviewers file; `perc
     - project-rule                  # layout, naming, idiom, a baseline the constitution names
     - test-honesty                  # a test that does not exercise what it cites, or asserts nothing
     - replay-safety                 # redelivery, ordering, a guard a sibling has and this lacks
+    - security                      # a missing or wrong authorization check, a secret in the work, input trusted unchecked
 
 scheduling:                         # G2: no level barriers
   dispatchWhen: upstreamsMerged && ready
