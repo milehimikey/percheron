@@ -92,6 +92,22 @@ export interface AdapterInfo {
    * keeps its workspace, for whoever looks into it.
    */
   releaseWhenDone?: boolean;
+  /**
+   * A workspace need not be a node's own. True when all of this holds, which
+   * is what `percheron replay` stands on (docs/extending.md, "An adapter a
+   * replay can run on"):
+   *  - `provisionWorkspace(key, { branch, base })` takes a key that is no node
+   *    of the engagement and a commit SHA as `base`, and gives a new workspace
+   *    on a new branch at exactly that commit, one per key;
+   *  - `exec` runs in that workspace before any task has, and a file the
+   *    controller wrote (an absolute path on its machine) can be read there;
+   *  - `createTask` runs the agent in `request.workspace`, never in a
+   *    workspace looked up from `request.context.key`;
+   *  - `request.model` is honoured per task;
+   *  - `releaseWorkspace` removes that workspace and leaves its branch.
+   * Undeclared: replay refuses the adapter.
+   */
+  detachedWorkspaces?: boolean;
 }
 
 /**
@@ -185,6 +201,11 @@ export interface TaskResult {
   exit: ExitKind;
   artifacts: Artifact[];
   spend: BudgetSpend;
+  /**
+   * How many turns the run took, where the harness reports it. Absent means
+   * not reported, never zero. Nothing routes on it; a replay prints it.
+   */
+  turns?: number;
   /** Pointer to the raw transcript/log for the evidence archive, if any. */
   transcriptRef?: string;
   /**

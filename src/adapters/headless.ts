@@ -123,7 +123,7 @@ export function headlessArgs(request: TaskRequest, opts: { prompt: string; tools
  * harness stopped it at (named), and what it spent. Null while the output is
  * empty or not yet whole.
  */
-export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"]): Pick<TaskResult, "exit" | "spend" | "violations" | "summary"> | null {
+export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"]): Pick<TaskResult, "exit" | "spend" | "turns" | "violations" | "summary"> | null {
   if (!raw.trim()) return null;
   let doc: Record<string, unknown>;
   try {
@@ -150,5 +150,6 @@ export function parseHeadlessResult(raw: string, limits?: TaskRequest["limits"])
   const spend: TaskResult["spend"] = {};
   if (typeof doc["total_cost_usd"] === "number") spend.usd = doc["total_cost_usd"];
   if (typeof doc["duration_ms"] === "number") spend.wallClockMs = doc["duration_ms"];
-  return { exit, spend, ...(violations.length ? { violations } : {}), ...(summary ? { summary } : {}) };
+  const turns = typeof doc["num_turns"] === "number" ? { turns: doc["num_turns"] } : {};
+  return { exit, spend, ...turns, ...(violations.length ? { violations } : {}), ...(summary ? { summary } : {}) };
 }

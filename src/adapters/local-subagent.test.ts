@@ -264,6 +264,8 @@ test("read-only: the looking tools plus one write rule scoped to the task's own 
   assert.deepEqual(tools, [...READ_ONLY_TOOLS, `Edit(//${artifactsDir.slice(1)}/**)`]);
   assert.equal(argv.includes("--permission-mode"), false, "no acceptEdits for a read-only task");
   assert.deepEqual(a.info().guarantees, { readOnly: "harness", budgetUsd: "harness", maxTurns: "harness", deadline: "harness", cancel: true, workspaceConfinement: "sweep" });
+  // A worktree under any key, at any commit: what a replay stands on.
+  assert.equal(a.info().detachedWorkspaces, true);
   await a.releaseWorkspace(ws);
 });
 

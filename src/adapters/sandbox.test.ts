@@ -186,3 +186,11 @@ test("sandbox: updateBase merges a base that moved into the node's branch and pu
     await adapter.releaseWorkspace(ws);
   }
 });
+
+test("sandbox: does not declare detached workspaces, so replay refuses it", () => {
+  // A node's sandbox is named after the node, and commands run inside it: see docs/extending.md.
+  const driver = { ensure: async () => {}, exec: async () => ({ exitCode: 0, stdout: "", stderr: "", durationMs: 0 }), remove: async () => {} };
+  const info = new SandboxAdapter({ driver, image: "i", repo: "/origin.git", stateDir: "/nowhere" } as unknown as ConstructorParameters<typeof SandboxAdapter>[0]).info();
+  assert.equal(info.id, "sandbox");
+  assert.equal(info.detachedWorkspaces, undefined);
+});

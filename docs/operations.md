@@ -166,9 +166,135 @@ when the replay passed and kept when it did not (`--keep` keeps it either way). 
 `replay/` branch stays in both cases, holding whatever the agent committed; delete it when
 you have looked.
 
-Replay works with the `local-subagent` adapter only. The sandbox and t3 adapters tie a
-task to its node's own workspace. Checks are run once each: `retryUnrelated` is not
-applied, so a flaky test can fail a replay.
+Checks are run once each: `retryUnrelated` is not applied, so a flaky test can fail a
+replay.
+
+### Comparing models on recorded work
+
+Name more than one binding and replay measures them against each other on the same cases:
+
+```
+percheron replay engagement.yaml case-a.json case-b.json --model sonnet,opus --repeat 3
+```
+
+| Flag | Meaning |
+|---|---|
+| `--model <model>[,<model>...]` | Each model is a binding on the adapter the case's role is bound to. May be given more than once. One model alone is the plain replay above. |
+| `--binding <adapter>[/<model>]` | A binding that names its adapter: an id under the spec's `adapters`, whose block there is the adapter's settings. The model is everything after the first slash, in that adapter's own words, so it may hold slashes and colons. Without a model the adapter uses its default. May be given more than once, and alongside `--model`. |
+| `--repeat <n>` | Run every case under every binding `n` times. Default 1. One run says little about a model: agents vary from run to run. |
+| `--max-usd <n>` | A ceiling in dollars over the whole comparison. See below. |
+| `--seed <n>` | The number the order of runs is drawn from. Default: a new one each time, printed and kept in the comparison. Give one to get the same order again. |
+
+Each case under each binding, each time, is one replay as described above, in its own
+workspace and on its own branch (`replay/<node>-<stamp>-b<n>-<binding>-r<repeat>`), with
+its own `report.json`. Runs go one at a time. Within each repeat the order of the bindings
+is shuffled anew for every case, so no binding is always the one that runs first, or
+while the machine is busiest, and the order used is printed and kept.
+
+It costs cases × bindings × repeats agent runs, each capped by its case's own limits.
+Before the first run the log says the worst case: every run at its case's task limit in
+dollars.
+
+`--max-usd <n>` puts a ceiling over all of it, and it fails closed. Before anything is
+started it refuses, with the reason:
+
+- a case whose dollar limit is missing, zero, or not a number. Nothing would bound one
+  run of it. Give the engagement `policy.budgets.perTask.usd` before recording cases you
+  mean to compare;
+- a binding whose adapter does not declare `budgetUsd` as `harness` (see
+  [Guarantees](spec-reference.md#guarantees)). The ceiling rests on no run spending more
+  than its task limit, so it is only offered where the adapter stops a task at that
+  limit. An adapter that checks the limit after the task has ended, or not at all,
+  cannot be run under a ceiling;
+- a first run whose own task limit is over the ceiling.
+
+Then, before each run, what is counted so far plus that run's task limit is compared
+with the ceiling. The first run that could pass it is not started, and neither is any
+run after it. Each is a `not run` row that says the ceiling stopped it, and the command
+exits 1.
+
+What is counted is the spend each run reported, in tenths of a cent, each figure rounded
+up. When what a run spent is not known, it is counted at its task limit, the most it was
+allowed, and the output names the binding as one the ceiling could not be kept for. That
+covers a run that reported no spend, one that reported something that is not a number of
+dollars (negative, `NaN`), and one that went wrong while its agent was running. A zero is
+never assumed.
+
+If what is counted still goes past the ceiling, a run spent more than its task limit:
+the adapter's hold on the limit failed. The output says `THE CEILING WAS PASSED` and by
+how much, the comparison file carries `ceiling.exceededByUsd`, no further run is
+started, and the command exits 1.
+
+The ceiling counts agent spend only: what the checks cost to run is not in it. Without
+`--max-usd` there is no ceiling over the comparison, and a case's limit is only checked
+for being a number.
+
+Every binding is resolved to an adapter before the first run, and a binding whose adapter
+cannot replay stops the comparison there, before anything is spent. Two things can go
+wrong once runs are under way, and the rest go on after either; the command then exits 1:
+
+- A replay **refused** before its agent was dispatched (the case's commit is gone, its
+  patch no longer applies) is a `not run` row that says why. It spent nothing.
+- A run that went wrong **after** its agent was dispatched (the adapter lost the task, a
+  check could not be run) is an `errored` row with the first line of the error. A task
+  still running is cancelled. The workspace is kept, and the log and the row say where.
+  It may have spent: its spend reads `not reported` unless the agent had already exited
+  and said.
+
+### The command line is read strictly
+
+Replay refuses a command line it cannot read, with exit 2, before anything is built or
+run: a flag that is not one of its own, a flag that takes a value and has none (`--max-usd`
+as the last word, or `--model --json`), a value given twice to a flag that takes one, a
+value given to `--keep` or `--json`, and a number that is not one. A value is written
+`--flag value` or `--flag=value`; both work for every flag that takes one. `--seed` is a
+whole number from 0 to 2147483647. A name given both to `--model` and to `--binding` is
+refused, since the two rows could not be told apart: write the adapter's model too,
+`--binding <adapter>/<model>`.
+
+When it is done it prints a table per case, in the order run:
+
+```
+n1/implement  (/repo/.percheron/evidence/n1/checks/case-implement-g0r0.json)
+binding      run  passed  spend         turns         seconds  first failure
+opus         1    passed  $1.84         31            412
+sonnet       1    FAILED  $0.52         40            300      verify: ./gradlew test
+ollama/qwen  1    FAILED  not reported  not reported  95       the agent exited failed
+order run: 1: opus, sonnet, ollama/qwen
+
+seconds are the agent's run, without the checks. seed 1804289383. comparison /repo/.percheron/replays/comparison-20261220101500.json
+```
+
+- **passed** is `passed`, `FAILED`, `no verdict` (nothing to check), `not run` (refused
+  before its agent was dispatched, or stopped by the ceiling) or `errored` (went wrong
+  after its agent was dispatched).
+- **spend** and **turns** are what the adapter reported. `not reported` means the adapter
+  did not say, or said something that is not a number of dollars; it is never printed as
+  0. A `$0.00` is a reported zero.
+- **seconds** is the agent's run alone: the adapter's own figure, or replay's clock from
+  dispatch to exit (to the nearest poll, five seconds) when it gives none.
+- **first failure** is the first check command that failed, or how the agent exited when
+  it did not exit `done`.
+
+`--json` prints the same thing as data, and `<stateDir>/replays/comparison-<stamp>.json`
+keeps it: the seed, the bindings, and per case the order run and one row per run with
+`passed`, `usd`, `turns`, `seconds` (`null` where not reported), `failed`, `why` and the
+path of the run's own report. A row that did not run to its end says which way:
+`refused`, `stopped` (the ceiling) or `errored`, the last with `workspace`. With
+`--max-usd` it also has `ceiling`: the ceiling, the worst case, what was counted, the
+bindings whose spend was not known, how many runs were not started, and `exceededByUsd`
+when the ceiling was passed.
+
+A run of a comparison adds `binding`, `repeat`, `agent.turns` and `agent.seconds` to its
+`report.json`. A plain replay (one binding, once) prints and returns what it always did:
+`--json` is the list of reports, and each report has the keys it had before comparisons
+existed, with or without `--max-usd`.
+
+Replay runs only on an adapter that declares `detachedWorkspaces`, which today is
+`local-subagent`. What that asks of an adapter, and why `sandbox` and `t3` do not meet
+it, is in [extending](extending.md#an-adapter-a-replay-can-run-on). A model of another
+vendor, or a local one, is compared by writing an adapter for it that does and naming it
+with `--binding`.
 
 ## The knobs
 

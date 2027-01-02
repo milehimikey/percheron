@@ -51,7 +51,7 @@ on a local Claude Code process, a cloud session, or a CI job by swapping this la
 | `provisionWorkspace(key, {branch, base})` | Create or reuse the node's workspace. The local adapter cuts a git worktree on the given branch from the given base. |
 | `releaseWorkspace(ws)` | Tear it down. |
 | `createTask(request)` | Start a task. The request carries an idempotency key, the role, the model, the contract path, the node context, the workspace, read-only flag, the artifacts to produce, and limits. A repeated key must return the existing task, running or finished. |
-| `status(ref)` | Report running, or exited with a result: the exit, the artifacts found, spend, and any violations such as a budget hit or a workspace escape. |
+| `status(ref)` | Report running, or exited with a result: the exit, the artifacts found, spend, the number of turns where the harness says, and any violations such as a budget hit or a workspace escape. A figure the harness does not give is left out, never written as zero. |
 | `cancel(ref)` | Stop a task, if `guarantees.cancel` says it can. |
 | `exec(ws, argv, {timeoutMs})` | Run a command in the workspace and return exit code, stdout and stderr. The controller judges; the adapter only locates and executes. |
 | `recordEvidence(key, name, content)` | Optional. File a controller-produced artifact, such as a failing check's full output, with the node's evidence and return a reference. |
@@ -139,6 +139,38 @@ instead of having the slice agent relay it and checking the relay afterwards.
 
 How a spec is held to these is in the spec reference, under
 [Guarantees](spec-reference.md#guarantees).
+
+### An adapter a replay can run on
+
+`percheron replay` runs a recorded dispatch again in a workspace that is not its node's
+own, and under several bindings it compares adapters and models on the same work (see
+[operations](operations.md#running-a-dispatch-again)). A binding is an adapter, with the
+settings its `adapters.<id>` block gives it, and the model it is asked for. Replay
+refuses an adapter unless its `info()` declares `detachedWorkspaces: true`. Declare it
+only when every line here is true of the code:
+
+| What replay does | What the adapter must do |
+|---|---|
+| `provisionWorkspace("replay-<node>-<id>", { branch: "replay/<node>-<id>", base: <commit SHA> })` | Take a key that is no node of the engagement and a full commit SHA as the base, and give a new workspace on a new branch standing at exactly that commit. Replay reads `git rev-parse HEAD` there and refuses the run if it differs. One workspace per key: several replays of the same node exist side by side. |
+| `exec(ws, ["git", "apply", ..., <file>])`, `exec(ws, ["git", ...])`, then each check command | Run commands in that workspace before any task has run there. The patch is a file the controller wrote, named by its absolute path on the controller's machine, so the workspace must be able to read that path. `git` must be there. |
+| `createTask(request)` with `request.workspace` the replay's and `request.context.key` the node's | Run the agent in `request.workspace`. The node's key stays in the context because the contract and the briefs speak of the node; an adapter that finds the workspace from `context.key` runs the agent in the node's own workspace and not the replay's. The contract (`request.contractRef`) and the briefs are the controller's paths, as in any dispatch. |
+| `request.model` differs from one task to the next | Honour it per task. It is in the adapter's own words: whatever the adapter hands its harness as the model. With no model named the adapter uses its default. |
+| `request.limits`, copied from the case | Keep them at the level `guarantees` declares. Under `replay --max-usd` the adapter must declare `budgetUsd: "harness"`, that is, stop a task at its dollar limit: the ceiling over a comparison is built from task limits, and replay refuses a ceiling for an adapter that only checks the limit afterwards or not at all. |
+| `status(ref)` until `exited` | Report `spend.usd`, `spend.wallClockMs` and `turns` when the harness gives them, and leave out the ones it does not. A missing figure is printed as "not reported"; a `0` is printed as a zero. A figure that is not a finite number, zero or more, is read as missing, and under a ceiling a run with no spend figure is counted at its task limit. |
+| `releaseWorkspace(ws)` | Remove that workspace and no other, and leave its branch. |
+
+The adapter must also be one `run.ts` can build from its `adapters.<id>` block without a
+role bound to it: `replay --binding <id>/<model>` builds it besides the roles' own.
+
+`local-subagent` declares it. The others do not, and this is why:
+
+- `sandbox` names a node's sandbox after `request.context.key`, so a replay's task would
+  run in the node's own sandbox. Its `exec` runs inside the sandbox, which cannot read the
+  patch file on the controller's disk. And it clones from the remote, so the commit a case
+  stood at is there only if it was pushed.
+- `t3` has no workspace until the node's first writing step has run: `provisionWorkspace`
+  records a slice and returns no location. There is nowhere to apply the patch or to check
+  the commit, the thread is the node's, and T3 reports no spend.
 
 ### A sandbox provider
 
