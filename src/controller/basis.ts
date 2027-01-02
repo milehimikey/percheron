@@ -21,14 +21,19 @@ import type { Citation, DecisionRecord } from "../contracts/decision.js";
 /** `holds`: the line reads as it did. `moved`: it reads as it did, on another line. `changed`: the file no longer has it. `gone`: no such file. */
 export type BasisStanding = "holds" | "moved" | "changed" | "gone";
 
-/** The file and line a citation names, when it names one. A URL, a rule id or a section name is not pinned. */
+/**
+ * The file and line a citation names, when it names one. A URL, a rule id or a section name is not pinned.
+ * A single word before the colon is a file when it has an extension (`constitution.md:40`) and a rule id
+ * when it has none (`rule:12`), so a file in the repository root with no extension (`Makefile:3`) is not pinned.
+ */
 export function citedLine(cite: string): { path: string; line: number } | null {
   const m = /^\s*([^\s:][^\s:]*):(\d+)(?:[-:]\d+)?\s*$/.exec(cite);
   if (!m) return null;
   const path = m[1]!;
   const line = Number(m[2]);
   // A path inside the workspace and nowhere else: what is read here is hashed onto the ledger.
-  if (path.startsWith("/") || path.split("/").includes("..") || /^[a-z][a-z0-9+.-]*$/i.test(path) || line < 1) return null;
+  if (path.startsWith("/") || path.split("/").includes("..") || line < 1) return null;
+  if (!path.includes("/") && !/[^.]\.[A-Za-z0-9]+$/.test(path)) return null;
   return { path, line };
 }
 
