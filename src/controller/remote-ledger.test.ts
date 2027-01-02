@@ -119,7 +119,7 @@ test("facts: a fork's check run and a commit status reach the gate by the head c
   const head = createHmac("sha256", "head").update(String(n)).digest("hex").slice(0, 40);
   const prUrl = `https://github.com/${repo}/pull/${n}`;
   const observer = new PrMergedObserver(new RemoteFacts(url!), { repo });
-  const gate = (checks: string[] | "all") => ({ candidate: prUrl, verdicts: ["merged"], evidenceRef: "", failedOn: { checks } });
+  const gate = (checks: string[] | "all", statuses?: string[] | "all") => ({ candidate: prUrl, verdicts: ["merged"], evidenceRef: "", failedOn: { ...(checks.length ? { checks } : {}), ...(statuses ? { statuses } : {}) } });
   // The shapes are the ones in server/src/test/resources/github, cut down to the fields the service reads.
   const opened = JSON.stringify({
     action: "opened",
@@ -147,10 +147,15 @@ test("facts: a fork's check run and a commit status reach the gate by the head c
 
   // A status, named by its context. Pending says nothing; a failure refuses; a newer success withdraws it.
   assert.deepEqual((await deliver(status(n, "pending", "2027-01-01T10:01:00Z"), { id: `status-pending-${n}`, event: "status" })).body, { recorded: 0 });
-  assert.equal((await observer.check(gate(["ci/jenkins"]))).refused, undefined);
+  assert.equal((await observer.check(gate([], ["ci/jenkins"]))).refused, undefined);
   assert.deepEqual((await deliver(status(n + 1, "failure", "2027-01-01T10:02:00Z"), { id: `status-failed-${n}`, event: "status" })).body, { recorded: 1 });
-  assert.deepEqual((await observer.check(gate(["ci/jenkins"]))).refused?.facts, [`github/delivery/${guid(`status-failed-${n}`)}`]);
-  assert.equal((await observer.check(gate(["test", "ci/jenkins"]))).refused?.facts.length, 2, "a check run and a status in one list");
+  assert.deepEqual((await observer.check(gate([], ["ci/jenkins"]))).refused?.facts, [`github/delivery/${guid(`status-failed-${n}`)}`]);
+  assert.equal((await observer.check(gate(["test"], ["ci/jenkins"]))).refused?.facts.length, 2, "a check run and a status, each in its own list");
+  assert.equal((await observer.check(gate(["ci/jenkins"]))).refused, undefined, "the status is not a check run: named as one, it has not reported");
+  // A status under the check run's name says it passed. Anyone who can write to the repository can set one; the failed run stands.
+  assert.deepEqual((await deliver(status(n + 5, "success", "2027-01-01T10:03:00Z").replace('"ci/jenkins"', '"test"'), { id: `status-override-${n}`, event: "status" })).body, { recorded: 1 });
+  assert.deepEqual((await observer.check(gate(["test"]))).refused?.facts, [`github/delivery/${guid(`fork-run-${n}`)}`], "a status cannot stand in for a check run of its name");
+  assert.equal((await observer.check(gate("all", "all"))).refused?.facts.length, 2);
 
   // The check is run again and passes; then the first run's delivery is sent again, and an older failure arrives for the first time.
   assert.deepEqual((await deliver(run(n + 1, "success", "2027-01-01T10:10:00Z"), { id: `fork-rerun-${n}`, event: "check_run" })).body, { recorded: 1 });

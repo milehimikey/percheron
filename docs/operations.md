@@ -1065,8 +1065,9 @@ was merged. Set it up once per repository.
    `https://<where the service is reachable>/v1/webhooks/github`, the content type is
    `application/json`, the secret is the one from step 1, and the only event needed is
    "Pull requests". A gate that the forge can also refuse (below) needs "Check runs",
-   "Statuses" and "Pull request reviews" as well. "Statuses" is for CI that reports
-   through commit statuses (Jenkins, some hosted services); leave it out if none does.
+   "Statuses" and "Pull request reviews" as well. "Statuses" is for a gate that sets
+   `failedOn.statuses`, for CI that reports through commit statuses (Jenkins, some
+   hosted services); leave it out if no gate does.
 3. In the spec, name the observer on the gate and say which repository it is:
 
    ```yaml
@@ -1127,40 +1128,75 @@ what the forge reported take the gate's `failed` route by itself:
   on: { done: node-done, failed: implement }
 ```
 
+Where some CI reports through commit statuses, those are named in a list of their own:
+`failedOn: { checks: [test, lint], statuses: [continuous-integration/jenkins/pr-merge] }`.
+
 A gate without `failedOn` behaves as it did before the key existed. The rules about check
 runs and reviews are the owner's rulings of 2027-01-01. What is said here about commit
 statuses, about deliveries that arrive late, and about finding checks by the head commit
-was added on 2027-01-02 to apply those rulings to them, and is the owner's to overrule:
+was added on 2027-01-02 to apply those rulings to them, and is the owner's to overrule.
+That a check run and a commit status are kept apart is the owner's ruling of 2027-01-02:
 
-- **Which checks count.** The ones named, by the name the forge shows on the pull request
-  (for GitHub Actions, the job's name). `checks: all` counts every check of the commit. A
-  check is a check run or a commit status, which is how older CI reports. A status is
-  named by its context, written exactly as the forge shows it
-  (`continuous-integration/jenkins/pr-merge`), and is compared by hash as a check run's
-  name is. A check run and a status under one name are one check, and the newer report
-  stands.
-- **When a named list decides.** Not until every named check has reported on the head
-  commit. Then, if any failed, the node is sent back once and is told all of them, so one
-  round of work answers every failure. A named check that never reports (a workflow
-  limited to some paths, a misspelt name) leaves the gate waiting for a merge or a person,
-  as a gate without `failedOn` waits.
-- **When `all` decides.** At the first check that fails. There is no knowing when the
-  last check of a commit has reported: on a repository with apps installed, some check
-  suites stay queued for ever.
+- **Which checks count.** There are two kinds of report on a commit, and each has its
+  own key. `checks` counts check runs, by the name the forge shows on the pull request
+  (for GitHub Actions, the job's name). `statuses` counts commit statuses, which is how
+  older CI reports, by the context the forge shows
+  (`continuous-integration/jenkins/pr-merge`). Both are compared by hash. A check run's
+  name is compared exactly, case included. A status context is compared without regard
+  to case, because GitHub compares it so (its REST documentation says of `context`,
+  "This field is case-insensitive"): `ci/jenkins` failed and then `CI/Jenkins` passed is
+  one context that passed, and a spec may name it in either case, once. GitHub's
+  documentation does not say that the case of a check run's name is ignored, so two
+  check runs whose names differ only in case are two checks. Under either key, `all`
+  counts every report of that kind on the commit.
+- **A check run and a status are never one check.** Only an app can make a check run;
+  any user who can write to the repository can set a status, under any context. So a
+  report counts only under its own key. A status is not read for a name under `checks`,
+  and a check run is not read for a context under `statuses`: it neither passes it,
+  fails it, nor counts as its having reported. A status `build: success` set after a
+  check run `build` failed changes nothing, and the gate is refused. The same name under
+  both keys is two things, and both must report. The service marks each fact with the
+  kind (`report: check-run` or `report: status`), chosen by which event the delivery
+  was; a check fact that does not say counts under neither key, and does not hide a
+  copy of the same report that does say.
+- **An older ledger service.** A service from before 2027-01-02 writes no `report` on
+  its facts. A controller of this version reading them counts no check run and no
+  status, so a gate with `checks` or `statuses` is never refused by them and stays
+  parked for a merge or a person; `reviews` is unaffected. Upgrade the service before
+  the controller. Check facts such a service already recorded stay uncounted after the
+  upgrade; a check that is run again is counted. A status context with capital letters
+  recorded before contexts were folded no longer matches its name in a spec, and under
+  `statuses: all` stands apart from newer reports of the same context until the pull
+  request's head moves. Both exist only in development stores.
+- **When named lists decide.** Not until every named check run and every named status
+  has reported on the head commit. Then, if any failed, the node is sent back once and is
+  told all of them, so one round of work answers every failure. A named one that never
+  reports (a workflow limited to some paths, a misspelt name, a status named under
+  `checks` or a check run under `statuses`) leaves the gate waiting for a merge or a
+  person, as a gate without `failedOn` waits.
+- **When `all` decides.** At the first report of that kind that fails. There is no
+  knowing when the last check of a commit has reported: on a repository with apps
+  installed, some check suites stay queued for ever. `all` is per key: `checks: all` is
+  refused by a failed check run and never by a failed status, unless `statuses` is set
+  too, and the reverse. With names under one key and `all` under the other, the `all`
+  side does not wait for the names: its first failure sends the node back, and the named
+  ones send it back again when all of them have reported and one failed.
 - **Which result of a check.** A check run concluded `failure`, `timed_out` or
   `startup_failure` failed. `success`, `neutral` and `skipped` passed. `cancelled`,
   `stale` and `action_required` say nothing about the work and are ignored. A status
   reported `failure` or `error` failed and `success` passed. `pending` is a report still
   to come and is ignored, so a status that failed and is being run again still stands as
   failed until the new result arrives.
-- **A check that is run again.** It stands as its newest run on the head commit says.
+- **A check that is run again.** It stands as its newest report of the same kind on
+  the head commit says.
   Newest is by when the run finished, not by when its delivery arrived. For a status that
   time is the forge's. For a check run it is the time the app or workflow that made the
   run wrote, so it is believed only up to the moment the service recorded the delivery: a
   run dated in the future counts as finished when it was recorded, and a real failure
   after it stands. Two reports of the same moment stand in the order they were recorded.
-  Anyone who can write checks or statuses on the repository can still report a pass under
-  a check's name; see "Who can report a check" in
+  An app or a workflow that can write check runs can still report a pass under a check
+  run's name, and a user who can set statuses under a status's context; see "Who can
+  report a check" in
   [Enterprise options](enterprise-options.md). One
   that failed, was run again and passed before the controller looked does nothing. Once
   the node has been sent back it stays sent back; a pass that arrives later does not call
@@ -1181,7 +1217,15 @@ was added on 2027-01-02 to apply those rulings to them, and is the owner's to ov
   recorded between the two. A node that is parked
   again with the same failure standing waits; a new failure, or a new request for
   changes, sends it back again. `guards.maxRounds` bounds the loop, and the no-progress
-  guard stops a node whose workspace did not change between two refusals.
+  guard stops a node whose workspace did not change between two refusals. A node keeps
+  track of up to 200 reports it was sent back on and forgets none, and a refusal acts
+  on no more new failures than there is room for. So where more failures stand than
+  that (under `all`, anyone who can set statuses can post hundreds), the node is sent
+  back once on as many as fit, the gate's summary says how many more were not acted on,
+  and those never send it back. Once a node has been sent back on 200 reports the forge
+  no longer refuses it, and a person does, with `percheron reject`. An agent is given at
+  most 20 links for the checks and 20 for the reviews; the ledger's evidence has every
+  one.
 - **A merge outranks both.** A pull request that was merged clears the gate whatever its
   checks said.
 

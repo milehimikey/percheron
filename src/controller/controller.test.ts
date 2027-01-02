@@ -14,7 +14,7 @@ import type { EngagementSpec } from "./spec.js";
 
 import type { Precedent } from "../contracts/decision.js";
 import { flakyTests } from "./flakes.js";
-import { PrMergedObserver, checkId } from "../observers/pr-merged.js";
+import { PrMergedObserver, checkId, statusId } from "../observers/pr-merged.js";
 import { scorecard } from "./scorecard.js";
 
 class MemLedger implements Ledger {
@@ -1650,7 +1650,7 @@ test("failedOn: a failed check sends the node back with nobody acting, tells the
   const ran = (passed: boolean, head: string) => {
     n += 1;
     const at = new Date().toISOString();
-    facts.push({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: `github/acme/widgets/commit/${head}` }, fact: passed ? "checks-passed" : "checks-failed", source: { ref: { kind: "source", id: `github/delivery/d${n}` }, system: "github", uri: `https://github.com/acme/widgets/runs/${n}`, sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: head, checkSha256: checkId("test"), runId: String(n) } } });
+    facts.push({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: `github/acme/widgets/commit/${head}` }, fact: passed ? "checks-passed" : "checks-failed", source: { ref: { kind: "source", id: `github/delivery/d${n}` }, system: "github", uri: `https://github.com/acme/widgets/runs/${n}`, sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: head, report: "check-run", checkSha256: checkId("test"), runId: String(n) } } });
   };
   const ledger = new MemLedger();
   const observer = new PrMergedObserver({ facts: async () => facts });
@@ -1682,6 +1682,40 @@ test("failedOn: a failed check sends the node back with nobody acting, tells the
   const card = scorecard({ events: ledger.events, states: [...ledger.nodes.values()], nodes: [{ key: "n1" }] });
   assert.deepEqual(card.nodes[0]!.touches, { gates: 1, rulings: 0, reopens: 0, rejects: 0, overrules: 0 }, "a person merged, and did nothing else");
   assert.equal(card.nodes[0]!.sentBack, 1);
+});
+
+test("failedOn: more standing failures than a node keeps track of send it back once, and not again with nothing new", async () => {
+  const withBranch: Provider<unknown> = { ...provider, deriveGraph: async () => ({ nodes: [{ key: "n1", title: "Node one", dependsOn: [], meta: { branch: "work/n1" } }], derivedFrom: { id: "fake", version: "0" } }) };
+  const adapter = new ScriptedAdapter([done(0.1), done(0.1), done(0.1)]) as ScriptedAdapter & { openPullRequest: NonNullable<Adapter["openPullRequest"]> };
+  adapter.openPullRequest = async () => "https://github.com/acme/widgets/pull/7";
+  const s = spec(undefined);
+  s.pipeline.steps = [
+    { id: "implement", kind: "agent", role: "implementer", contractRef: "r.md", produces: ["report"], on: { done: "merge", failed: "escalate" } },
+    { id: "merge", kind: "human", gate: { summary: "merge it" }, acceptance: { observer: "pr-merged", candidateRef: "pr", verdicts: ["merged"], failedOn: { statuses: "all" } }, on: { done: "node-done", failed: "implement" } },
+  ];
+  // Anyone who can write to the repository can set a status under any context: 201 of them, each failed, on the head commit.
+  const head = "a".repeat(40);
+  const at = new Date().toISOString();
+  const facts: LedgerEventRecord[] = Array.from({ length: 201 }, (_, i) => ({
+    at,
+    event: { kind: "fact-observed", subject: { kind: "commit", id: `github/acme/widgets/commit/${head}` }, fact: "checks-failed", source: { ref: { kind: "source", id: `github/delivery/s${i}` }, system: "github", uri: `https://github.com/acme/widgets/commit/${head}`, sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: head, report: "status", checkSha256: statusId(`junk/${i}`), statusId: String(i) } },
+  }));
+  const ledger = new MemLedger();
+  const c = new Controller(s, { provider: withBranch, adapters: { fake: adapter }, observers: { "pr-merged": new PrMergedObserver({ facts: async () => facts }) }, ledger, log: () => {} });
+  await c.plan();
+  for (let i = 0; i < 6; i++) await c.tick();
+  const refusals = () => ledger.events.map((e) => e.event).filter((e) => e.kind === "gate-rejected");
+  assert.equal(refusals().length, 1);
+  const refusal = refusals()[0]!;
+  assert.equal(refusal.kind === "gate-rejected" && refusal.summary, "https://github.com/acme/widgets/pull/7: 200 commit statuses failed on aaaaaaaaaaaa; 1 more not acted on");
+  for (let i = 0; i < 8; i++) await c.tick();
+  assert.deepEqual((await c.summary()).parked, ["n1"], "parked again, with nothing new");
+  assert.equal(refusals().length, 1, "no report sends the node back a second time, and the one there was no room for sends it back never");
+  assert.equal(adapter.requests.length, 2);
+  // The forge no longer refuses this node; a merge still clears its gate.
+  facts.push({ at: new Date().toISOString(), event: { kind: "fact-observed", subject: { kind: "pullRequest", id: "github/acme/widgets/pull/7" }, fact: "merged", source: { ref: { kind: "source", id: "github/delivery/m" }, system: "github", uri: "https://github.com/acme/widgets/pull/7", sha256: "0".repeat(64), retrievedAt: "" }, attributes: {} } });
+  for (let i = 0; i < 2; i++) await c.tick();
+  assert.deepEqual((await c.summary()).done, ["n1"]);
 });
 
 test("failedOn: a gate whose spec does not set it stays parked whatever the forge reported, and a refusal with no route stops for a person", async () => {
@@ -1721,7 +1755,7 @@ test("failedOn: a run stays up while a node is parked at a gate the forge can re
     return s;
   };
   const at = "2999-01-01T00:00:00.000Z";
-  const fact = (what: string, id: string): LedgerEventRecord => ({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: "c" }, fact: what, source: { ref: { kind: "source", id }, system: "github", uri: "https://github.com/acme/widgets/runs/1", sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: "a".repeat(40), runId: id } } });
+  const fact = (what: string, id: string): LedgerEventRecord => ({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: "c" }, fact: what, source: { ref: { kind: "source", id }, system: "github", uri: "https://github.com/acme/widgets/runs/1", sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: "a".repeat(40), report: "check-run", runId: id } } });
   // The forge says nothing for a while, then a check fails, and later the pull request is merged.
   const forge = () => {
     let asked = 0;
