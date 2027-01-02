@@ -232,3 +232,19 @@ test("cli replay: the agent is told the replay's branch and workspace, never the
   assert.match(plain.stdout, /2 thing\(s\) not as they were/);
   assert.match(plain.stdout, /\n  not as it was: the fact `branch` named the node's branch impl\/n1: the replayed agent is given the replay's own in its place \(replay\/n1-\d{14}\)\n/);
 });
+
+test("cli replay: two replays of one case begun in the same second are two runs, each with its own agent, branch and workspace", async () => {
+  // A replay is named by the second it began in. Two of one case in one second had one name, so the second was handed
+  // the first's finished task and no agent ran for it: its checks then ran on a workspace nothing had worked in.
+  // A runner on which the stand-in agent exits at once puts two replays that follow each other in one second; two
+  // begun together are in one second anywhere.
+  const before = await agentsStarted();
+  const both = await Promise.all([cli("engagement.yaml", caseFile, "--json"), cli("engagement.yaml", caseFile, "--json")]);
+  for (const got of both) assert.equal(got.code, 0, got.stderr);
+  assert.equal((await agentsStarted()) - before, 2, "an agent ran for each");
+  const reports = both.map((got) => (JSON.parse(got.stdout) as Array<{ replay: string; passed: boolean; workspace: { branch: string } }>)[0]!);
+  assert.deepEqual(reports.map((r) => r.passed), [true, true]);
+  assert.notEqual(reports[0]!.replay, reports[1]!.replay);
+  assert.notEqual(reports[0]!.workspace.branch, reports[1]!.workspace.branch);
+  for (const r of reports) assert.match(r.replay, /^\d{14}$/, "named as before, by a second");
+});

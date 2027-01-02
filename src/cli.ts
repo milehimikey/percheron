@@ -632,7 +632,7 @@ async function replay(args: string[]): Promise<number> {
     return { id, adapter };
   };
   const plain = bindings.length === 1 && repeat === 1;
-  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const stamp = await replayStamp(join(rt.stateDir, "replays"));
   const { comparison, reports } = await replayCompare(rt.spec.pipeline.steps, cases, bindings, adapterFor, {
     stamp,
     dirFor: (c, id) => join(rt.stateDir, "replays", `${c.node}-${c.step}-${id}`),
@@ -682,6 +682,30 @@ async function replay(args: string[]): Promise<number> {
   process.stdout.write(`\nseconds are the agent's run, without the checks. ${bindings.length > 1 ? `seed ${seed}. ` : ""}comparison ${comparisonFile}\n`);
   for (const l of ceilingLines) process.stdout.write(`${l}\n`);
   return failed ? 1 : 0;
+}
+
+/**
+ * The name of one `replay` invocation: the second it began in, which no other
+ * invocation on this state directory has. Every run's id, branch, workspace
+ * and task key start with it, and an adapter hands back the finished task of
+ * a key it has seen. So two invocations with one name would be one run: the
+ * second would start no agent and judge a workspace nothing had worked in.
+ *
+ * The second is taken by making a directory of that name, which only one
+ * process can do. One that finds it taken waits for the next second.
+ */
+async function replayStamp(replaysDir: string): Promise<string> {
+  const taken = join(replaysDir, ".stamps");
+  await mkdir(taken, { recursive: true });
+  for (;;) {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const mine = await mkdir(join(taken, stamp)).then(() => true, (err: NodeJS.ErrnoException) => {
+      if (err.code === "EEXIST") return false;
+      throw err;
+    });
+    if (mine) return stamp;
+    await new Promise((r) => setTimeout(r, 1000 - (Date.now() % 1000) + 5));
+  }
 }
 
 /** A node named twice on one command line is a slip: the second is another node misnamed, or the first pasted again. */

@@ -210,6 +210,12 @@ it there. The replay's workspace is a worktree of the same repository, so the no
 branch is still a ref the agent's git can see; what the replay takes away is every
 instruction that names it.
 
+The stamp is the second the command began in, and no two commands on one state directory
+share one: a `replay` begun in a second another has taken waits for the next. A run is
+named by it throughout (branch, workspace, task), and an adapter hands back the finished
+task of a name it has seen, so a shared stamp would start no agent. The seconds taken are
+kept as empty directories under `<stateDir>/replays/.stamps/`.
+
 Each replay leaves `<stateDir>/replays/<node>-<step>-<stamp>/` with `report.json`, the
 contract as recorded, the patch, and the full output of a failing check. The agent's own
 artifacts land with the node's evidence, in a folder of their own. The workspace is removed
