@@ -110,6 +110,8 @@ class GraphProjectionTest {
                 listOf(
                     FACT to """{"kind":"fact-observed","subject":{"kind":"pullRequest","id":"github/acme/shed/pull/7","version":"abc"},"fact":"changes-requested",$source,"attributes":{"repo":"acme/shed","number":"7","branch":"b/my-account","base":"main","headSha":"0ld","reviewId":"11","reviewer":"ann"}}""",
                     FACT to """{"kind":"fact-observed","subject":{"kind":"commit","id":"github/acme/shed/commit/abc","version":"abc"},"fact":"checks-failed",$source,"attributes":{"repo":"acme/shed","headSha":"abc","conclusion":"failure","runId":"5","pulls":"7"}}""",
+                    FACT to """{"kind":"fact-observed","subject":{"kind":"pullRequest","id":"github/acme/shed/pull/7","version":"0ld"},"fact":"head-moved",$source,"attributes":{"repo":"acme/shed","number":"7","branch":"b/my-account","base":"main","headSha":"0ld","happenedAt":"2026-01-01T02:00:00Z"}}""",
+                    FACT to """{"kind":"fact-observed","subject":{"kind":"commit","id":"github/acme/shed/commit/abc","version":"abc"},"fact":"checks-passed",$source,"attributes":{"repo":"acme/shed","headSha":"abc","conclusion":"success","statusId":"9","happenedAt":"2026-01-01T02:00:00Z"}}""",
                 ),
         )
         val prNode = one("MATCH (pr:PullRequest {key: 'github/acme/shed/pull/7'}) RETURN pr") { it["pr"].asNode().asMap() }
@@ -118,6 +120,9 @@ class GraphProjectionTest {
         assertEquals("changes-requested", prNode["review"])
         assertEquals(1, count("MATCH (:Event {fact: 'changes-requested'})-[:about]->(:PullRequest {key: 'github/acme/shed/pull/7'}) RETURN count(*)"))
         assertEquals(1, count("MATCH (:Event {fact: 'checks-failed'})-[:about]->(c:Commit {key: 'github/acme/shed/commit/abc'}) WHERE c.state IS NULL AND c.conclusion IS NULL RETURN count(*)"))
+        assertEquals(1, count("MATCH (:Event {fact: 'head-moved'})-[:about]->(pr:PullRequest {key: 'github/acme/shed/pull/7', state: 'merged', headSha: 'abc'}) RETURN count(*)"), "a push that is delivered late says which commit the pull request was on, and undoes nothing")
+        assertEquals(1, count("MATCH (:Commit {key: 'github/acme/shed/commit/0ld'})-[:part_of {role: 'head'}]->(:PullRequest {key: 'github/acme/shed/pull/7'}) RETURN count(*)"))
+        assertEquals(1, count("MATCH (:Event {fact: 'checks-passed'})-[:about]->(:Commit {key: 'github/acme/shed/commit/abc'}) RETURN count(*)"), "a commit status is an event about its commit, as a check run is")
     }
 
     @Test

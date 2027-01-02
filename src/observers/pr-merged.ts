@@ -12,6 +12,11 @@
  * A gate whose spec sets `failedOn` can also be refused by what the forge
  * reported: checks that failed, a review that asks for changes. The rules are
  * in `refusalOf`. A merge outranks both: work that was merged was accepted.
+ *
+ * Checks are joined to the pull request by its head commit. The service
+ * files a check run under a pull request only when the forge named one, and
+ * it names none for a pull request from a fork, nor for any commit status.
+ * So the facts about the head commit itself are read too: see `check`.
  */
 
 import { createHash } from "node:crypto";
@@ -37,35 +42,138 @@ export function subjectOf(candidate: string, repo?: string): string | null {
 type Fact = Extract<LedgerEventRecord["event"], { kind: "fact-observed" }>;
 const CHECK_FACTS = ["checks-passed", "checks-failed"];
 const REVIEW_FACTS = ["changes-requested", "approved", "review-dismissed"];
+/** Facts that say which commit a pull request is on, besides the checks and reviews that carry it. */
+const HEAD_FACTS = ["opened", "head-moved"];
+
+/**
+ * When the thing happened, in milliseconds: the time the delivery gave, and
+ * never later than when the fact was recorded. The time of a check run is
+ * written by whoever made the run (an app, a workflow), and a thing cannot
+ * have happened after the service wrote it down; unbounded, a run dated in
+ * the future would stand over every real one after it. The bound is applied
+ * here, by the reader, and not where the fact is written, so that it holds
+ * for facts already recorded, does not rest on every writer applying it, and
+ * leaves on record what the delivery said. Where the delivery gave no time,
+ * it is when the fact was recorded.
+ */
+const happened = (r: LedgerEventRecord): number => {
+  const recorded = Date.parse(r.at);
+  const said = r.event.kind === "fact-observed" ? Date.parse(r.event.attributes?.["happenedAt"] ?? "") : NaN;
+  if (Number.isNaN(said)) return recorded;
+  return Number.isNaN(recorded) ? said : Math.min(said, recorded);
+};
+
+/**
+ * Facts in the order the things happened, each delivery once. Deliveries can
+ * arrive late or out of order (one sent again after the service was down),
+ * so arrival says nothing about which of two runs of a check is the newer.
+ * Two facts of the same moment are in the order they were recorded, and only
+ * then in the order they were handed over: the facts of two subjects are
+ * handed over one list after the other.
+ */
+export function inOrder(records: readonly LedgerEventRecord[]): LedgerEventRecord[] {
+  const seen = new Set<string>();
+  const once = records.filter((r) => {
+    if (r.event.kind !== "fact-observed") return true;
+    const id = r.event.source.ref.id;
+    return seen.has(id) ? false : (seen.add(id), true);
+  });
+  return once
+    .map((r, i) => ({ r, i, t: happened(r) || 0, at: Date.parse(r.at) || 0 }))
+    .sort((a, b) => (a.t !== b.t ? a.t - b.t : a.at !== b.at ? a.at - b.at : a.i - b.i))
+    .map((x) => x.r);
+}
+
+/**
+ * What one report is, whichever delivery carried it: one run, status or
+ * review, with one result, one commit and one time. Null for a fact that
+ * cannot be told from another this way (it has no id, or no time).
+ *
+ * A delivery's id is not under its signature, so a body sent a second time
+ * under another id is a second fact about the same report.
+ */
+function reportOf(f: Fact): string | null {
+  const a = f.attributes ?? {};
+  const id = (["runId", "statusId", "reviewId"] as const).find((k) => a[k]);
+  return id && a["happenedAt"] ? [f.fact, id, a[id], a["headSha"] ?? "", a["happenedAt"]].join("|") : null;
+}
+
+/**
+ * Facts in order, each report once: the copy recorded first, with the
+ * delivery ids of all its copies. A node sent back on any of them has been
+ * sent back on the report.
+ */
+function reports(records: readonly LedgerEventRecord[]): { seen: Fact[]; deliveries: (f: Fact) => string[] } {
+  const first = new Map<string, Fact>();
+  const ids = new Map<Fact, string[]>();
+  const seen: Fact[] = [];
+  for (const r of inOrder(records)) {
+    if (r.event.kind !== "fact-observed") continue;
+    const f = r.event;
+    const key = reportOf(f);
+    const original = key ? first.get(key) : undefined;
+    if (original) {
+      ids.get(original)!.push(f.source.ref.id);
+      continue;
+    }
+    if (key) first.set(key, f);
+    ids.set(f, [f.source.ref.id]);
+    seen.push(f);
+  }
+  return { seen, deliveries: (f) => ids.get(f) ?? [f.source.ref.id] };
+}
+
+/**
+ * The commit the newest fact about a pull request says it is on. A dismissal
+ * is not asked: it has no time of its own and carries the commit the pull
+ * request was on when it was made, so one that is delivered late would say
+ * the head had gone back.
+ */
+export function headOf(facts: readonly LedgerEventRecord[]): string | undefined {
+  for (const r of [...inOrder(facts)].reverse()) {
+    if (r.event.kind !== "fact-observed") continue;
+    const sha = r.event.attributes?.["headSha"];
+    if (sha && r.event.fact !== "review-dismissed" && [...CHECK_FACTS, ...REVIEW_FACTS, ...HEAD_FACTS].includes(r.event.fact)) return sha;
+  }
+  return undefined;
+}
 
 /** A check's name as the ledger service keeps it: hashed, because the name is worded by whoever wrote the workflow. */
 export const checkId = (name: string): string => createHash("sha256").update(name, "utf8").digest("hex");
 
 /**
  * Does what the forge has reported refuse the work, under the gate's
- * `failedOn`? `facts` are everything recorded about the pull request, oldest
- * first.
+ * `failedOn`? `facts` are everything recorded about the pull request and
+ * about its head commit, in any order: they are put in the order the forge
+ * says the things happened, and no later than they were recorded.
  *
  * Checks. Only checks of the head commit count: `head` when the controller
- * knows it, else the commit the newest fact is about (the service files a
- * check under a pull request only while that commit is its head). A check
- * that was run again stands as its newest run says. With a list of names,
+ * knows it, else the commit the newest fact is about. A check is a check run
+ * or a commit status, and a status's context is its name; one of each under
+ * one name is one check. A check that was run again stands as its newest
+ * run says, by when the run finished. With a list of names,
  * nothing is decided until every named check has reported on the head
  * commit, so that one round answers every failure; then any that failed
  * refuses. With `all` there is no knowing when the last check has reported,
  * so the first that failed refuses.
  *
  * Reviews. A request for changes stands until its reviewer approves or the
- * review is dismissed, whatever has been pushed since.
+ * review is dismissed, whatever has been pushed since. A dismissal names the
+ * review it dismisses, so it counts whichever of the two arrived first.
+ *
+ * One report under two delivery ids (a body sent again by someone other
+ * than the forge) is one report: the copy recorded first is the one read,
+ * wherever the other falls, and a node sent back on either has been sent
+ * back on the report.
  *
  * A fact refuses once: those in `actedOn` are left out, so a node sent back
  * and parked again is not sent back by what it was already told. A refusal
  * names every failure that stands, old ones too, as long as one is new.
  */
 export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFailedOn, opts: { head?: string; actedOn?: readonly string[]; where?: string } = {}): GateRefusal | null {
-  const seen = facts.flatMap((r) => (r.event.kind === "fact-observed" ? [r.event] : []));
+  const { seen, deliveries } = reports(facts);
   const acted = new Set(opts.actedOn ?? []);
-  const fresh = (f: Fact) => !acted.has(f.source.ref.id);
+  const fresh = (f: Fact) => !deliveries(f).some((id) => acted.has(id));
   const where = opts.where ?? "the pull request";
   const parts: string[] = [];
   const tell: string[] = [];
@@ -73,9 +181,10 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
 
   if (failedOn.checks) {
     const checks = seen.filter((f) => CHECK_FACTS.includes(f.fact) && f.attributes?.["headSha"]);
-    const head = opts.head ?? [...seen].reverse().find((f) => [...CHECK_FACTS, ...REVIEW_FACTS].includes(f.fact) && f.attributes?.["headSha"])?.attributes?.["headSha"];
+    const head = opts.head ?? headOf(facts);
     const standing = new Map<string, Fact>(); // per check, its newest run on the head commit
-    for (const f of checks) if (f.attributes!["headSha"] === head) standing.set(f.attributes!["checkSha256"] ?? `run/${f.attributes!["runId"] ?? f.source.ref.id}`, f);
+    const unnamed = (f: Fact) => (f.attributes!["runId"] ? `run/${f.attributes!["runId"]}` : f.attributes!["statusId"] ? `status/${f.attributes!["statusId"]}` : `fact/${f.source.ref.id}`);
+    for (const f of checks) if (f.attributes!["headSha"] === head) standing.set(f.attributes!["checkSha256"] ?? unnamed(f), f);
     let failed: Fact[] = [];
     let names: string[] = [];
     if (failedOn.checks === "all") {
@@ -103,12 +212,12 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
 
   if (failedOn.reviews === "changes-requested") {
     const asked = new Map<string, Fact>(); // per reviewer, the request that stands
+    const dismissed = new Set(seen.filter((f) => f.fact === "review-dismissed").flatMap((f) => (f.attributes?.["reviewId"] ? [f.attributes["reviewId"]] : [])));
     for (const f of seen) {
-      if (!REVIEW_FACTS.includes(f.fact)) continue;
+      if (f.fact !== "changes-requested" && f.fact !== "approved") continue;
       const who = f.attributes?.["reviewer"] ?? `review/${f.attributes?.["reviewId"] ?? f.source.ref.id}`;
-      if (f.fact === "changes-requested") asked.set(who, f);
-      else if (f.fact === "approved") asked.delete(who);
-      else for (const [k, a] of asked) if (a.attributes?.["reviewId"] && a.attributes["reviewId"] === f.attributes?.["reviewId"]) asked.delete(k);
+      if (f.fact === "approved") asked.delete(who);
+      else if (!dismissed.has(f.attributes?.["reviewId"] ?? "")) asked.set(who, f);
     }
     const stands = [...asked.values()];
     if (stands.some(fresh)) {
@@ -158,11 +267,19 @@ export class PrMergedObserver implements AcceptanceObserver {
     const byName = subject.includes("/branch/");
     const since = byName && acceptance.notBefore ? Date.parse(acceptance.notBefore) : NaN;
     const facts = (await this.source.facts(subject)).filter((r) => Number.isNaN(since) || Date.parse(r.at) >= since);
+    const about = async (): Promise<LedgerEventRecord[]> => {
+      // The checks of the head commit, asked for by the commit: a check run of a pull request from a fork and
+      // every commit status name no pull request. A commit is its own name, so nothing older can be taken for it.
+      const head = acceptance.head ?? headOf(facts);
+      const repo = /^github\/([^/]+\/[^/]+)\/(?:pull|branch)\//.exec(subject)?.[1];
+      if (!acceptance.failedOn?.checks || !head || !repo) return facts;
+      return inOrder([...facts, ...(await this.source.facts(`github/${repo}/commit/${head}`))]);
+    };
     // The newest one that counts: a pull request closed, reopened and then merged has both facts.
     const hit = [...facts].reverse().find((r) => r.event.kind === "fact-observed" && wanted.includes(r.event.fact));
     if (!hit || hit.event.kind !== "fact-observed") {
       const refused = acceptance.failedOn
-        ? refusalOf(facts, acceptance.failedOn, { ...(acceptance.head ? { head: acceptance.head } : {}), ...(acceptance.actedOn ? { actedOn: acceptance.actedOn } : {}), where: whereOf(subject) })
+        ? refusalOf(await about(), acceptance.failedOn, { ...(acceptance.head ? { head: acceptance.head } : {}), ...(acceptance.actedOn ? { actedOn: acceptance.actedOn } : {}), where: whereOf(subject) })
         : null;
       return { satisfied: false, evidence: [], ...(refused ? { refused } : {}) };
     }
