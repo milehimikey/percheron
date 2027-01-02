@@ -30,8 +30,17 @@ It needs Java 11 or later. `trace` also needs a built percheron (`npm run build`
 first run downloads TLC 1.7.4 to `~/.cache/percheron-tla` and checks its hash. Where
 downloads from GitHub are not allowed, set `TLA_JAR` to a `tla2tools.jar` you already have.
 
-These checks are not part of `npm test`, because they need Java. `claims` and `node` together
-take about a minute on eight cores; a ledger of two thousand events takes a few seconds.
+These checks are not part of `npm test`, because they need Java. CI runs `claims`,
+`claims-limits` and `node` on every pull request and every push to `main`
+(`.github/workflows/model.yml`), in about a minute and a half on a four-core runner.
+`trace` is not run there: no recorded ledger is kept in the repository. A ledger of two
+thousand events takes a few seconds.
+
+A run counts as holding only when TLC says no error was found. In `claims-limits` a run
+counts as the expected failure only when it ends on the invariant named for it:
+`OneWriter`, `NoStaleWrite` and `HolderIsNamed` each have one. So an invariant that was
+emptied, which would pass `claims` for the wrong reason, fails `claims-limits`. The node
+model has no such guard beyond `ConcurrencyBound`.
 
 ## The claims model
 

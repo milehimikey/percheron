@@ -9,13 +9,13 @@ token exists for this package.
 1. On a branch, set the version: `npm version <x.y.z> --no-git-tag-version`, and the three
    version lines (`README.md` status, `docs/README.md`, `docs/extending.md`). Commit as
    `<x.y.z>: <what ships>` and merge it.
-   Before merging, if anything since the last release touched routing, the guards, claims
-   or the ledger, run the formal model: `model/check.sh all`, then
-   `model/check.sh claims-limits`. See [The formal model](model.md). It needs Java and is
-   not part of `npm test` or of the release workflow, so nothing runs it unless a person
-   does. They should end as that page says: `all` (the claims and the node model) holds,
-   and `claims-limits` fails where it is meant to. A change to the code in those areas
-   needs the same change in the model.
+   Before merging, see that the `Model` check is green on the pull request. It runs the
+   formal model (`model/check.sh claims`, `claims-limits` and `node`); see
+   [The formal model](model.md). It is a separate workflow and the release workflow does
+   not wait for it, so a tag pushed on a commit where it failed would still be staged.
+   It also cannot tell whether the code still matches the model: if anything since the
+   last release touched routing, the guards, claims or the ledger, a person checks that
+   the model was changed with it.
 2. Tag the version commit and push the tag: `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
 3. The push runs `.github/workflows/release.yml`. It checks the tag against
    `package.json`, installs with no dependency scripts, builds, runs the suite, and runs
@@ -68,7 +68,7 @@ npm no longer lets a token change them.
 | Actions pinned to a commit | A moved action tag changing what builds the release. |
 | No cache, pinned npm, `--ignore-scripts` | A poisoned cache, an unexpected npm, or a dependency's install script running in the job that holds the OIDC permission. |
 | Tag checked against `package.json`, version tags only | Staging a branch, or a tag that does not say what it contains. |
-| `model/check.sh` before the version commit | A change to routing, claims or the ledger that breaks a property the model holds. By hand: the workflow does not run it. |
+| The `Model` check on the version's pull request | A change to the model that breaks a property it holds. A separate workflow (`model.yml`), so the job that can stage on npm does not download and run a jar. |
 | Provenance | Automatic under trusted publishing: each version carries an attestation of the commit and workflow that built it. |
 
 npm's own notes: the [July 2026 changelog](https://github.blog/changelog/2026-07-08-npm-install-time-security-and-gat-bypass2fa-deprecation/),
