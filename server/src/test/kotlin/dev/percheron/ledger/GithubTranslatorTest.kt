@@ -108,6 +108,7 @@ class GithubTranslatorTest {
         val a = e["attributes"]
         assertEquals(sha256("Octocoders-linter".toByteArray()), a["checkSha256"].asText(), "the name is worded by whoever wrote the workflow, so its hash is kept")
         assertNull(a["check"])
+        assertEquals("check-run", a["report"].asText(), "which kind of report it is, in this code's own word")
         assertEquals("success", a["conclusion"].asText())
         assertEquals("128620228", a["runId"].asText())
         assertEquals(exampleHead, a["headSha"].asText())
@@ -123,6 +124,7 @@ class GithubTranslatorTest {
         val a = fact.event["attributes"]
         assertEquals("checks-failed", fact.event["fact"].asText())
         assertEquals(sha256("stage".toByteArray()), a["checkSha256"].asText())
+        assertEquals("check-run", a["report"].asText())
         assertEquals("failure", a["conclusion"].asText())
         assertEquals("github-actions", a["app"].asText())
         assertNull(a["pulls"])
@@ -251,7 +253,7 @@ class GithubTranslatorTest {
     private val statusSha = "6113728f27ae82c7b1a177c8d03f9e96e0adf246"
 
     @Test
-    fun `a commit status is the same fact as a finished check run, and its context is named by hash as a check's name is`() {
+    fun `a commit status is a fact that says it is a status, and its context is named by hash as a check's name is`() {
         val fact = facts("status", delivery("status")).single()
         assertEquals(listOf("github/Codertocat/Hello-World/commit/$statusSha"), fact.subjects, "none of the branches listed is on this commit")
         val e = fact.event
@@ -262,11 +264,28 @@ class GithubTranslatorTest {
         val a = e["attributes"]
         assertEquals(sha256("default".toByteArray()), a["checkSha256"].asText())
         assertNull(a["context"])
+        assertEquals("status", a["report"].asText(), "so a reader never takes it for a check run of the same name")
         assertEquals("success", a["conclusion"].asText())
         assertEquals("6805126730", a["statusId"].asText())
         assertEquals(statusSha, a["headSha"].asText())
         assertEquals("2019-05-15T15:20:55Z", a["happenedAt"].asText(), "the payload writes it with an offset; the fact has it rewritten")
         assertNull(a["runId"])
+    }
+
+    @Test
+    fun `a status and a check run under one name are told apart by a fixed word, whatever the delivery says`() {
+        // Anyone who can write to the repository can set a status, and can word its context as a check run's name.
+        val run = facts("check_run", delivery("check_run.completed")).single().event["attributes"]
+        val status = facts("status", delivery("status") { it.put("context", "Octocoders-linter").put("report", "check-run").put("app", "github-actions") }).single().event["attributes"]
+        assertEquals(run["checkSha256"].asText(), status["checkSha256"].asText(), "one name")
+        assertEquals("check-run", run["report"].asText())
+        assertEquals("status", status["report"].asText(), "the word is chosen by which event the delivery was, and is not read from it")
+        assertNull(status["app"])
+        assertNull(status["runId"])
+        assertNull(run["statusId"])
+        // A check run named as a status context would be is still a check run.
+        val named = facts("check_run", delivery("check_run.completed") { (it["check_run"] as ObjectNode).put("name", "continuous-integration/jenkins") }).single().event["attributes"]
+        assertEquals("check-run", named["report"].asText())
     }
 
     @Test
@@ -298,7 +317,7 @@ class GithubTranslatorTest {
         assertFalse(strings(e).any { it.contains("PLANTED") || it.contains("evil.example") }, e.toString())
         assertEquals(sha256(planted.toByteArray()), e["attributes"]["checkSha256"].asText())
         assertNull(e["attributes"]["happenedAt"], "a time that is not a time is left out")
-        val allowed = Regex("^(fact-observed|commit|source|github|checks-passed|success|[0-9]+|[0-9a-f]{40,64}|Codertocat/Hello-World|github/[A-Za-z0-9/_.-]+|https://github\\.com/Codertocat/Hello-World/commit/[0-9a-f]{40}|2026-11-13T12:00:00Z)$")
+        val allowed = Regex("^(fact-observed|commit|source|github|checks-passed|status|success|[0-9]+|[0-9a-f]{40,64}|Codertocat/Hello-World|github/[A-Za-z0-9/_.-]+|https://github\\.com/Codertocat/Hello-World/commit/[0-9a-f]{40}|2026-11-13T12:00:00Z)$")
         for (s in strings(e)) assertTrue(allowed.matches(s), s)
     }
 
@@ -414,7 +433,7 @@ class GithubTranslatorTest {
         assertNull(review["attributes"]["reviewer"], "a name that is not an account's name is left out")
 
         // What is left is only what the payload's own typed fields held: every string is one of these or built from them.
-        val allowed = Regex("^(fact-observed|commit|pullRequest|source|github|checks-passed|changes-requested|success|changes|master|[0-9]+|[0-9a-f]{40,64}|Codertocat/Hello-World|github/[A-Za-z0-9/_.-]+|https://github\\.com/Codertocat/Hello-World/[a-z]+/[0-9#a-z-]+|2026-11-13T12:00:00Z|2019-05-15T15:2[01]:[0-9]{2}Z)$")
+        val allowed = Regex("^(fact-observed|commit|pullRequest|source|github|checks-passed|changes-requested|check-run|success|changes|master|[0-9]+|[0-9a-f]{40,64}|Codertocat/Hello-World|github/[A-Za-z0-9/_.-]+|https://github\\.com/Codertocat/Hello-World/[a-z]+/[0-9#a-z-]+|2026-11-13T12:00:00Z|2019-05-15T15:2[01]:[0-9]{2}Z)$")
         for (e in listOf(review, check)) for (s in strings(e)) assertTrue(allowed.matches(s), s)
     }
 

@@ -138,6 +138,21 @@ export function headOf(facts: readonly LedgerEventRecord[]): string | undefined 
   return undefined;
 }
 
+/**
+ * The two kinds of report on a commit, and the list of the gate's `failedOn`
+ * that counts each. A fact says which it is in `report`, a word the ledger
+ * service writes. Only an app can make a check run; anyone who can write to
+ * the repository can set a status. So the two are never read as one: each
+ * kind has its own names, its own newest report per name, and its own list.
+ */
+const KINDS = [
+  { kind: "check-run", key: "checks", one: "check", many: "checks" },
+  { kind: "status", key: "statuses", one: "commit status", many: "commit statuses" },
+] as const;
+
+/** Which kind of report a check fact is, or null when it does not say: such a fact counts in neither list. */
+const kindOf = (f: Fact): (typeof KINDS)[number]["kind"] | null => KINDS.find((k) => k.kind === f.attributes?.["report"])?.kind ?? null;
+
 /** A check's name as the ledger service keeps it: hashed, because the name is worded by whoever wrote the workflow. */
 export const checkId = (name: string): string => createHash("sha256").update(name, "utf8").digest("hex");
 
@@ -147,15 +162,18 @@ export const checkId = (name: string): string => createHash("sha256").update(nam
  * about its head commit, in any order: they are put in the order the forge
  * says the things happened, and no later than they were recorded.
  *
- * Checks. Only checks of the head commit count: `head` when the controller
- * knows it, else the commit the newest fact is about. A check is a check run
- * or a commit status, and a status's context is its name; one of each under
- * one name is one check. A check that was run again stands as its newest
- * run says, by when the run finished. With a list of names,
- * nothing is decided until every named check has reported on the head
- * commit, so that one round answers every failure; then any that failed
- * refuses. With `all` there is no knowing when the last check has reported,
- * so the first that failed refuses.
+ * Checks. Only reports on the head commit count: `head` when the controller
+ * knows it, else the commit the newest fact is about. A report is a check
+ * run or a commit status, and the two are kept apart: `checks` counts check
+ * runs by name, `statuses` counts commit statuses by context, and a report
+ * of one kind is never read for a name of the other. Within a kind, a name
+ * reported again stands as its newest report says, by when it finished.
+ * With lists of names, nothing is decided until every named check run and
+ * every named status has reported on the head commit, so that one round
+ * answers every failure; then any that failed refuses. With `all` there is
+ * no knowing when the last has reported, so the first of that kind that
+ * failed refuses, and the other kind is not looked at unless its own list
+ * asks.
  *
  * Reviews. A request for changes stands until its reviewer approves or the
  * review is dismissed, whatever has been pushed since. A dismissal names the
@@ -179,33 +197,46 @@ export function refusalOf(facts: readonly LedgerEventRecord[], failedOn: GateFai
   const tell: string[] = [];
   const used: Fact[] = [];
 
-  if (failedOn.checks) {
-    const checks = seen.filter((f) => CHECK_FACTS.includes(f.fact) && f.attributes?.["headSha"]);
+  if (failedOn.checks || failedOn.statuses) {
     const head = opts.head ?? headOf(facts);
-    const standing = new Map<string, Fact>(); // per check, its newest run on the head commit
+    // Per kind and per name, the newest report on the head commit. The kind is in the key, so a status
+    // never takes the place of a check run of its name, nor a check run the place of a status.
+    const standing = new Map<string, Fact>();
     const unnamed = (f: Fact) => (f.attributes!["runId"] ? `run/${f.attributes!["runId"]}` : f.attributes!["statusId"] ? `status/${f.attributes!["statusId"]}` : `fact/${f.source.ref.id}`);
-    for (const f of checks) if (f.attributes!["headSha"] === head) standing.set(f.attributes!["checkSha256"] ?? unnamed(f), f);
-    let failed: Fact[] = [];
-    let names: string[] = [];
-    if (failedOn.checks === "all") {
-      failed = [...standing.values()].filter((f) => f.fact === "checks-failed");
-    } else {
-      const named = failedOn.checks.map((name) => ({ name, fact: standing.get(checkId(name)) }));
-      if (named.every((n) => n.fact)) {
-        const bad = named.filter((n) => n.fact!.fact === "checks-failed");
-        failed = bad.map((n) => n.fact!);
-        names = bad.map((n) => n.name);
+    for (const f of seen) {
+      const kind = CHECK_FACTS.includes(f.fact) ? kindOf(f) : null;
+      if (kind && f.attributes!["headSha"] === head) standing.set(`${kind}|${f.attributes!["checkSha256"] ?? unnamed(f)}`, f);
+    }
+    const asked = KINDS.flatMap((k) => (failedOn[k.key] ? [{ ...k, list: failedOn[k.key]! }] : []));
+    // Named ones, of both kinds, are answered together: nothing until every one has reported.
+    const named = asked.flatMap((k) => (k.list === "all" ? [] : k.list.map((name) => ({ k, name, fact: standing.get(`${k.kind}|${checkId(name)}`) }))));
+    const bad = named.every((n) => n.fact) ? named.filter((n) => n.fact!.fact === "checks-failed") : [];
+    const failed: Fact[] = [];
+    const short: string[] = [];
+    const long: string[] = [];
+    for (const k of asked) {
+      if (k.list === "all") {
+        const any = [...standing.entries()].filter(([key, f]) => key.startsWith(`${k.kind}|`) && f.fact === "checks-failed").map(([, f]) => f);
+        if (!any.length) continue;
+        // A check no spec named is counted and linked, never named.
+        const count = `${any.length} ${any.length === 1 ? k.one : k.many}`;
+        failed.push(...any);
+        short.push(count);
+        long.push(count);
+      } else {
+        const mine = bad.filter((n) => n.k.kind === k.kind);
+        if (!mine.length) continue;
+        // The names are the spec's own words.
+        failed.push(...mine.map((n) => n.fact!));
+        short.push(`${k.kind === "status" ? `${mine.length === 1 ? "status" : "statuses"} ` : ""}${mine.map((n) => n.name).join(", ")}`);
+        long.push(`the ${mine.length === 1 ? k.one : k.many} ${mine.map((n) => `\`${n.name}\``).join(", ")}`);
       }
     }
     if (failed.some(fresh)) {
       const commit = (head ?? "").slice(0, 12);
-      // The names are the spec's own words; a check no spec named is counted and linked, never named.
-      const what = names.length ? names.join(", ") : `${failed.length} check${failed.length === 1 ? "" : "s"}`;
-      parts.push(`${what} failed on ${commit}`);
-      tell.push(
-        `${names.length ? `The check${names.length === 1 ? "" : "s"} ${names.map((n) => `\`${n}\``).join(", ")}` : `${failed.length} check${failed.length === 1 ? "" : "s"}`} failed on commit ${commit} of ${where}:`,
-        ...failed.map((f) => `  ${f.source.uri}`),
-      );
+      const told = long.join(" and ");
+      parts.push(`${short.join(", ")} failed on ${commit}`);
+      tell.push(`${told[0]!.toUpperCase()}${told.slice(1)} failed on commit ${commit} of ${where}:`, ...new Set(failed.map((f) => `  ${f.source.uri}`)));
       used.push(...failed);
     }
   }
@@ -268,11 +299,11 @@ export class PrMergedObserver implements AcceptanceObserver {
     const since = byName && acceptance.notBefore ? Date.parse(acceptance.notBefore) : NaN;
     const facts = (await this.source.facts(subject)).filter((r) => Number.isNaN(since) || Date.parse(r.at) >= since);
     const about = async (): Promise<LedgerEventRecord[]> => {
-      // The checks of the head commit, asked for by the commit: a check run of a pull request from a fork and
+      // The check runs and statuses of the head commit, asked for by the commit: a check run of a pull request from a fork and
       // every commit status name no pull request. A commit is its own name, so nothing older can be taken for it.
       const head = acceptance.head ?? headOf(facts);
       const repo = /^github\/([^/]+\/[^/]+)\/(?:pull|branch)\//.exec(subject)?.[1];
-      if (!acceptance.failedOn?.checks || !head || !repo) return facts;
+      if (!(acceptance.failedOn?.checks || acceptance.failedOn?.statuses) || !head || !repo) return facts;
       return inOrder([...facts, ...(await this.source.facts(`github/${repo}/commit/${head}`))]);
     };
     // The newest one that counts: a pull request closed, reopened and then merged has both facts.

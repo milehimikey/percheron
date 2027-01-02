@@ -398,8 +398,10 @@ export interface AcceptanceSpec {
  * spec's `acceptance.failedOn` gives it. See the spec reference.
  */
 export interface GateFailedOn {
-  /** The names of the checks that count, or `all`: any check of the head commit. */
+  /** Check runs only. The names of those that count, or `all`: any check run of the head commit. */
   checks?: string[] | "all";
+  /** Commit statuses only. The contexts of those that count, or `all`: any status of the head commit. */
+  statuses?: string[] | "all";
   reviews?: "changes-requested";
 }
 

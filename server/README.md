@@ -87,8 +87,8 @@ These deliveries become facts. Everything else is answered with `{"recorded":0}`
 | `pull_request`, closed | `merged` or `closed` | the pull request |
 | `pull_request`, opened or reopened | `opened`, with the commit the pull request is on | the pull request |
 | `pull_request`, synchronize (its branch was pushed to) | `head-moved`, with the new commit | the pull request |
-| `status` | `checks-passed` (state `success`) or `checks-failed` (`failure`, `error`); nothing for `pending` | the commit |
-| `check_run`, completed | `checks-passed` (concluded `success`, `neutral`, `skipped`) or `checks-failed` (`failure`, `timed_out`, `startup_failure`); nothing for `cancelled`, `stale`, `action_required` | the commit |
+| `status` | `checks-passed` (state `success`) or `checks-failed` (`failure`, `error`), marked `report: status`; nothing for `pending` | the commit |
+| `check_run`, completed | `checks-passed` (concluded `success`, `neutral`, `skipped`) or `checks-failed` (`failure`, `timed_out`, `startup_failure`), marked `report: check-run`; nothing for `cancelled`, `stale`, `action_required` | the commit |
 | `pull_request_review`, submitted | `changes-requested` or `approved`; nothing for a review that only comments | the pull request |
 | `pull_request_review`, dismissed | `review-dismissed`, with the id of the review it dismisses | the pull request |
 
@@ -99,6 +99,16 @@ wrote the workflow, so the fact carries its SHA-256 (`checkSha256`) and not the 
 commit status's `context` is its name and is kept the same way, as `checkSha256`; its
 `description` and `target_url` are not read. A check run's fact has a `runId` and a
 status's a `statusId`.
+
+A check run and a commit status become facts of the same two names, and `report` says
+which one a fact is: `check-run` or `status`. The word is the service's own, chosen by
+which event the delivery was, and nothing in the delivery can change it. It is part of
+what a check is: any user who can write to the repository can set a status under any
+context, and only an app can create a check run, so a reader must never let one stand in
+for the other. The `pr-merged` observer keeps the newest report per name within each
+kind, and compares a spec's `failedOn.checks` with check runs only and its
+`failedOn.statuses` with statuses only. A check fact with no `report` (one recorded
+before the attribute existed) is counted as neither.
 
 A fact carries `happenedAt` where the delivery says when the thing happened: when the
 check run finished, when the status was reported, when the review was handed in, when the

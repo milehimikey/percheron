@@ -83,7 +83,7 @@ const seen = (what: string, attributes: Record<string, string>, uri = URL7): Led
   return { at, event: { kind: "fact-observed", subject: { kind: "pullRequest", id: PR }, fact: what, source: { ref: { kind: "source", id: `github/delivery/d${delivery}` }, system: "github", uri, sha256: "0".repeat(64), retrievedAt: at }, attributes } };
 };
 const ran = (name: string, passed: boolean, head = H1, runId = String(1000 + delivery)): LedgerEventRecord =>
-  seen(passed ? "checks-passed" : "checks-failed", { repo: "acme/widgets", headSha: head, checkSha256: checkId(name), runId, conclusion: passed ? "success" : "failure", pulls: "7" }, `https://github.com/acme/widgets/runs/${runId}`);
+  seen(passed ? "checks-passed" : "checks-failed", { repo: "acme/widgets", headSha: head, report: "check-run", checkSha256: checkId(name), runId, conclusion: passed ? "success" : "failure", pulls: "7" }, `https://github.com/acme/widgets/runs/${runId}`);
 const reviewed = (what: string, reviewer: string, reviewId: string, head = H1): LedgerEventRecord =>
   seen(what, { repo: "acme/widgets", number: "7", headSha: head, reviewer, reviewId }, `${URL7}#pullrequestreview-${reviewId}`);
 const ids = (rs: LedgerEventRecord[]) => rs.map((r) => (r.event.kind === "fact-observed" ? r.event.source.ref.id : ""));
@@ -184,11 +184,11 @@ test("pr-merged: a gate without failedOn is never refused, and a merge outranks 
 // ----- commit statuses, pull requests from forks, and deliveries that arrive late -----
 
 const COMMIT1 = `github/acme/widgets/commit/${H1}`;
-/** A commit status as the service writes one: the same fact as a check run, its context hashed as a name is, and no pull request. */
+/** A commit status as the service writes one: a check fact that says `report: status`, its context hashed as a name is, and no pull request. */
 const status = (context: string, passed: boolean, head = H1, happenedAt?: string): LedgerEventRecord =>
   seen(
     passed ? "checks-passed" : "checks-failed",
-    { repo: "acme/widgets", headSha: head, checkSha256: checkId(context), statusId: String(5000 + delivery), conclusion: passed ? "success" : "failure", ...(happenedAt ? { happenedAt } : {}) },
+    { repo: "acme/widgets", headSha: head, report: "status", checkSha256: checkId(context), statusId: String(5000 + delivery), conclusion: passed ? "success" : "failure", ...(happenedAt ? { happenedAt } : {}) },
     `https://github.com/acme/widgets/commit/${head}`,
   );
 /** The pull request was opened, or pushed to: which commit it is on. */
@@ -197,23 +197,96 @@ const headIs = (head: string, what = "opened", more: Record<string, string> = {}
 const at = (r: LedgerEventRecord, when: string): LedgerEventRecord =>
   r.event.kind === "fact-observed" ? { ...r, event: { ...r.event, attributes: { ...r.event.attributes, happenedAt: when } } } : r;
 
-test("failedOn: a commit status is a check named by its context", () => {
+test("failedOn: a commit status is counted by `statuses`, named by its context", () => {
   const jenkins = status("continuous-integration/jenkins/pr-merge", false);
-  const named = refusalOf([jenkins], { checks: ["continuous-integration/jenkins/pr-merge"] }, { where: URL7 });
+  const named = refusalOf([jenkins], { statuses: ["continuous-integration/jenkins/pr-merge"] }, { where: URL7 });
   assert.deepEqual(named?.facts, ids([jenkins]));
-  assert.equal(named?.summary, `${URL7}: continuous-integration/jenkins/pr-merge failed on aaaaaaaaaaaa`);
+  assert.equal(named?.summary, `${URL7}: status continuous-integration/jenkins/pr-merge failed on aaaaaaaaaaaa`);
+  assert.match(named!.feedback, /The commit status `continuous-integration\/jenkins\/pr-merge` failed on commit aaaaaaaaaaaa of /);
   assert.match(named!.feedback, new RegExp(`\\n {2}https://github\\.com/acme/widgets/commit/${H1}`), "the link is to the commit, whose page lists its statuses");
-  assert.equal(refusalOf([jenkins], { checks: ["test"] }), null, "a status the spec does not name does not count");
-  assert.ok(refusalOf([status("ci", true), status("coverage", false)], { checks: "all" }), "with `all`, a failed status refuses as a failed check run does");
-  assert.equal(refusalOf([status("ci", false), status("ci", true)], { checks: "all" }), null, "a context reported again stands as its newest report says");
+  assert.equal(refusalOf([jenkins], { statuses: ["test"] }), null, "a status the spec does not name does not count");
+  const two = refusalOf([status("ci", true), status("coverage", false), status("lint", false)], { statuses: "all" }, { where: URL7 })!;
+  assert.match(two.summary, /: 2 commit statuses failed on aaaaaaaaaaaa$/, "with `all`, a failed status refuses");
+  assert.equal(two.feedback.split(`https://github.com/acme/widgets/commit/${H1}`).length, 2, "two statuses of one commit are one link");
+  assert.equal(refusalOf([status("ci", false), status("ci", true)], { statuses: "all" }), null, "a context reported again stands as its newest report says");
 });
 
-test("failedOn: a status and a check run wait for each other in a named list, and one of each under one name is one check", () => {
-  const failedOn = { checks: ["test", "ci/jenkins"] };
+test("failedOn: a status cannot stand in for a check run of the same name, nor a check run for a status", () => {
+  // Anyone who can write to the repository can set a status; only an app can make a check run.
+  const failedRun = ran("build", false);
+  const override = status("build", true);
+  assert.deepEqual(refusalOf([failedRun, override], { checks: ["build"] })?.facts, ids([failedRun]), "a later status `build: success` leaves the failed check run standing");
+  assert.deepEqual(refusalOf([failedRun, override], { checks: "all" })?.facts, ids([failedRun]), "and under `all`");
+  const failedStatus = status("ci", false);
+  const run = ran("ci", true);
+  assert.deepEqual(refusalOf([failedStatus, run], { statuses: ["ci"] })?.facts, ids([failedStatus]), "a later check run `ci` that passed leaves the failed status standing");
+  assert.deepEqual(refusalOf([failedStatus, run], { statuses: "all" })?.facts, ids([failedStatus]));
+  // Within a kind the newest report still stands.
+  assert.equal(refusalOf([failedRun, override, ran("build", true)], { checks: ["build"] }), null);
+  assert.equal(refusalOf([failedStatus, run, status("ci", true)], { statuses: ["ci"] }), null);
+});
+
+test("failedOn: a name in one list is not satisfied, or failed, by a report of the other kind", () => {
+  assert.equal(refusalOf([ran("ci/jenkins", false)], { statuses: ["ci/jenkins"] }), null, "a named status has not reported: a check run of its name says nothing");
+  assert.equal(refusalOf([status("test", false)], { checks: ["test"] }), null, "a named check run has not reported: a status of its name says nothing");
+  // A passing report of the other kind does not complete a list either: `lint` failed, and `test` is still waited for.
+  assert.equal(refusalOf([ran("lint", false), status("test", true)], { checks: ["test", "lint"] }), null);
+  assert.equal(refusalOf([status("a", false), ran("b", true)], { statuses: ["a", "b"] }), null);
+  // One name in both lists is two things, and both must report.
+  const both = { checks: ["build"], statuses: ["build"] };
+  const run = ran("build", true);
+  assert.equal(refusalOf([run], both), null);
+  const st = status("build", false);
+  const r = refusalOf([run, st], both, { where: URL7 })!;
+  assert.deepEqual(r.facts, ids([st]));
+  assert.equal(r.summary, `${URL7}: status build failed on aaaaaaaaaaaa`);
+});
+
+test("failedOn, `all` is per kind: `checks: all` is not refused by a status, nor `statuses: all` by a check run", () => {
+  const failedStatus = status("coverage", false);
+  const failedRun = ran("test", false);
+  assert.equal(refusalOf([failedStatus], { checks: "all" }), null);
+  assert.equal(refusalOf([failedRun], { statuses: "all" }), null);
+  assert.deepEqual(refusalOf([failedStatus, failedRun], { checks: "all" })?.facts, ids([failedRun]));
+  assert.deepEqual(refusalOf([failedStatus, failedRun], { statuses: "all" })?.facts, ids([failedStatus]));
+  const r = refusalOf([failedStatus, failedRun], { checks: "all", statuses: "all" }, { where: URL7 })!;
+  assert.deepEqual(r.facts, ids([failedRun, failedStatus]));
+  assert.equal(r.summary, `${URL7}: 1 check, 1 commit status failed on aaaaaaaaaaaa`);
+  assert.match(r.feedback, /\n1 check and 1 commit status failed on commit aaaaaaaaaaaa of /);
+});
+
+test("failedOn: named check runs and named statuses wait for each other, and `all` of one kind does not wait for names of the other", () => {
+  const failedOn = { checks: ["test"], statuses: ["ci/jenkins"] };
   const run = ran("test", false);
   assert.equal(refusalOf([run], failedOn), null, "the status has not reported");
   assert.deepEqual(refusalOf([run, status("ci/jenkins", true)], failedOn)?.facts, ids([run]));
-  assert.equal(refusalOf([ran("test", false), status("test", true)], { checks: ["test"] }), null, "the newer report of the name stands, whichever kind it is");
+  const st = status("ci/jenkins", false);
+  const both = refusalOf([run, st], failedOn, { where: URL7 })!;
+  assert.deepEqual(both.facts, ids([run, st]));
+  assert.equal(both.summary, `${URL7}: test, status ci/jenkins failed on aaaaaaaaaaaa`);
+  assert.match(both.feedback, /\nThe check `test` and the commit status `ci\/jenkins` failed on commit/);
+  // `statuses: all` acts on the first failed status; the named check run is still waited for.
+  const mixed = { checks: ["test", "lint"], statuses: "all" as const };
+  assert.deepEqual(refusalOf([run, st], mixed)?.facts, ids([st]), "lint has not reported, so `test` is not yet answered");
+  const lint = ran("lint", true);
+  assert.deepEqual(refusalOf([run, st, lint], mixed, { actedOn: ids([st]) })?.facts, ids([run, st]), "now it is, and the status that still stands is named with it");
+});
+
+test("failedOn: a check fact that does not say which kind it is counts in neither list", () => {
+  const strip = (r: LedgerEventRecord): LedgerEventRecord => {
+    if (r.event.kind !== "fact-observed") return r;
+    const { report: _, ...attributes } = r.event.attributes ?? {};
+    return { ...r, event: { ...r.event, attributes } };
+  };
+  const relabel = (r: LedgerEventRecord, report: string): LedgerEventRecord => (r.event.kind === "fact-observed" ? { ...r, event: { ...r.event, attributes: { ...r.event.attributes, report } } } : r);
+  for (const failedOn of [{ checks: "all" as const, statuses: "all" as const }, { checks: ["test"], statuses: ["test"] }]) {
+    assert.equal(refusalOf([strip(ran("test", false))], failedOn), null);
+    assert.equal(refusalOf([strip(status("test", false))], failedOn), null);
+    assert.equal(refusalOf([relabel(ran("test", false), "Status")], failedOn), null, "the word is exact");
+  }
+  // And it does not supersede one that does say.
+  const real = ran("test", false);
+  assert.deepEqual(refusalOf([real, strip(ran("test", true))], { checks: ["test"] })?.facts, ids([real]));
 });
 
 test("failedOn: facts stand in the order the forge says they happened, not the order they arrived in", () => {
@@ -230,7 +303,7 @@ test("failedOn: facts stand in the order the forge says they happened, not the o
   // A fact written before the service kept the forge's time is ordered by when it was recorded.
   assert.equal(refusalOf([ran("test", false), ran("test", true)], failedOn), null);
   // Statuses too.
-  assert.equal(refusalOf([status("ci", true, H1, "2026-12-31T10:05:00Z"), status("ci", false, H1, "2026-12-31T10:00:00Z")], { checks: ["ci"] }), null);
+  assert.equal(refusalOf([status("ci", true, H1, "2026-12-31T10:05:00Z"), status("ci", false, H1, "2026-12-31T10:00:00Z")], { statuses: ["ci"] }), null);
 });
 
 test("failedOn: a late delivery about an earlier commit does not move the head", () => {
@@ -286,7 +359,7 @@ test("pr-merged: a pull request from a fork is refused by the checks of its head
 });
 
 test("pr-merged: a commit status reaches the gate by the head commit, for a branch candidate too", async () => {
-  const refusing = { ...gate(URL7), failedOn: { checks: ["test", "ci/jenkins"] } };
+  const refusing = { ...gate(URL7), failedOn: { checks: ["test"], statuses: ["ci/jenkins"] } };
   const run = ran("test", true);
   const jenkins = status("ci/jenkins", false);
   // The check run names the pull request and is found both ways; the status is found by the commit only.
@@ -359,15 +432,15 @@ test("failedOn: a dismissal does not say which commit the pull request is on", (
 });
 
 test("failedOn: two reports of one moment stand in the order they were recorded, whichever read they came from", async () => {
-  // A status `build` passed and a check run `build` failed in the same second; the status was recorded first.
+  // Two runs of the check `build`, one passed and one failed, in the same second; the pass was recorded first.
   const when = "2026-12-31T10:00:00Z";
-  const passed = recordedAt(status("build", true, H1, when), "2027-01-01T05:00:00Z");
+  const passed = at(recordedAt(ran("build", true), "2027-01-01T05:00:00Z"), when);
   const failed = at(recordedAt(ran("build", false), "2027-01-01T05:00:01Z"), when);
   assert.deepEqual(refusalOf([failed, passed], { checks: ["build"] })?.facts, ids([failed]), "the failure was recorded last and is handed over first");
-  // Through the observer: the check run names the pull request, so it is in the first read; the status only in the second.
+  // Through the observer: the failed run names the pull request, so it is in the first read; the other (a run that names none) only in the second.
   const got = await new PrMergedObserver(source({ [PR]: [failed], [COMMIT1]: [passed, failed] })).check({ ...gate(URL7), head: H1, failedOn: { checks: ["build"] } });
   assert.deepEqual(got.refused?.facts, ids([failed]));
-  const other = await new PrMergedObserver(source({ [PR]: [at(recordedAt(ran("build", true), "2027-01-01T05:00:01Z"), when)], [COMMIT1]: [recordedAt(status("build", false, H1, when), "2027-01-01T05:00:00Z")] })).check({ ...gate(URL7), head: H1, failedOn: { checks: ["build"] } });
+  const other = await new PrMergedObserver(source({ [PR]: [at(recordedAt(ran("build", true), "2027-01-01T05:00:01Z"), when)], [COMMIT1]: [at(recordedAt(ran("build", false), "2027-01-01T05:00:00Z"), when)] })).check({ ...gate(URL7), head: H1, failedOn: { checks: ["build"] } });
   assert.equal(other.refused, undefined, "and the other way round the pass is the newer record");
 });
 
@@ -397,7 +470,7 @@ test("pr-merged: a branch candidate with `notBefore` is judged by its head commi
   const oldHead = recordedAt(headIs(H2), "2026-11-01T09:00:00Z");
   const run = recordedAt(ran("test", false, H1), "2027-01-01T08:00:00Z");
   const jenkins = recordedAt(status("ci/jenkins", false), "2027-01-01T08:01:00Z");
-  const refusing = { ...gate("work/add-thing"), notBefore: "2027-01-01T07:00:00Z", failedOn: { checks: ["test", "ci/jenkins"] } };
+  const refusing = { ...gate("work/add-thing"), notBefore: "2027-01-01T07:00:00Z", failedOn: { checks: ["test"], statuses: ["ci/jenkins"] } };
   const s = source({ [branch]: [oldHead, old, run], [COMMIT1]: [run, jenkins], [`github/acme/widgets/commit/${H2}`]: [old] });
   const got = await new PrMergedObserver(s, { repo: "acme/widgets" }).check(refusing);
   assert.deepEqual(s.asked, [branch, COMMIT1], "the head is the one a fact since `notBefore` names");
@@ -418,7 +491,7 @@ test("pr-merged: two pull requests on one commit are each refused by its checks,
   const URL8 = "https://github.com/acme/widgets/pull/8";
   const failed = status("ci/jenkins", false);
   const facts = { [PR]: [headIs(H1)], [PR8]: [seen("opened", { repo: "acme/widgets", number: "8", headSha: H1 })], [COMMIT1]: [failed] };
-  const refusing = (candidate: string) => ({ ...gate(candidate), failedOn: { checks: ["ci/jenkins"] } });
+  const refusing = (candidate: string) => ({ ...gate(candidate), failedOn: { statuses: ["ci/jenkins"] } });
   const seven = await new PrMergedObserver(source(facts)).check(refusing(URL7));
   const eight = await new PrMergedObserver(source(facts)).check(refusing(URL8));
   assert.deepEqual(seven.refused?.facts, ids([failed]));

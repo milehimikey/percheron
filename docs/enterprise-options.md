@@ -105,7 +105,7 @@ What changes for an organisation:
   |---|---|---|
   | `pull_request` | `pull_requests: read` | every `pr-merged` gate: the merge, and which commit the pull request is on |
   | `check_run` | `checks: read` | `failedOn.checks` |
-  | `status` | `statuses: read` ("Commit statuses") | `failedOn.checks`, where any CI reports through commit statuses |
+  | `status` | `statuses: read` ("Commit statuses") | `failedOn.statuses`, where any CI reports through commit statuses |
   | `pull_request_review` | `pull_requests: read` | `failedOn.reviews` |
 
   `check_suite` is not needed. Nothing here needs a write permission.
@@ -113,24 +113,39 @@ What changes for an organisation:
 The four gaps recorded when `failedOn` was built, and where each stands:
 
 - **Commit statuses: closed.** Older CI (Jenkins, some hosted services) reports through
-  the `status` event and not as a check run. A status is now the same fact as a finished
-  check run. Its `context` is its name: `failedOn.checks` names a status by its context,
-  and the service keeps the context's SHA-256, as it keeps a check run's name. `failure`
-  and `error` failed, `success` passed, `pending` says nothing. What to settle for an
-  organisation: a CI that reports one context per stage (`ci/build`, `ci/test`) needs
-  each one it counts named in the spec, and a context whose text changes per build (a
-  build number in it) cannot be named at all, only counted under `checks: all`.
-- **Who can report a check.** A status context and a check run's name share one
-  namespace, and the newer report under a name stands. On GitHub any user with write
-  access to the repository can set a commit status. So such a user can set `build:
-  success` on a commit and it overrides a failed Actions run named `build`: the gate is
-  not refused. The same holds for an app or a workflow that can write checks. The gate
-  does not tell the sources apart today, and whether it should is for the owner to rule
-  on. What is there to build on: a check run's fact carries the `app` slug that made it
-  (`github-actions`), and a status's fact has a `statusId` and no `app`, so a spec could
-  later pin a named check to a source. Until then `failedOn` is a way to send work back
-  early, not a control: the control is the forge's own branch protection, which can
-  require a check from one named app, and the merge a person makes.
+  the `status` event and not as a check run. A status is now a fact, marked
+  `report: status`, and a gate counts statuses under a key of their own:
+  `failedOn.statuses` names a status by its context, and the service keeps the context's
+  SHA-256, as it keeps a check run's name. `failure` and `error` failed, `success`
+  passed, `pending` says nothing. What to settle for an organisation: a CI that reports
+  one context per stage (`ci/build`, `ci/test`) needs each one it counts named in the
+  spec, and a context whose text changes per build (a build number in it) cannot be
+  named at all, only counted under `statuses: all`.
+- **Who can report a check: closed between the two kinds, open within each.** On GitHub
+  any user with write access to the repository and a token can set a commit status,
+  under any context. Only an app can create a check run. When the two shared one
+  namespace, such a user could set `build: success` on a commit and it stood over a
+  failed Actions run named `build`. The owner ruled on 2027-01-02 that they are
+  separate, and they now are: the service marks each fact `report: check-run` or
+  `report: status` by which event the delivery was, the gate keeps the newest report
+  per name within each kind, and `failedOn.checks` is compared with check runs only and
+  `failedOn.statuses` with statuses only. A status cannot stand in for a check run, nor
+  a check run for a status, under a named list or under `all`.
+  What is still open, and would have to change for a stricter setup:
+  - Within check runs, the source is not pinned. Any app installed on the repository,
+    and any workflow whose token has `checks: write`, can report a check run under any
+    name, and the newest run of a name stands. A check run's fact carries the `app` slug
+    that made it (`github-actions`), so a spec could later pin a named check to one app,
+    as branch protection can. That is not built.
+  - Within statuses, nothing is pinned: the fact does not record who set the status,
+    and any writer can set any context. A gate that counts `statuses` trusts everyone who can write to the
+    repository. An organisation that needs more reports through check runs from an app
+    it controls, or restricts who holds write access and tokens.
+  - A user with write access can also push a workflow change that makes a check run
+    pass. That is the forge's to control (rulesets on workflow files, required reviews).
+  So `failedOn` remains a way to send work back early, not a control: the control is the
+  forge's own branch protection, which can require a check from one named app, and the
+  merge a person makes.
 - **A check run's time is the reporting app's.** `completed_at` is written by whoever
   made the run. The gate believes it no later than the time the service recorded the
   delivery, so a run dated in the future cannot stand over later ones. A status's and a
@@ -161,7 +176,7 @@ The four gaps recorded when `failedOn` was built, and where each stands:
   after any outage of the service and within three days. A missed delivery leaves a gate
   waiting for a person, which is safe.
 - **Required checks are defined twice: open.** An organisation names its required checks
-  in branch protection or a ruleset. `failedOn.checks` is a second list in the spec and
+  in branch protection or a ruleset. `failedOn.checks` and `failedOn.statuses` are a second list in the spec and
   can drift from the first. Reading the first from the forge would need a credential the
   controller does not hold today (an App with `administration: read`, or
   `metadata: read` and the rulesets API), and is not built. Until it is, a change to

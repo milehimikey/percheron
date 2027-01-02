@@ -476,4 +476,20 @@ test("failedOn: what the forge can say that refuses a gate, for the pr-merged ob
   assert.deepEqual(paths(withFailedOn({ checks: "some" })), ["pipeline.steps[2].acceptance.failedOn.checks"]);
   assert.deepEqual(paths(withFailedOn({ reviews: "approved" })), ["pipeline.steps[2].acceptance.failedOn.reviews"]);
   assert.deepEqual(paths(withFailedOn({ checks: "all", comments: true })), ["pipeline.steps[2].acceptance.failedOn.comments"]);
+  // Check runs and commit statuses are two lists.
+  const f = (v: unknown) => (withFailedOn(v).spec!.pipeline.steps[2] as { acceptance: { failedOn?: unknown } }).acceptance.failedOn;
+  assert.deepEqual(f({ statuses: ["ci/jenkins"] }), { statuses: ["ci/jenkins"] }, "statuses alone are enough");
+  assert.deepEqual(f({ checks: ["build"], statuses: "all" }), { checks: ["build"], statuses: "all" });
+  assert.deepEqual(f({ checks: ["build"], statuses: ["build"] }), { checks: ["build"], statuses: ["build"] }, "one name in both lists is two things");
+  assert.deepEqual(paths(withFailedOn({ checks: "all", statuses: [] })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
+  assert.deepEqual(paths(withFailedOn({ statuses: ["ci", "ci"] })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
+  assert.deepEqual(paths(withFailedOn({ statuses: "some" })), ["pipeline.steps[2].acceptance.failedOn.statuses"]);
+  // A `failedOn` that would count nothing is refused, and told why.
+  const said = (v: unknown) => withFailedOn(v).issues.filter((i) => i.severity === "error").map((i) => `${i.message} ${i.fix ?? ""}`).join("\n");
+  assert.match(said({}), /refused by nothing/);
+  assert.match(said({ checks: [] }), /an empty list counts no check run/);
+  assert.match(said({ statuses: [] }), /an empty list counts no commit status/);
+  assert.match(said({ checks: ["all"] }), /names a check run called "all"[\s\S]*`checks: all` with no brackets/);
+  assert.match(said({ statuses: ["all", "ci"] }), /names a commit status called "all"/);
+  assert.match(said({ checks: [7] }), /A commit status is never counted here: name it under `statuses`/);
 });

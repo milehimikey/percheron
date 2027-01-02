@@ -1650,7 +1650,7 @@ test("failedOn: a failed check sends the node back with nobody acting, tells the
   const ran = (passed: boolean, head: string) => {
     n += 1;
     const at = new Date().toISOString();
-    facts.push({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: `github/acme/widgets/commit/${head}` }, fact: passed ? "checks-passed" : "checks-failed", source: { ref: { kind: "source", id: `github/delivery/d${n}` }, system: "github", uri: `https://github.com/acme/widgets/runs/${n}`, sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: head, checkSha256: checkId("test"), runId: String(n) } } });
+    facts.push({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: `github/acme/widgets/commit/${head}` }, fact: passed ? "checks-passed" : "checks-failed", source: { ref: { kind: "source", id: `github/delivery/d${n}` }, system: "github", uri: `https://github.com/acme/widgets/runs/${n}`, sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: head, report: "check-run", checkSha256: checkId("test"), runId: String(n) } } });
   };
   const ledger = new MemLedger();
   const observer = new PrMergedObserver({ facts: async () => facts });
@@ -1721,7 +1721,7 @@ test("failedOn: a run stays up while a node is parked at a gate the forge can re
     return s;
   };
   const at = "2999-01-01T00:00:00.000Z";
-  const fact = (what: string, id: string): LedgerEventRecord => ({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: "c" }, fact: what, source: { ref: { kind: "source", id }, system: "github", uri: "https://github.com/acme/widgets/runs/1", sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: "a".repeat(40), runId: id } } });
+  const fact = (what: string, id: string): LedgerEventRecord => ({ at, event: { kind: "fact-observed", subject: { kind: "commit", id: "c" }, fact: what, source: { ref: { kind: "source", id }, system: "github", uri: "https://github.com/acme/widgets/runs/1", sha256: "0".repeat(64), retrievedAt: at }, attributes: { headSha: "a".repeat(40), report: "check-run", runId: id } } });
   // The forge says nothing for a while, then a check fails, and later the pull request is merged.
   const forge = () => {
     let asked = 0;
