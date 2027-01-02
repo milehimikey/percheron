@@ -1,0 +1,59 @@
+name: Model
+
+# Runs the formal model of the controller (model/, TLA+, checked by TLC) on
+# every pull request and on every push to main. See docs/model.md for what the
+# models say and what each property means.
+#
+# Three runs, each of which has to end the way docs/model.md says:
+#   claims         the claims protocol holds in the settings it is claimed safe in
+#   claims-limits  the same protocol fails where it is known to fail
+#   node           what the controller may do to a node holds for a small pipeline
+# `claims-limits` is here so the claims model cannot go quiet: each of its three
+# invariants has a setting it is known to break in, and that run has to end on
+# that invariant. One that was emptied would pass `claims` for the wrong reason
+# and fail here.
+#
+# What this does not do:
+#  - Check that the code still matches the model. The two are kept in step by
+#    hand. This catches a change to the model that breaks a property, and a
+#    change to check.sh or the TLC it fetches.
+#  - Guard the node model's properties the same way. Only `ConcurrencyBound`
+#    has a run it is expected to fail in.
+#  - Read a recorded ledger (`check.sh trace`). No ledger is kept in this
+#    repository to read.
+#
+# Kept out of release.yml on purpose: that job holds the permission to stage on
+# npm, and this one downloads a jar and runs it.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to a commit: a tag can be moved, a commit cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's own Java: check.sh needs 11 or later, and no action is added to get it.
+      - name: Java
+        run: java -version
+      # check.sh fetches TLC 1.7.4 from the tlaplus release and refuses it if its SHA-256 is not the one pinned in the script.
+      - name: Claims hold where they are claimed to
+        run: model/check.sh claims
+      - name: Claims fail where they are known to
+        run: model/check.sh claims-limits
+      - name: The node model holds
+        run: model/check.sh node

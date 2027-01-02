@@ -70,8 +70,12 @@ CFG
   tlc Claims.tla Claims.cfg || true
   printf '  claim life %s, stall %s, clock skew %s, release %s, writes %s: %s\n' "$ttl" "$stall" "$skew" \
     "$([ "$cond" = TRUE ] && echo conditional || echo unconditional)" "$([ "$fenced" = TRUE ] && echo fenced || echo unfenced)" "$(verdict)"
-  ! grep -q "is violated\|Error:" "$work/out"
+  # Holding is TLC saying so. A run that stopped for any other reason did not hold.
+  grep -q "No error has been found" "$work/out"
 }
+# The last run ended on this invariant being broken, and not on anything else: another
+# invariant, a model that does not parse, a TLC that fell over.
+violated() { grep -q "Invariant $1 is violated" "$work/out"; }
 
 status=0
 case "${1:-all}" in
@@ -91,10 +95,12 @@ case "${1:-all}" in
     echo "Claims.tla: where the protocol fails (each line is expected to say FAILS)"
     all="OneWriter NoStaleWrite HolderIsNamed"
     echo " past half a claim's life:"
-    claims "{a, b}" 4 3 0 FALSE TRUE 10 $all && status=1
-    claims "{a, b}" 4 1 2 FALSE TRUE 10 $all && status=1
+    # Each is checked for the one invariant it is known to break, so that one cannot be emptied unseen.
+    claims "{a, b}" 4 3 0 FALSE TRUE 10 OneWriter || true; violated OneWriter || status=1
+    claims "{a, b}" 4 1 2 FALSE TRUE 10 OneWriter || true; violated OneWriter || status=1
+    claims "{a, b}" 4 3 0 FALSE TRUE 10 NoStaleWrite || true; violated NoStaleWrite || status=1
     echo " a release written with no condition, as it was before this model:"
-    claims "{a, b}" 4 1 0 FALSE FALSE 10 $all && status=1
+    claims "{a, b}" 4 1 0 FALSE FALSE 10 HolderIsNamed || true; violated HolderIsNamed || status=1
     echo " and what fenced writes would buy (not built): no stale write at any stall"
     claims "{a, b}" 4 4 2 TRUE TRUE 10 NoStaleWrite || status=1
     ;;

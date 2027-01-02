@@ -120,8 +120,9 @@ difference is nothing. Across machines it is part of the budget, so:
 SHA-256. A build environment with no route to GitHub, or a rule against fetching tools at
 run time, sets `TLA_JAR` to a `tla2tools.jar` from an internal mirror; the script then
 downloads nothing. It does not check the hash of a jar given that way, so the mirror is
-where the pinned hash is enforced. The checker also needs a Java runtime, which the
-release workflow does not install today.
+where the pinned hash is enforced. CI runs the checker in a workflow of its own
+(`model.yml`) with the runner's Java and the download from GitHub; a self-hosted runner
+needs Java 11 or later and `TLA_JAR` set.
 
 ## When to switch
 
