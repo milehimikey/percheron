@@ -46,7 +46,7 @@ percheron run      engagement.yaml            # drives until settled; resumable
 percheron status   engagement.yaml
 percheron report   engagement.yaml            # the scorecard: rework, cost, waits, a person's acts, per storyline
 percheron findings engagement.yaml            # what reviewers found, by class, and the rules cited on more than one node
-percheron trace engagement.yaml               # the ledger as the formal model reads it; model/check.sh checks it
+percheron trace engagement.yaml               # the ledger as the formal model reads it; model/check.sh checks it (--ledger <file> reads a copy)
 percheron decisions engagement.yaml [--stale] # the decisions waiting for a ruling; --stale: those whose cited basis has changed
 percheron accept   engagement.yaml <node>... --by "<name>"                       # sign off at a sign-off gate
 percheron reopen   engagement.yaml <node>... --reason "..." [--feedback "..."]   # un-escalate, one note for every node named

@@ -1,0 +1,15 @@
+# <ledger file>|<how the verdict has to begin>
+# Read by `model/check.sh fixtures`. A ledger the model allows is read to its last event;
+# one it refuses is refused at the event named here, and at no other.
+#
+# Two the model allows. Between them they take every kind of event the model reads but
+# `judged`: a loop-back, a group that fails, a gate refused, a base
+# that moved under a parked node, an escalation, a reopen and a retry at the same step.
+legal-one-node.json|conforms: all 14 events
+legal-two-nodes.json|conforms: all 47 events
+# Five it refuses, one for each way docs/model.md says a ledger fails to conform.
+dispatched-after-done.json|DOES NOT CONFORM: the model does not allow ledger event 15 
+exited-without-dispatch.json|DOES NOT CONFORM: the model does not allow ledger event 6 
+gate-cleared-twice.json|DOES NOT CONFORM: the model does not allow ledger event 14 
+started-before-dependency.json|DOES NOT CONFORM: the model does not allow ledger event 4 
+retry-past-gate.json|DOES NOT CONFORM: the model does not allow ledger event 6 

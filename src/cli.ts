@@ -7,7 +7,7 @@
  *   percheron status   <engagement.yaml> [--json]
  *   percheron report   <engagement.yaml> [--nodes] [--json]
  *   percheron findings <engagement.yaml> [--json]
- *   percheron trace <engagement.yaml> [--json] [--out <dir>]
+ *   percheron trace <engagement.yaml> [--ledger <file>] [--json] [--out <dir>]
  *   percheron reopen   <engagement.yaml> <node>... --reason "<why>" [--feedback "<note>" | --clear-feedback] [--update-base] [--done] [--by <name>]
  *   percheron retry    <engagement.yaml> <node> --reason "<why>" [--at <step>] [--by <name>]
  *   percheron reject   <engagement.yaml> <node> --reason "<why>" [--feedback "<note>"]
@@ -62,7 +62,9 @@ import { formatIssues, loadSpecFile, validateSpecFile } from "./controller/spec-
 import { formatRoleGuarantees } from "./controller/guarantees.js";
 import { formatRows, graphAsk, graphQuestions } from "./graph.js";
 import { selftestPlan, selftestReport, type SelftestPlan } from "./selftest.js";
-import type { NodePipelineState } from "./contracts/ledger.js";
+import type { LedgerEventRecord, NodePipelineState } from "./contracts/ledger.js";
+import type { EngagementSpec } from "./controller/spec.js";
+import { existsSync } from "node:fs";
 import { controllerAtWork, controllerFilePath, controllerFiles, liveClaims, readPidFile, removePidFile, stopPid, writeControllerFile, writePidFile } from "./pidfile.js";
 import { buildRuntime, type Runtime } from "./run.js";
 import { FileLedger } from "./controller/file-ledger.js";
@@ -76,7 +78,7 @@ const USAGE = [
   "  percheron status   <engagement.yaml> [--json]",
   "  percheron report   <engagement.yaml> [--nodes] [--json]   (the scorecard, from the ledger: cost, rework, waits and a person's acts, per group and in total; --nodes adds a row per node)",
   "  percheron findings <engagement.yaml> [--json]   (what reviewing steps found, by class; the rules cited on more than one node; what people wrote when they sent work back)",
-  "  percheron trace <engagement.yaml> [--json] [--out <dir>]   (the ledger as the formal model in model/ reads it; --out writes the files model/check.sh gives to the model checker)",
+  "  percheron trace <engagement.yaml> [--ledger <file>] [--json] [--out <dir>]   (the ledger as the formal model in model/ reads it; --ledger reads that file ledger in place of the engagement's own; --out writes the files model/check.sh gives to the model checker)",
   "  percheron reopen   <engagement.yaml> <node>... --reason \"<why>\" [--feedback \"<note for every role>\" | --clear-feedback] [--update-base] [--done] [--by <name>]   (nodes under way or escalated, one note for all of them; --done sends finished work back; refused while a controller runs)",
   "  percheron retry    <engagement.yaml> <node> --reason \"<what was fixed>\" [--at <step>] [--by <name>]   (escalated node goes back to the step it stopped at, or to --at, with no new agent task before it; refused while a controller runs)",
   "  percheron reject   <engagement.yaml> <node> --reason \"<why>\" [--feedback \"<note for the retry>\"]   (parked gate; takes the gate's `failed` route, which is `escalate` unless the spec sends it back to a step; refused while a controller runs)",
@@ -503,8 +505,29 @@ async function report(file: string, args: string[]): Promise<number> {
  * what it is given.
  */
 async function trace(file: string, args: string[]): Promise<number> {
-  const rt = await buildRuntime(file, { log: () => {} });
-  const t = traceOf(rt.spec, (await rt.ledger.load()).events);
+  // `--ledger <file>` reads that file ledger under the spec's pipeline, in place of the engagement's own:
+  // a copy of a ledger, or one kept as a fixture. Only the spec is loaded then: no provider, no adapter.
+  const ledgerAt = args.indexOf("--ledger");
+  let spec: EngagementSpec;
+  let records: LedgerEventRecord[];
+  if (ledgerAt >= 0) {
+    const path = args[ledgerAt + 1];
+    if (!path || path.startsWith("--")) {
+      process.stderr.write("percheron: trace: --ledger needs a ledger file\n");
+      return 2;
+    }
+    if (!existsSync(path)) {
+      process.stderr.write(`percheron: trace: there is no ledger at ${path}\n`);
+      return 2;
+    }
+    spec = (await loadSpecFile(file)).spec;
+    records = (await new FileLedger(resolve(path)).load()).events;
+  } else {
+    const rt = await buildRuntime(file, { log: () => {} });
+    spec = rt.spec;
+    records = (await rt.ledger.load()).events;
+  }
+  const t = traceOf(spec, records);
   const outAt = args.indexOf("--out");
   if (outAt >= 0) {
     const dir = args[outAt + 1];

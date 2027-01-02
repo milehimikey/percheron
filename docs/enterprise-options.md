@@ -121,8 +121,16 @@ SHA-256. A build environment with no route to GitHub, or a rule against fetching
 run time, sets `TLA_JAR` to a `tla2tools.jar` from an internal mirror; the script then
 downloads nothing. It does not check the hash of a jar given that way, so the mirror is
 where the pinned hash is enforced. CI runs the checker in a workflow of its own
-(`model.yml`) with the runner's Java and the download from GitHub; a self-hosted runner
-needs Java 11 or later and `TLA_JAR` set.
+(`model.yml`), with Java from `actions/setup-java` (Temurin, downloaded from GitHub's
+runner tool cache or from Adoptium) and TLC downloaded from GitHub; a self-hosted runner
+with no route out needs Java 11 or later already on it, that step removed or pointed at
+an internal mirror, and `TLA_JAR` set.
+
+**The test workflow.** `test.yml` starts UmaDB from Docker Hub (`server/compose.yaml`) and
+lets Testcontainers pull Neo4j, and Gradle resolves from Maven Central and the Gradle
+plugin portal. Where images and artifacts come from an internal registry, each of the
+three needs pointing there: the image names, `TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX`, and
+the repositories in `server/settings.gradle.kts` and `build.gradle.kts`.
 
 ## When to switch
 

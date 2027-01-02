@@ -4,10 +4,14 @@
 #   model/check.sh claims                    the claims protocol, in the settings it is claimed safe in
 #   model/check.sh claims-limits             the same protocol where it is known to fail: prints each failure
 #   model/check.sh node                      every event the node model allows, for a small pipeline
-#   model/check.sh trace <engagement.yaml>   a recorded ledger, event by event, against the node model
+#   model/check.sh node-limits               the node model with one rule taken out: prints each failure
+#   model/check.sh trace <engagement.yaml> [<ledger file>]
+#                                            a recorded ledger, event by event, against the node model;
+#                                            with a ledger file, that file under the spec's pipeline
+#   model/check.sh fixtures                  the ledgers kept in model/fixtures, each against its expected verdict
 #   model/check.sh all                       claims and node
 #
-# Needs Java 11 or later, and for `trace` a built percheron (npm run build).
+# Needs Java 11 or later, and for `trace` and `fixtures` a built percheron (npm run build).
 # TLC is downloaded once, to $TLA_HOME (default ~/.cache/percheron-tla), and its
 # hash is checked. Set TLA_JAR to use a tla2tools.jar you already have (an
 # internal mirror, say); it is then used as it is.
@@ -77,7 +81,23 @@ CFG
 # invariant, a model that does not parse, a TLC that fell over.
 violated() { grep -q "Invariant $1 is violated" "$work/out"; }
 
+# without <property> <file> <change> <change to the settings> <what was changed>
+# The model with one rule changed, checked for that property alone: it has to be the one broken.
+without() {
+  sed "$3" "$here/$2" > "$work/$2"
+  if cmp -s "$here/$2" "$work/$2"; then
+    echo "  $5: the rule this run takes out is no longer in $2 as check.sh knows it"; status=1; return
+  fi
+  # `Finite` ends the search where the rule taken out let a count grow, so a property that no longer fails is reported and not waited for.
+  sed -e "s/^INVARIANTS.*/INVARIANTS $1/" -e "s/^CONSTRAINT Bounded$/CONSTRAINTS Bounded Finite/" ${4:+-e "$4"} "$here/NodeExplore.cfg" > "$work/Limit.cfg"
+  tlc NodeExplore.tla Limit.cfg || true
+  echo "  $5: $(verdict)"
+  violated "$1" || status=1
+  cp "$here/$2" "$work/$2"
+}
+
 status=0
+cli="${PERCHERON:-node $root/dist/cli.js}"
 case "${1:-all}" in
   claims|all)
     echo "Claims.tla: two controllers never act on one node at once, while stall + clock skew is at most half a claim's life"
@@ -118,12 +138,58 @@ case "${1:-all}" in
     tlc NodeExplore.tla Conc.cfg || true
     echo "  $(verdict)"; grep -q "ConcurrencyBound is violated" "$work/out" || status=1
     ;;
+  node-limits)
+    # Each property of the node model rests on a rule in it. Take the rule out and the
+    # property has to fail, and fail by name. A property that was emptied holds whatever
+    # the model does, passes `node` for the wrong reason, and fails here.
+    echo "Node.tla: with one rule taken out, the property that rests on it has to fail (each line is expected to say FAILS)"
+    without BoundedRounds Node.tla 's/IF r2.rounds\[<<from, t>>\] > MaxRounds$/IF r2.rounds[<<from, t>>] > MaxRounds + 1/' "" \
+      "the pass over maxRounds enters the step instead of escalating"
+    without BoundedHops Node.tla 's/IF r.hops + 1 > MaxHops$/IF r.hops + 1 > MaxHops + 1/' "" \
+      "the step over maxHops is entered instead of escalating"
+    without BoundedWork Node.tla '/^        \/\\ e.s \\notin r.out$/d' 's/MaxHops = 7/MaxHops = 2/' \
+      "a step with a task out may be dispatched again"
+    without ComesToRest Node.tla '/^        \/\\ e.s \\notin r.out$/d' 's/MaxHops = 7/MaxHops = 2/' \
+      "the same, so the controller can keep itself busy"
+    without IrreversibleBehindGate NodeExplore.tla 's/s = "validate" -> X_To("review",/s = "validate" -> X_To("publish",/' "" \
+      "a pipeline that routes from a check straight to the irreversible step"
+    ;;
   trace)
-    spec="${2:?usage: check.sh trace <engagement.yaml>}"
-    cli="${PERCHERON:-node $root/dist/cli.js}"
-    $cli trace "$spec" --out "$work" || exit 78
+    spec="${2:?usage: check.sh trace <engagement.yaml> [<ledger file>]}"
+    if [ -n "${3:-}" ]; then
+      $cli trace "$spec" --ledger "$3" --out "$work" || exit 78
+    else
+      $cli trace "$spec" --out "$work" || exit 78
+    fi
     tlc TraceRun.tla TraceRun.cfg || true
     node "$here/explain.mjs" "$work/out" "$work/TraceRun.events.json" || status=1
+    ;;
+  fixtures)
+    # Recorded ledgers kept in model/fixtures, each read under that directory's pipeline
+    # and held to the verdict `expected` gives for it: its first line has to begin with it.
+    # A ledger the model should refuse has to be refused at the event named, and one it
+    # should allow has to be read to the end.
+    echo "model/fixtures: recorded ledgers against Node.tla, each with the verdict it has to get"
+    [ -f "$root/dist/cli.js" ] || [ -n "${PERCHERON:-}" ] || { echo "check.sh: percheron is not built (npm run build)" >&2; exit 78; }
+    seen=0
+    while IFS='|' read -r ledger want; do
+      case "$ledger" in ''|'#'*) continue ;; esac
+      seen=$((seen + 1))
+      if ! $cli trace "$here/fixtures/engagement.yaml" --ledger "$here/fixtures/$ledger" --out "$work" > "$work/trace.out" 2>&1; then
+        echo "  $ledger: could not be read: $(head -1 "$work/trace.out")"; status=1; continue
+      fi
+      tlc TraceRun.tla TraceRun.cfg || true
+      got=$(node "$here/explain.mjs" "$work/out" "$work/TraceRun.events.json" | head -1) || true
+      case "$got" in
+        "$want"*) echo "  $ledger: as expected: $got" ;;
+        *) echo "  $ledger: NOT AS EXPECTED"; echo "      wanted: $want"; echo "      got:    $got"; status=1 ;;
+      esac
+    done < "$here/fixtures/expected"
+    # Every ledger there has a line, so one added without a verdict is not passed over.
+    for f in "$here"/fixtures/*.json; do
+      grep -q "^$(basename "$f")|" "$here/fixtures/expected" || { echo "  $(basename "$f"): has no line in model/fixtures/expected"; status=1; }
+    done
+    [ "$seen" -gt 0 ] || { echo "  model/fixtures/expected names no ledger"; status=1; }
     ;;
 esac
 exit $status

@@ -1,0 +1,28 @@
+{
+  "ledgerVersion": 1,
+  "nodes": {},
+  "events": [
+    {"at": "2027-01-01T00:00:00.000Z", "event": {"kind": "graph-derived", "derivedFrom": {"id": "workplan", "version": "0.1"}, "hash": "fixture", "nodes": [{"key": "first", "dependsOn": []}]}},
+    {"at": "2027-01-01T00:00:01.000Z", "event": {"kind": "configured", "hash": "fixture", "roles": [], "steps": []}},
+    {"at": "2027-01-01T00:00:02.000Z", "event": {"kind": "claimed", "nodeKey": "first", "by": "c1", "until": "2027-01-01T00:10:00.000Z"}},
+    {"at": "2027-01-01T00:00:03.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "business:building", "exit": "handoff", "artifacts": []}},
+    {"at": "2027-01-01T00:00:04.000Z", "event": {"kind": "dispatched", "nodeKey": "first", "stepId": "implement", "task": {"adapterId": "local-subagent", "id": "t"}}},
+    {"at": "2027-01-01T00:00:05.000Z", "event": {"kind": "decided", "nodeKey": "first", "stepId": "implement", "decisions": []}},
+    {"at": "2027-01-01T00:00:06.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "implement", "exit": "done", "artifacts": []}},
+    {"at": "2027-01-01T00:00:07.000Z", "event": {"kind": "check", "nodeKey": "first", "stepId": "validate", "pass": false, "detail": "true -> 1"}},
+    {"at": "2027-01-01T00:00:08.000Z", "event": {"kind": "dispatched", "nodeKey": "first", "stepId": "implement", "task": {"adapterId": "local-subagent", "id": "t"}}},
+    {"at": "2027-01-01T00:00:09.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "implement", "exit": "done", "artifacts": []}},
+    {"at": "2027-01-01T00:00:10.000Z", "event": {"kind": "check", "nodeKey": "first", "stepId": "validate", "pass": true, "detail": "true -> 0"}},
+    {"at": "2027-01-01T00:00:11.000Z", "event": {"kind": "dispatched", "nodeKey": "first", "stepId": "review", "task": {"adapterId": "local-subagent", "id": "t"}}},
+    {"at": "2027-01-01T00:00:12.000Z", "event": {"kind": "dispatched", "nodeKey": "first", "stepId": "critique", "task": {"adapterId": "local-subagent", "id": "t"}}},
+    {"at": "2027-01-01T00:00:13.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "critique", "exit": "done", "artifacts": []}},
+    {"at": "2027-01-01T00:00:14.000Z", "event": {"kind": "found", "nodeKey": "first", "stepId": "critique", "findings": []}},
+    {"at": "2027-01-01T00:00:15.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "review", "exit": "done", "artifacts": []}},
+    {"at": "2027-01-01T00:00:16.000Z", "event": {"kind": "found", "nodeKey": "first", "stepId": "review", "findings": []}},
+    {"at": "2027-01-01T00:00:17.000Z", "event": {"kind": "gate-parked", "nodeKey": "first", "stepId": "merge"}},
+    {"at": "2027-01-01T00:00:18.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "business:awaiting-merge", "exit": "handoff", "artifacts": []}},
+    {"at": "2027-01-01T00:00:19.000Z", "event": {"kind": "gate-cleared", "nodeKey": "first", "stepId": "merge", "evidence": []}},
+    {"at": "2027-01-01T00:00:20.000Z", "event": {"kind": "check", "nodeKey": "first", "stepId": "publish", "pass": true, "detail": "true -> 0"}},
+    {"at": "2027-01-01T00:00:21.000Z", "event": {"kind": "exited", "nodeKey": "first", "stepId": "business:merged", "exit": "handoff", "artifacts": []}}
+  ]
+}

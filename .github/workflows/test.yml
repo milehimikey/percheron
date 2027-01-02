@@ -1,0 +1,77 @@
+name: Test
+
+# Runs both suites on every pull request and on every push to main:
+#   suite   percheron itself: `npm test` (the TypeScript build, then node's test runner)
+#   server  the ledger service under server/: `./gradlew test`
+# Before this workflow the only place `npm test` ran was the release, on a tag,
+# and nothing ran the service's suite at all.
+#
+# What the server job does and does not reach:
+#  - The graph projection is tested against a real Neo4j, which Testcontainers
+#    starts from the runner's Docker.
+#  - The event store's contract is tested against a real UmaDB, started here as
+#    a container from server/compose.yaml. Without
+#    PERCHERON_TEST_STORE_URI those five tests are skipped, not failed, so the
+#    last step fails the job if any test was skipped.
+#
+# It reads the repository and nothing else.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to a commit: a tag can be moved, a commit cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # The same npm and the same install as the release, so a pull request is tested the way a version is built.
+      - run: npm install -g npm@12.2.3
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      # The store as server/compose.yaml defines it, so the version tested is the version developed against.
+      - name: Start the event store
+        run: |
+          docker compose up -d umadb
+          for i in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/50051) 2>/dev/null && exit 0; sleep 1; done
+          docker compose logs umadb >&2; echo "UmaDB did not start" >&2; exit 1
+      - name: The service's suite
+        env:
+          PERCHERON_TEST_STORE_URI: http://localhost:50051
+        run: ./gradlew test --console=plain
+      - name: No test was skipped
+        run: |
+          skipped=$(grep -ho 'skipped="[0-9]*"' build/test-results/test/*.xml | grep -v 'skipped="0"' || true)
+          [ -z "$skipped" ] || { echo "tests were skipped: the store or Docker was not reached" >&2; grep -l 'skipped="[1-9]' build/test-results/test/*.xml >&2; exit 1; }

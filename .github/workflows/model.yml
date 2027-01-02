@@ -4,32 +4,41 @@ name: Model
 # every pull request and on every push to main. See docs/model.md for what the
 # models say and what each property means.
 #
-# Three runs, each of which has to end the way docs/model.md says:
+# Five runs, each of which has to end the way docs/model.md says:
 #   claims         the claims protocol holds in the settings it is claimed safe in
 #   claims-limits  the same protocol fails where it is known to fail
 #   node           what the controller may do to a node holds for a small pipeline
-# `claims-limits` is here so the claims model cannot go quiet: each of its three
-# invariants has a setting it is known to break in, and that run has to end on
-# that invariant. One that was emptied would pass `claims` for the wrong reason
-# and fail here.
+#   node-limits    the node model with one rule taken out breaks the property that rests on it
+#   fixtures       the recorded ledgers in model/fixtures each get the verdict written for them
+# `claims-limits` and `node-limits` are here so the models cannot go quiet: each
+# property has a run it is known to break in, and that run has to end on that
+# property. One that was emptied would pass `claims` or `node` for the wrong
+# reason and fail here.
+# `fixtures` is what ties the model to the code mechanically: the ledgers are
+# turned into the model's events by the code under test (`percheron trace`), so
+# a change to that code, or to the model, that alters what a ledger is taken to
+# say shows as a verdict that moved.
 #
 # What this does not do:
-#  - Check that the code still matches the model. The two are kept in step by
-#    hand. This catches a change to the model that breaks a property, and a
-#    change to check.sh or the TLC it fetches.
-#  - Guard the node model's properties the same way. Only `ConcurrencyBound`
-#    has a run it is expected to fail in.
-#  - Read a recorded ledger (`check.sh trace`). No ledger is kept in this
-#    repository to read.
+#  - Check that the controller still writes what the model allows. The fixtures
+#    were written by hand, not by a run; a ledger from a real run is the stronger
+#    test and is read by hand (`model/check.sh trace <engagement.yaml>`).
 #
-# Kept out of release.yml on purpose: that job holds the permission to stage on
-# npm, and this one downloads a jar and runs it.
+# The release waits for it: release.yml calls this workflow as its first job,
+# and stages only if it passed. It is still a job of its own there, so the job
+# that holds the permission to stage on npm never downloads or runs the jar.
 
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: What to check out, when it is not what started the run (the release gives its tag)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -46,10 +55,13 @@ jobs:
       # Actions are pinned to a commit: a tag can be moved, a commit cannot.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
-      # The runner's own Java: check.sh needs 11 or later, and no action is added to get it.
-      - name: Java
-        run: java -version
+      # check.sh needs Java 11 or later. Installed here, not taken from whatever the runner image carries.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
       # check.sh fetches TLC 1.7.4 from the tlaplus release and refuses it if its SHA-256 is not the one pinned in the script.
       - name: Claims hold where they are claimed to
         run: model/check.sh claims
@@ -57,3 +69,15 @@ jobs:
         run: model/check.sh claims-limits
       - name: The node model holds
         run: model/check.sh node
+      - name: The node model fails with a rule taken out
+        run: model/check.sh node-limits
+      # `fixtures` reads ledgers through percheron's own `trace`, so it needs a build.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm install -g npm@12.2.3
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Recorded ledgers get the verdict written for each
+        run: model/check.sh fixtures
