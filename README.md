@@ -47,11 +47,16 @@ percheron status   engagement.yaml
 percheron report   engagement.yaml            # the scorecard: rework, cost, waits, a person's acts, per storyline
 percheron findings engagement.yaml            # what reviewers found, by class, and the rules cited on more than one node
 percheron trace engagement.yaml               # the ledger as the formal model reads it; model/check.sh checks it
+percheron decisions engagement.yaml [--stale] # the decisions waiting for a ruling; --stale: those whose cited basis has changed
+percheron accept   engagement.yaml <node>... --by "<name>"                       # sign off at a sign-off gate
 percheron reopen   engagement.yaml <node>... --reason "..." [--feedback "..."]   # un-escalate, one note for every node named
 percheron retry    engagement.yaml <node> --reason "..." [--at <step>]           # un-escalate onto the step it stopped at, or a named one
 percheron reject   engagement.yaml <node> --reason "..." [--feedback "..."]   # say no at a gate
 percheron stop     engagement.yaml            # end the controller only; agents keep running
 ```
+
+`reopen`, `retry`, `reject`, `accept` and the ruling commands are given with the controller
+stopped. They refuse while it runs.
 
 `examples/em-engagement.yaml` is the canonical spec, commented. Agent steps run through the
 `local-subagent` adapter: one headless `claude -p` process per task, confined to a git
