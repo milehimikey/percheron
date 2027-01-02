@@ -108,7 +108,8 @@ Two layers are written.
   `Engagement`), chained in order with `next`. A controller's `claimed` heartbeat is most
   of a log and is not on the timeline; it updates `claimedBy` on the work item.
 - **The things.** `Engagement`, `Work`, `Run` (one dispatch of a step), `Evidence` (a check
-  result, a verdict, an artifact a run left), `Decision`, `Ruling`, `Rule`, `Source`,
+  result with its measures, a verdict, an artifact a run left, a reviewing step's findings
+  counted by severity and class), `Decision`, `Ruling`, `Rule`, `Source`,
   `Actor`, `PullRequest`, `Commit`, `Repo`, and `Spec` (a design document, keyed
   `<model>/<name>`; it keeps the content hash of each version it has been seen at), and
   `CodeSymbol` (a class, object, function or property, keyed by repository, package and
@@ -130,7 +131,7 @@ Two layers are written.
 | `touches` | Commit to CodeSymbol | `symbols-touched` |
 | `within` | CodeSymbol to the CodeSymbol it is written inside | `symbols-touched` |
 | `part_of` | CodeSymbol to Repo | `symbols-touched` |
-| `evidences` | Evidence to Work | `check`, `judged`, `exited` |
+| `evidences` | Evidence to Work | `check`, `judged`, `exited`, `found` |
 | `rules_on`, `by` | Ruling to Decision; Ruling or Rule to Actor | `ruled`, `rule-ratified`, `rule-retired` |
 | `concerns`, `cites`, `supersedes`, `applies` | Decision to what it names | `decided` |
 | `depends_on` | whatever an agent said rests on a Decision, to it | `decided` (`basis: inferred`) |
@@ -153,6 +154,10 @@ RETURN e.at, e.kind, e.step, e.summary ORDER BY e.position;
 MATCH (w:Work)<-[:evidences]-(v:Evidence {kind: 'check', pass: false})
 WITH w, v.fingerprint AS failure, count(*) AS times, collect(v.detail)[0] AS example
 WHERE times > 1 RETURN w.key, times, example ORDER BY times DESC;
+
+// How often each class of finding was filed, per engagement
+MATCH (v:Evidence {kind: 'found'})-[:evidences]->(:Work)-[:part_of]->(g:Engagement)
+UNWIND v.classes AS class RETURN g.key, class, count(*) AS findings ORDER BY findings DESC;
 
 // What each role cost, per engagement
 MATCH (r:Run)-[:by]->(a:Actor), (r)-[:attempt_of]->(:Work)-[:part_of]->(g:Engagement)

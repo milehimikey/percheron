@@ -172,9 +172,15 @@ class GraphTranslator {
                 val detail = ev.text("detail") ?: ""
                 evidence(
                     e, work ?: return, "check",
-                    mapOf("step" to step, "pass" to ev["pass"]?.asBoolean(), "detail" to detail, "fingerprint" to fingerprint(detail)), out,
+                    mapOf(
+                        "step" to step, "pass" to ev["pass"]?.asBoolean(), "detail" to detail, "fingerprint" to fingerprint(detail),
+                        // The numbers the step's commands reported, as JSON: a property cannot hold a map.
+                        "measures" to ev["measures"]?.takeIf { it.isObject }?.toString(),
+                    ),
+                    out,
                 )
             }
+            "found" -> found(e, work ?: return, step, out)
             "judged" -> {
                 val verdict = ev["verdict"]?.takeIf { it.isObject }
                 val scores = verdict?.get("criteria")?.mapNotNull { c -> c["score"]?.takeIf { it.isNumber }?.asDouble() } ?: emptyList()
@@ -288,6 +294,7 @@ class GraphTranslator {
                 props["usd"] = ev["spend"]?.get("usd")?.takeIf { it.isNumber }?.asDouble()
             }
             "check" -> props["pass"] = ev["pass"]?.asBoolean()
+            "found" -> props["summary"] = "${ev["findings"]?.size() ?: 0} finding(s), ${ev["dropped"]?.size() ?: 0} line(s) dropped"
             "dispatched" -> {
                 props["task"] = ev["task"]?.text("id")
                 props["role"] = ev.text("role")
@@ -426,6 +433,34 @@ class GraphTranslator {
         edge(Labels.EVIDENCE, key, "evidences", Labels.WORK, work, e, out)
     }
 
+    /**
+     * What a reviewing step's findings file held, as one Evidence: how many, by
+     * severity, and the class of each (one entry per finding, so a class can be
+     * counted). The sentences are not on the ledger and so are not here. Its
+     * kind is `found`: `findings` is the file itself, an artifact the run left.
+     */
+    private fun found(e: Stored, work: String, step: String?, out: MutableList<Write>) {
+        val ev = e.payload
+        val findings = ev["findings"]?.toList() ?: emptyList()
+
+        fun count(severity: String) = findings.count { it.text("severity") == severity }.toLong()
+        evidence(
+            e, work, "found",
+            mapOf(
+                "step" to step,
+                "findings" to findings.size.toLong(),
+                "blockers" to count("blocker"),
+                "majors" to count("major"),
+                "minors" to count("minor"),
+                "modelGaps" to count("model-gap"),
+                "classes" to findings.mapNotNull { it.text("class") },
+                "dropped" to (ev["dropped"]?.size() ?: 0).toLong(),
+                "ref" to ev["source"]?.text("ref"),
+            ),
+            out,
+        )
+    }
+
     // ---- decisions, rulings, rules ----
 
     private fun decided(e: Stored, engagement: String, node: String, step: String?, out: MutableList<Write>) {
@@ -446,6 +481,7 @@ class GraphTranslator {
                     "optionTexts" to d["options"]?.map { it.text("text") ?: "" },
                     "confidence" to d.text("confidence"),
                     "reversibility" to d.text("reversibility"),
+                    "wrongIf" to d.text("wrongIf"),
                     "scopeLevel" to d["scope"]?.text("level"),
                     "basis" to d["basis"]?.mapNotNull { it.text("cite") },
                     "role" to d["madeBy"]?.text("role"),

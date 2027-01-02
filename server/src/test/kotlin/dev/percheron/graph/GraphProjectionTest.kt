@@ -130,6 +130,34 @@ class GraphProjectionTest {
     }
 
     @Test
+    fun `a step's findings are one evidence with its counts, a check keeps its measures, and a decision what would make it wrong`() {
+        project(
+            listOf(
+                ev("""{"kind":"check","nodeKey":"my-account","stepId":"probe","pass":true,"detail":"probe.sh -> 0","ms":41000,"measures":{"mutants":38,"killed":29,"strength":85.3}}"""),
+                ev("""{"kind":"found","nodeKey":"my-account","stepId":"review","findings":[{"severity":"major","class":"security","at":"src/A.kt:12","against":"slice.md:40","line":3},{"severity":"minor","class":"test-honesty","against":"slice.md:44","line":5},{"severity":"minor","class":"security","against":"constitution.md:9","line":7}],"resolved":1,"dropped":["line 9: `performance` is not a class this engagement declares"],"source":{"ref":"review/findings.md","sha256":"00"}}"""),
+                ev("""{"kind":"found","nodeKey":"my-account","stepId":"critique","findings":[]}"""),
+                ev("""{"kind":"decided","nodeKey":"my-account","stepId":"implement","decisions":[{"ref":{"kind":"decision","id":"bench/my-account/id-form","version":"1"},"question":"q","options":[{"id":"a","text":"t"}],"choice":"a","basis":[{"cite":"constitution.md:171","pin":{"line":171,"sha256":"11"}}],"wrongIf":"the path id is ever not a UUID","madeBy":{"role":"implementer","run":{"kind":"run","id":"bench/my-account/implement/r0"}}}],"unpinned":["id-form: constitution.md:999"]}"""),
+            ),
+        )
+        val found = one("MATCH (v:Evidence {kind: 'found', step: 'review'})-[:evidences]->(:Work {key: 'bench/my-account'}) RETURN v") { it[0].asNode().asMap() }
+        assertEquals(3L, found["findings"])
+        assertEquals(1L, found["majors"])
+        assertEquals(2L, found["minors"])
+        assertEquals(0L, found["blockers"])
+        assertEquals(1L, found["dropped"])
+        assertEquals(listOf("security", "test-honesty", "security"), found["classes"])
+        assertEquals("review/findings.md", found["ref"])
+        assertEquals(0L, one("MATCH (v:Evidence {kind: 'found', step: 'critique'}) RETURN v.findings") { it[0].asLong() })
+        assertEquals("3 finding(s), 1 line(s) dropped", one("MATCH (e:Event {kind: 'found', step: 'review'}) RETURN e.summary") { it[0].asString() })
+        // How often each class was found, which is what the class list is judged by.
+        assertEquals(2, count("MATCH (v:Evidence {kind: 'found'}) UNWIND v.classes AS c WITH c WHERE c = 'security' RETURN count(c)"))
+
+        val measures = one("MATCH (v:Evidence {kind: 'check', step: 'probe'}) RETURN v.measures") { it[0].asString() }
+        assertEquals(85.3, json.readTree(measures)["strength"].asDouble())
+        assertEquals("the path id is ever not a UUID", one("MATCH (d:Decision {key: 'bench/my-account/id-form'}) RETURN d.wrongIf") { it[0].asString() })
+    }
+
+    @Test
     fun `the same check failing the same way twice can be asked for`() {
         project()
         val repeats =
