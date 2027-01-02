@@ -201,7 +201,7 @@ and the rest go on; the command then exits 1.
 When it is done it prints a table per case, in the order run:
 
 ```
-n1/implement  (/repo/.percheron/evidence/n1/case-implement-0.json)
+n1/implement  (/repo/.percheron/evidence/n1/checks/case-implement-g0r0.json)
 binding      run  passed  spend         turns         seconds  first failure
 opus         1    passed  $1.84         31            412
 sonnet       1    FAILED  $0.52         40            300      verify: ./gradlew test
